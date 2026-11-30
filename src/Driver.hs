@@ -1,7 +1,7 @@
 module Driver (Mode (..), BuildOpts (..), CodegenInput (..), Module (..), build) where
 
 import CodeGen (codegen)
-import Compiler (CompiledModule (..), FnSigs, Globals, Instr, StaticData, buildFnSigs, buildGlobals, compile, publicNames)
+import Compiler (CompiledModule (..), FnSigs, Globals, Instr, StaticData, buildFnSigs, buildGlobals, compile, moduleName, publicNames)
 import Control.Exception (IOException, finally, try)
 import Control.Monad (foldM, forM, forM_, unless, when, (>=>))
 import Control.Monad.IO.Class (liftIO)
@@ -11,7 +11,7 @@ import Data.List (nub)
 import Data.Map qualified as Map
 import Data.Maybe (isJust)
 import Data.Text.Lazy qualified as TL
-import Parser (FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Type, Visibility (..), parse, tokenize)
+import Parser (FnDecl (..), Program (..), Type, parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath (normalise, replaceExtension, takeBaseName, takeDirectory, takeExtension, (</>))
@@ -159,8 +159,9 @@ checkIntermediates units = do
 compileIR :: FilePath -> BuildM CodegenInput
 compileIR path = do
   m <- loadModule path
+  modName <- inFile path (moduleNameOf m)
   (sigs, globals) <- importedSigs m
-  cm <- inFile path (compile sigs globals (modProgram m))
+  cm <- inFile path (compile modName sigs globals (modProgram m))
   pure (CodegenInput (cmPublic cm) (cmStatics cm) (cmFns cm) (cmMain cm))
 
 -- codegen の入力からアセンブリを作る
@@ -201,8 +202,10 @@ importedSigs m = do
   paths <- resolveImports m
   imported <- dedupeBy modCanonical <$> mapM loadModule paths
   perFile <- forM imported $ \im -> do
-    sigs <- inFile (modPath im) (buildFnSigs (progFns (modProgram im)))
-    (globals, _) <- inFile (modPath im) (buildGlobals (progGlobals (modProgram im)))
+    -- 呼び出し・参照のシンボル名は、import 先のモジュール名でマングリングしたもの
+    modName <- inFile (modPath im) (moduleNameOf im)
+    sigs <- inFile (modPath im) (buildFnSigs modName (progFns (modProgram im)))
+    (globals, _) <- inFile (modPath im) (buildGlobals modName (progGlobals (modProgram im)))
     let pubNames = Map.fromList [(name, ()) | name <- publicNames (modProgram im)]
     pure (modPath im, Map.delete "main" (Map.intersection sigs pubNames), Map.intersection globals pubNames)
   -- fn・const・static は同じ名前空間を共有するため、まとめて衝突を検査する
@@ -217,6 +220,10 @@ importedSigs m = do
         )
         owners
         names
+
+-- シンボル名のマングリングに使うモジュール名（ソースファイルの basename から求める）
+moduleNameOf :: Module -> Either String String
+moduleNameOf = moduleName . takeBaseName . modPath
 
 -- 同名の定義が2つのソースにあるときのメッセージ（fn同士なら従来どおり "function f ..."）
 definedInBoth :: Bool -> String -> FilePath -> FilePath -> String
@@ -236,32 +243,18 @@ collectSources roots = reverse <$> foldM visit [] roots
           imports <- resolveImports m
           foldM visit (m : acc) imports
 
--- リンクする全ソースを通した検査: pub の fn名・static名（どちらも .globl のシンボルになる）の重複（リンカより
--- 分かりやすいメッセージにする）と main がちょうど1つあること。非公開の fn・static はファイルローカルなシンボルで、
--- const はシンボルを持たないため対象外
+-- リンクする全ソースを通した検査: main がちょうど1つあること。
+-- fn・static のシンボル名はモジュール名（basename）を含み、一括処理では中間ファイル名の検査で basename の
+-- 一意性が保証されるため、シンボルの重複は起こらない（main は別扱い）
 checkLinkUnits :: [Module] -> BuildM ()
 checkLinkUnits mods = do
-  _ <- foldM addSymbols Map.empty mods
   let mains = [modPath m | m <- mods, "main" `elem` fnNames m]
   case mains of
     [] -> throwE "missing function: main"
     [_] -> pure ()
     _ -> throwE ("function main is defined in multiple files: " ++ unwords mains)
   where
-    fnNames m = nub [name | FnDecl _ name _ _ _ <- progFns (modProgram m)]
-    -- main は pub の有無によらず常に .globl
-    pubFnNames m = nub [name | FnDecl vis name _ _ _ <- progFns (modProgram m), vis == Public || name == "main"]
-    pubStaticNames m = nub [name | GlobalDecl Public GStatic name _ _ <- progGlobals (modProgram m)]
-    addSymbols owners m =
-      foldM
-        ( \acc (name, isFn) -> case Map.lookup name acc of
-            Just (other, otherIsFn)
-              | name == "main" && isFn && otherIsFn -> pure acc
-              | otherwise -> throwE (definedInBoth (isFn && otherIsFn) name other (modPath m))
-            Nothing -> pure (Map.insert name (modPath m, isFn) acc)
-        )
-        owners
-        ([(n, True) | n <- pubFnNames m] ++ [(n, False) | n <- pubStaticNames m])
+    fnNames m = [name | FnDecl _ name _ _ _ <- progFns (modProgram m)]
 
 assemble :: FilePath -> FilePath -> BuildM ()
 assemble asmPath objPath = gcc ["-c", asmPath, "-g", "-o", objPath]
