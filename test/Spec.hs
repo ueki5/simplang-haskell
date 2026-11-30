@@ -1,7 +1,7 @@
 module Main where
 
 import CodeGen (codegen)
-import Compiler (CompiledModule (..), Instr (..), Loc (..), StaticInit (..), compile, run)
+import Compiler (CompiledModule (..), FnSig (..), Instr (..), Loc (..), StaticInit (..), compile, mangle, moduleName, run)
 import Control.Exception (bracket)
 import Control.Monad (when)
 import Data.Either (isLeft, isRight)
@@ -860,9 +860,9 @@ main = hspec $ do
     it "let宣言（型注釈省略）: 関数呼び出しの戻り値型が推論される" $
       compileSource "fn f() -> i32 {\n1\n}\nfn main() -> i32 {\nlet x = f();\nx\n}"
         `shouldBe` Right
-          ( [("f", TyInt Signed W32, [Push 1, Label ".Lfn_end0"])],
+          ( [(sym "f", TyInt Signed W32, [Push 1, Label ".Lfn_end0"])],
             TyInt Signed W32,
-            [ICall "f" 0 1, Store W32 (-4), Load W32 (-4), Label ".Lfn_end1"]
+            [ICall (sym "f") 0 1, Store W32 (-4), Load W32 (-4), Label ".Lfn_end1"]
           )
     it "let宣言（型注釈省略）: 無型リテラルとboolの算術演算は型不一致エラー（inferMaybeTypeの単一化はi32/i64のみ検出しないが、後続のcompileExprTypedで検出される）" $
       compileSource "fn main() -> bool {\nlet x = 5 + true;\nx\n}"
@@ -1433,7 +1433,7 @@ main = hspec $ do
     it "Cのmainから9個の引数でpub fnを呼び出せる（ABIの互換）"
       $ withSources
         [ ("lib.sl", "pub fn w9(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64) -> i64 {\n((((((((a * 10 + b) * 10 + c) * 10 + d) * 10 + e) * 10 + f) * 10 + g) * 10 + h) * 10 + i)\n}\n"),
-          ("main.c", "#include <stdio.h>\nlong w9(long, long, long, long, long, long, long, long, long);\nint main(void) { printf(\"%ld\\n\", w9(1, 2, 3, 4, 5, 6, 7, 8, 9)); return 0; }\n")
+          ("main.c", "#include <stdio.h>\nlong _SL3lib2w9(long, long, long, long, long, long, long, long, long);\nint main(void) { printf(\"%ld\\n\", _SL3lib2w9(1, 2, 3, 4, 5, 6, 7, 8, 9)); return 0; }\n")
         ]
       $ \dir -> do
         build (BuildOpts [dir </> "lib.sl"] (dir </> "lib.o") ObjOnly Nothing) `shouldReturn` Right ()
@@ -1959,7 +1959,7 @@ main = hspec $ do
       finalTypeOf "fn main() -> &i64 {\nlet x = 1;\n&x\n}" `shouldBe` Right (TPtr (TyInt Signed W64))
     it "main以外の関数の命令列にmainは含まれない" $
       (\(fns, _, _) -> [name | (name, _, _) <- fns]) <$> compileSource "fn f() -> i64 { 1 }\nfn main() -> i64 { f() }\nfn g() -> i64 { 2 }"
-        `shouldBe` Right ["f", "g"]
+        `shouldBe` Right [sym "f", sym "g"]
 
   describe "compile + codegen + gcc（明示的なmainの結合テスト）" $ do
     it "mainからの早期return" $ do
@@ -2001,8 +2001,8 @@ main = hspec $ do
       parseProgram "fn main() {}\nimport \"a.sl\";" `shouldBe` Left "import must appear before other definitions"
 
   describe "import したfnの呼び出し（compile）" $ do
-    let importedSigs = Map.fromList [("add", ([TyInt Signed W64, TyInt Signed W64], TyInt Signed W64))]
-        compileWith sigs src = tokenize src >>= parse >>= compile sigs Map.empty
+    let importedSigs = Map.fromList [("add", FnSig [TyInt Signed W64, TyInt Signed W64] (TyInt Signed W64) "_SL4util3add")]
+        compileWith sigs src = tokenize src >>= parse >>= compile testModule sigs Map.empty
     it "importしたfnを呼び出せる" $
       fmap fst . cmMain <$> compileWith importedSigs "fn main() -> i64 { add(1, 2) }"
         `shouldBe` Right (Just (TyInt Signed W64))
@@ -2014,10 +2014,10 @@ main = hspec $ do
       compileWith importedSigs "fn add(a: i64, b: i64) -> i64 { a }\nfn main() {}"
         `shouldBe` Left "function already declared in imported file: add"
     it "import先のmainは取り込まない" $
-      compileWith (Map.fromList [("main", ([], TUnit))]) "fn main() {}" `shouldSatisfy` isRight
+      compileWith (Map.fromList [("main", FnSig [] TUnit "main")]) "fn main() {}" `shouldSatisfy` isRight
     it "mainが無くてもコンパイルできる" $
       (\m -> ([name | (name, _, _) <- cmFns m], fmap fst (cmMain m))) <$> compileWith Map.empty "fn f() -> i64 { 1 }"
-        `shouldBe` Right (["f"], Nothing)
+        `shouldBe` Right (["_SL4main1f"], Nothing)
 
   describe "codegen（公開シンボル・main の有無）" $ do
     it "各fnを.globlで公開する" $
@@ -2099,10 +2099,10 @@ main = hspec $ do
       withSources [("a.sl", "fn main() {}"), ("b.sl", "fn main() {}")] $ \dir -> do
         result <- build (BuildOpts [dir </> "a.sl", dir </> "b.sl"] (dir </> "prog") Link Nothing)
         result `shouldBe` Left ("function main is defined in multiple files: " ++ dir </> "a.sl " ++ dir </> "b.sl")
-    it "リンクする全ソースでfnが重複するとエラー" $
-      withSources [("a.sl", "fn main() {}\npub fn f() {}"), ("b.sl", "pub fn f() {}")] $ \dir -> do
-        result <- build (BuildOpts [dir </> "a.sl", dir </> "b.sl"] (dir </> "prog") Link Nothing)
-        result `shouldBe` Left ("function f is defined in both " ++ dir </> "a.sl and " ++ dir </> "b.sl")
+    it "別々のソースの同名のpub fnは、importで同時に見えなければリンクできる" $
+      withSources [("a.sl", "import \"c.sl\";\nfn main() -> i64 { f() * 10 + g() }\npub fn f() -> i64 { 1 }"), ("b.sl", "pub fn f() -> i64 { 2 }"), ("c.sl", "import \"b.sl\";\npub fn g() -> i64 { f() }")] $ \dir -> do
+        build (BuildOpts [dir </> "a.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "12\n"
     it "別ディレクトリの同名ソースは中間ファイル名が衝突するのでエラー" $
       withSources [("main.sl", "import \"x/u.sl\";\nimport \"y/u.sl\";\nfn main() {}"), ("x/u.sl", "fn f() {}"), ("y/u.sl", "fn g() {}")] $ \dir -> do
         result <- build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing)
@@ -2136,12 +2136,12 @@ main = hspec $ do
           `shouldReturn` unlines
             [ "CodegenInput",
               "    { public =",
-              "        [ \"f\"",
-              "        , \"S\"",
+              "        [ \"_SL3lib1f\"",
+              "        , \"_SL3lib1S\"",
               "        ]",
               "    , statics =",
               "        [",
-              "            ( \"S\"",
+              "            ( \"_SL3lib1S\"",
               "            , W64",
               "            ,",
               "                [ SInt 7 ]",
@@ -2149,7 +2149,7 @@ main = hspec $ do
               "        ]",
               "    , fns =",
               "        [",
-              "            ( \"f\"",
+              "            ( \"_SL3lib1f\"",
               "            , TyInt Signed W64",
               "            ,",
               "                [ Push 1",
@@ -2286,7 +2286,7 @@ main = hspec $ do
 
   describe "定数・static（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
-        compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile Map.empty Map.empty)
+        compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule Map.empty Map.empty)
     it "constの参照は値のPushになる" $
       compileSource "const N: i64 = 3;\nfn main() -> i64 { N }" `shouldBe` Right ([], TyInt Signed W64, [Push 3, Label ".Lfn_end0"])
     it "constは定数式をコンパイル時に評価する" $
@@ -2305,31 +2305,31 @@ main = hspec $ do
       compileSource "const N: usize = 5;\nconst M: u32 = N as u32 - 6;\nfn main() -> u32 { M }"
         `shouldBe` Right ([], TyInt Unsigned W32, [Push 4294967295, Label ".Lfn_end0"])
     it "staticの読み出しはLoadGlobalになる" $
-      compileSource "static X: i64 = 1;\nfn main() -> i64 { X }" `shouldBe` Right ([], TyInt Signed W64, [LoadGlobal W64 "X", Label ".Lfn_end0"])
+      compileSource "static X: i64 = 1;\nfn main() -> i64 { X }" `shouldBe` Right ([], TyInt Signed W64, [LoadGlobal W64 (sym "X"), Label ".Lfn_end0"])
     it "u32のstaticの読み出しはゼロ拡張する" $
       compileSource "static X: u32 = 1;\nfn main() -> u32 { X }"
-        `shouldBe` Right ([], TyInt Unsigned W32, [LoadGlobal W32 "X", IZext32, Label ".Lfn_end0"])
+        `shouldBe` Right ([], TyInt Unsigned W32, [LoadGlobal W32 (sym "X"), IZext32, Label ".Lfn_end0"])
     it "staticへの代入はStoreGlobalになる" $
       (\(_, _, is) -> is) <$> compileSource "static X: i32 = 1;\nfn main() { X = 2; }"
-        `shouldBe` Right [Push 2, StoreGlobal W32 "X", Push 0, Label ".Lfn_end0"]
+        `shouldBe` Right [Push 2, StoreGlobal W32 (sym "X"), Push 0, Label ".Lfn_end0"]
     it "staticの配列の添字アクセスはLoadGlobalAddrを基底にする" $
       (\(_, _, is) -> take 1 is) <$> compileSource "static T: [i64; 2] = [1, 2];\nfn main() -> i64 { T[1] }"
-        `shouldBe` Right [LoadGlobalAddr "T"]
+        `shouldBe` Right [LoadGlobalAddr (sym "T")]
     it "&staticはLoadGlobalAddrになる" $
       (\(_, _, is) -> is) <$> compileSource "static X: i64 = 1;\nfn main() -> &i64 { &X }"
-        `shouldBe` Right [LoadGlobalAddr "X", Label ".Lfn_end0"]
+        `shouldBe` Right [LoadGlobalAddr (sym "X"), Label ".Lfn_end0"]
     it "&staticは関数から返せる" $
       compileSource "static X: i64 = 1;\nfn f() -> &i64 { &X }\nfn main() -> i64 { *f() }" `shouldSatisfy` isRight
     it "compileはstaticの初期値を返す" $
       compileStatics "const N: i32 = 2;\nstatic A: [i32; 3] = [1, -N, 3];\nstatic B: u32 = 4294967295;\nstatic C: bool = true;\nstatic D: [i64; 3] = [7; 3];"
-        `shouldBe` Right [("A", W32, map SInt [1, -2, 3]), ("B", W32, [SInt 4294967295]), ("C", W32, [SInt 1]), ("D", W64, map SInt [7, 7, 7])]
+        `shouldBe` Right [(sym "A", W32, map SInt [1, -2, 3]), (sym "B", W32, [SInt 4294967295]), (sym "C", W32, [SInt 1]), (sym "D", W64, map SInt [7, 7, 7])]
     it "importしたconst/staticを参照できる" $
-      (tokenize "fn main() -> i64 { N + X }" >>= parse >>= compile Map.empty (Map.fromList [("N", (LConst 4, TyInt Signed W64)), ("X", (LStatic "X", TyInt Signed W64))]))
+      (tokenize "fn main() -> i64 { N + X }" >>= parse >>= compile testModule Map.empty (Map.fromList [("N", (LConst 4, TyInt Signed W64)), ("X", (LStatic "X", TyInt Signed W64))]))
         `shouldBe` Right (CompiledModule [] [] (Just (TyInt Signed W64, [Push 4, LoadGlobal W64 "X", IAdd W64, Label ".Lfn_end0"])) [])
 
   describe "定数・static（意味論エラー）" $ do
     let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
-        withImported globals src = fmap (const ()) (tokenize src >>= parse >>= compile Map.empty (Map.fromList globals))
+        withImported globals src = fmap (const ()) (tokenize src >>= parse >>= compile testModule Map.empty (Map.fromList globals))
     it "constへの代入はエラー" $
       compileSource "const N: i64 = 1;\nfn main() { N = 2; }" `shouldBe` Left "cannot assign to constant: N"
     it "&constはエラー" $
@@ -2450,10 +2450,10 @@ main = hspec $ do
       $ \dir -> do
         result <- build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing)
         result `shouldBe` Left (dir </> "a.sl: division by zero in constant expression: N")
-    it "リンクする全ソースでstaticが重複するとエラー" $
-      withSources [("a.sl", "pub static X: i64 = 1;\nfn main() {}"), ("b.sl", "pub static X: i64 = 2;")] $ \dir -> do
-        result <- build (BuildOpts [dir </> "a.sl", dir </> "b.sl"] (dir </> "prog") Link Nothing)
-        result `shouldBe` Left ("X is defined in both " ++ dir </> "a.sl and " ++ dir </> "b.sl")
+    it "別々のソースの同名のpub staticは、importで同時に見えなければリンクできる" $
+      withSources [("a.sl", "import \"c.sl\";\npub static X: i64 = 1;\nfn main() -> i64 { X * 10 + g() }"), ("b.sl", "pub static X: i64 = 2;"), ("c.sl", "import \"b.sl\";\npub fn g() -> i64 { X }")] $ \dir -> do
+        build (BuildOpts [dir </> "a.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "12\n"
     it "importしたconstと同名のconstを定義するとエラー" $
       withSources [("a.sl", "import \"b.sl\";\nconst N: i64 = 1;\nfn main() -> i64 { N + f() }"), ("b.sl", "pub const N: i64 = 2;\npub fn f() -> i64 { N }")] $ \dir -> do
         result <- build (BuildOpts [dir </> "a.sl"] (dir </> "prog") Link Nothing)
@@ -2464,36 +2464,36 @@ main = hspec $ do
         readProcess (dir </> "prog") [] "" `shouldReturn` "3\n"
 
   describe "ポインタ型のstatic（compile）" $ do
-    let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile Map.empty Map.empty)
+    let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule Map.empty Map.empty)
         compileSource src = tokenize src >>= parse >>= compileMain
     it "&staticとstaticの配列の&T[i]をアドレスの定数にする" $
       compileStatics "static C: i64 = 0;\nstatic T: [i64; 4] = [1, 2, 3, 4];\nstatic P: &i64 = &C;\nstatic Q: &[i64; 4] = &T;\nstatic R: &i64 = &T[2];"
         `shouldBe` Right
-          [ ("C", W64, [SInt 0]),
-            ("T", W64, map SInt [1, 2, 3, 4]),
-            ("P", W64, [SAddr "C" 0]),
-            ("Q", W64, [SAddr "T" 0]),
-            ("R", W64, [SAddr "T" 16])
+          [ (sym "C", W64, [SInt 0]),
+            (sym "T", W64, map SInt [1, 2, 3, 4]),
+            (sym "P", W64, [SAddr (sym "C") 0]),
+            (sym "Q", W64, [SAddr (sym "T") 0]),
+            (sym "R", W64, [SAddr (sym "T") 16])
           ]
     it "32bitの配列の要素のオフセットは4バイト単位" $
       compileStatics "const I: usize = 1;\nstatic T: [u32; 3] = [0u32; 3];\nstatic P: &u32 = &T[I + 1];"
-        `shouldBe` Right [("T", W32, map SInt [0, 0, 0]), ("P", W64, [SAddr "T" 8])]
+        `shouldBe` Right [(sym "T", W32, map SInt [0, 0, 0]), (sym "P", W64, [SAddr (sym "T") 8])]
     it "ポインタの配列とポインタへのポインタ" $
       compileStatics "static A: i64 = 1;\nstatic B: i64 = 2;\nstatic PS: [&i64; 2] = [&A, &B];\nstatic P: &i64 = &B;\nstatic PP: &&i64 = &P;\nstatic QS: [&i64; 2] = [&A; 2];"
         `shouldBe` Right
-          [ ("A", W64, [SInt 1]),
-            ("B", W64, [SInt 2]),
-            ("PS", W64, [SAddr "A" 0, SAddr "B" 0]),
-            ("P", W64, [SAddr "B" 0]),
-            ("PP", W64, [SAddr "P" 0]),
-            ("QS", W64, [SAddr "A" 0, SAddr "A" 0])
+          [ (sym "A", W64, [SInt 1]),
+            (sym "B", W64, [SInt 2]),
+            (sym "PS", W64, [SAddr (sym "A") 0, SAddr (sym "B") 0]),
+            (sym "P", W64, [SAddr (sym "B") 0]),
+            (sym "PP", W64, [SAddr (sym "P") 0]),
+            (sym "QS", W64, [SAddr (sym "A") 0, SAddr (sym "A") 0])
           ]
     it "後で宣言したstaticのアドレスも書ける" $
       compileStatics "static P: &bool = &B;\nstatic B: bool = true;"
-        `shouldBe` Right [("P", W64, [SAddr "B" 0]), ("B", W32, [SInt 1])]
+        `shouldBe` Right [(sym "P", W64, [SAddr (sym "B") 0]), (sym "B", W32, [SInt 1])]
     it "ポインタ型のstaticの読み書きはLoadGlobal/StoreGlobal W64になる" $
       (\(_, _, is) -> is) <$> compileSource "static X: i64 = 1;\nstatic Y: i64 = 2;\nstatic P: &i64 = &X;\nfn main() -> i64 { P = &Y; *P }"
-        `shouldBe` Right [LoadGlobalAddr "Y", StoreGlobal W64 "P", LoadGlobal W64 "P", LoadInd W64, Label ".Lfn_end0"]
+        `shouldBe` Right [LoadGlobalAddr (sym "Y"), StoreGlobal W64 (sym "P"), LoadGlobal W64 (sym "P"), LoadInd W64, Label ".Lfn_end0"]
 
   describe "ポインタ型のstatic（意味論エラー）" $ do
     let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
@@ -2664,9 +2664,79 @@ main = hspec $ do
       withSources [pubLib] $ \dir -> do
         build (BuildOpts [dir </> "lib.sl"] (dir </> "lib.s") AsmOnly Nothing) `shouldReturn` Right ()
         asm <- readFile (dir </> "lib.s")
-        asm `shouldContain` ".globl add"
-        asm `shouldNotContain` ".globl helper"
-        asm `shouldNotContain` ".globl CALLS"
+        asm `shouldContain` ".globl _SL3lib3add"
+        asm `shouldNotContain` ".globl _SL3lib6helper"
+        asm `shouldNotContain` ".globl _SL3lib5CALLS"
+
+  describe "名前マングリング（mangle・moduleName）" $ do
+    it "_SLに長さ付きのモジュール名と名前を続ける" $
+      mangle "util" "add" `shouldBe` "_SL4util3add"
+    it "数字か_で始まる要素は長さの後に区切りの_を挟む" $ do
+      mangle "1lib" "add" `shouldBe` "_SL4_1lib3add"
+      mangle "_tmp" "add" `shouldBe` "_SL4__tmp3add"
+    it "長さが2桁でも数えた長さを書く" $
+      mangle "samp015_0" "fibonacci_n" `shouldBe` "_SL9samp015_011fibonacci_n"
+    it "モジュール名はファイル名の-を_に置き換えたもの" $ do
+      moduleName "util" `shouldBe` Right "util"
+      moduleName "samp015-0" `shouldBe` Right "samp015_0"
+      moduleName "1lib" `shouldBe` Right "1lib"
+    it "英数字・_・-以外の文字を含むファイル名はエラー" $
+      moduleName "a.b" `shouldBe` Left "invalid module name: a.b (file name must consist of letters, digits, '_' and '-')"
+    it "空のファイル名はエラー" $
+      moduleName "" `shouldBe` Left "invalid module name:  (file name must consist of letters, digits, '_' and '-')"
+
+  describe "名前マングリング（compile）" $ do
+    let compileAs modName src = tokenize src >>= parse >>= compile modName Map.empty Map.empty
+        libSrc = "pub static X: i64 = 1;\nstatic P: &i64 = &X;\npub fn f() -> i64 { X }\nfn g() -> i64 { f() }\npub fn main() -> i64 { g() }"
+    it "fn・staticの公開シンボルはモジュール名でマングリングし、mainは含めない" $
+      cmPublic <$> compileAs "util" libSrc `shouldBe` Right ["_SL4util1f", "_SL4util1X"]
+    it "staticの初期値とアドレスの定数はシンボル名を使う" $
+      cmStatics <$> compileAs "util" libSrc `shouldBe` Right [("_SL4util1X", W64, [SInt 1]), ("_SL4util1P", W64, [SAddr "_SL4util1X" 0])]
+    it "fnの定義・呼び出し・staticの参照はシンボル名を使う" $
+      cmFns <$> compileAs "util" libSrc
+        `shouldBe` Right
+          [ ("_SL4util1f", TyInt Signed W64, [LoadGlobal W64 "_SL4util1X", Label ".Lfn_end0"]),
+            ("_SL4util1g", TyInt Signed W64, [ICall "_SL4util1f" 0 1, Label ".Lfn_end1"])
+          ]
+    it "mainはマングリングしない" $
+      fmap fst . cmMain <$> compileAs "util" libSrc `shouldBe` Right (Just (TyInt Signed W64))
+    it "importしたfnはシグネチャのシンボル名で呼び出す" $
+      (\m -> fmap snd (cmMain m)) <$> (tokenize "fn main() -> i64 { add(1) }" >>= parse >>= compile "main" (Map.fromList [("add", FnSig [TyInt Signed W64] (TyInt Signed W64) "_SL4util3add")]) Map.empty)
+        `shouldBe` Right (Just [Push 1, ICall "_SL4util3add" 1 1, Label ".Lfn_end0"])
+    it "エラーメッセージには元の名前を使う" $
+      compileAs "util" "fn f(x: i64) -> i64 { x }\nfn main() -> i64 { f() }" `shouldBe` Left "wrong number of arguments for f: expected 1, found 0"
+
+  describe "名前マングリング（Driver）" $ do
+    it "-Sの出力はimport先のモジュール名で呼び出し、mainはそのまま" $
+      withSources multiSources $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing) `shouldReturn` Right ()
+        asm <- readFile (dir </> "main.s")
+        asm `shouldContain` "call  _SL4util"
+        asm `shouldContain` ".globl main\nmain:"
+    it "ファイル名が識別子にならないソースはエラー" $
+      withSources [("a.b.sl", "fn main() {}")] $ \dir -> do
+        result <- build (BuildOpts [dir </> "a.b.sl"] (dir </> "prog") Link Nothing)
+        result `shouldBe` Left (dir </> "a.b.sl: invalid module name: a.b (file name must consist of letters, digits, '_' and '-')")
+    it "importしたソースのファイル名が識別子にならないとエラー" $
+      withSources [("main.sl", "import \"x.y.sl\";\nfn main() {}"), ("x.y.sl", "pub fn f() {}")] $ \dir -> do
+        result <- build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing)
+        result `shouldBe` Left (dir </> "x.y.sl: invalid module name: x.y (file name must consist of letters, digits, '_' and '-')")
+
+  describe "compile + codegen + gcc（名前マングリングの結合テスト）" $ do
+    it "putsと同名のfnを定義しても、ゼロ除算のエラー処理はlibcのputsを呼ぶ" $ do
+      (code, out) <- compileSourceAndRunExit "fn puts(x: i64) -> i64 { x }\nfn main() -> i64 {\n1 / (puts(1) - 1)\n}"
+      out `shouldBe` "division by zero"
+      code `shouldBe` ExitFailure 1
+    it "exitと同名のfnを定義しても、範囲外のエラー処理はlibcのexitで終了する" $ do
+      (code, out) <- compileSourceAndRunExit "fn exit(x: i64) -> i64 { x }\nfn main() -> i64 {\nlet a = [1, 2, 3];\na[exit(5) as usize]\n}"
+      out `shouldBe` "index out of bounds"
+      code `shouldBe` ExitFailure 1
+    it "printfと同名のstaticを定義しても、mainの結果を表示できる" $
+      compileSourceAndRun "static printf: i64 = 42;\nfn main() -> i64 { printf }" `shouldReturn` "42"
+    it "数字で始まるファイル名・-を含むファイル名のソースをimportできる" $
+      withSources [("main.sl", "import \"1lib.sl\";\nimport \"my-lib.sl\";\nfn main() -> i64 { f() * 10 + g() }"), ("1lib.sl", "pub fn f() -> i64 { 1 }"), ("my-lib.sl", "pub fn g() -> i64 { 2 }")] $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "12\n"
 
   describe "スライス（tokenize/parse）" $ do
     let parseSource src = tokenize src >>= fmap splitMain . parse
@@ -2726,7 +2796,7 @@ main = hspec $ do
     it "スライスの仮引数は2つの引数の位置を使い、添字は実行時の長さで検査する" $
       compileSource "fn f(s: &[i32], i: usize) -> i32 {\ns[i]\n}\nfn main() -> i32 {\nlet a = [1i32, 2i32];\nf(&a, 1)\n}"
         `shouldBe` Right
-          ( [ ( "f",
+          ( [ ( sym "f",
                 TyInt Signed W32,
                 [ StoreArg 0 W64 (-16),
                   StoreArg 1 W64 (-8),
@@ -2744,21 +2814,21 @@ main = hspec $ do
               )
             ],
             TyInt Signed W32,
-            [Push 1, Store W32 (-8), Push 2, Store W32 (-4), LoadAddr (-8), Push 2, Push 1, ICall "f" 3 1, Label ".Lfn_end1"]
+            [Push 1, Store W32 (-8), Push 2, Store W32 (-4), LoadAddr (-8), Push 2, Push 1, ICall (sym "f") 3 1, Label ".Lfn_end1"]
           )
     it "スライスを返す関数は戻り値の型を持ち、呼び出しは2スロットを返す" $ do
       let result = compileSource "fn id(s: &[bool]) -> &[bool] {\ns\n}\nfn main() -> bool {\nlet a = [true];\nid(&a)[0]\n}"
       fmap (\(fns, _, _) -> fns) result
-        `shouldBe` Right [("id", TSlice TBool, [StoreArg 0 W64 (-16), StoreArg 1 W64 (-8), Load W64 (-16), Load W64 (-8), Label ".Lfn_end0"])]
-      fmap (\(_, _, is) -> ICall "id" 2 2 `elem` is) result `shouldBe` Right True
+        `shouldBe` Right [(sym "id", TSlice TBool, [StoreArg 0 W64 (-16), StoreArg 1 W64 (-8), Load W64 (-16), Load W64 (-8), Label ".Lfn_end0"])]
+      fmap (\(_, _, is) -> ICall (sym "id") 2 2 `elem` is) result `shouldBe` Right True
     it "スライスを返す呼び出しの式文は2スロットを捨てる" $
       fmap (\(_, _, is) -> take 3 (drop 4 is)) (compileSource "fn id(s: &[i64]) -> &[i64] { s }\nfn main() {\nlet a = [1];\nid(&a);\n}")
-        `shouldBe` Right [ICall "id" 2 2, IPop, IPop]
+        `shouldBe` Right [ICall (sym "id") 2 2, IPop, IPop]
     it "配列のlen()は要素数、任意の式のスライスのlen()はINipで長さだけを残す" $ do
       fmap (\(_, _, is) -> drop 4 is) (compileSource "fn main() -> usize {\nlet a = [1, 2];\na.len()\n}")
         `shouldBe` Right [Push 2, Label ".Lfn_end0"]
       fmap (\(_, _, is) -> drop 2 is) (compileSource "fn id(s: &[i64]) -> &[i64] { s }\nfn main() -> usize {\nlet a = [1];\nid(&a).len()\n}")
-        `shouldBe` Right [LoadAddr (-8), Push 1, ICall "id" 2 2, INip, Label ".Lfn_end1"]
+        `shouldBe` Right [LoadAddr (-8), Push 1, ICall (sym "id") 2 2, INip, Label ".Lfn_end1"]
 
   describe "スライス（codegen）" $ do
     it "スライスを返す関数は末尾で%rdxと%raxへ取り出す" $
@@ -3145,12 +3215,20 @@ main = hspec $ do
       compileSourceAndRun "fn bump(p: &i64) {\nif *p < 10 { *p = *p + 1; }\n}\nfn count(p: &i64) {\nwhile *p < 5 { *p = *p + 1; }\n}\nfn main() -> i64 {\nlet x = 0;\ncount(&x);\nbump(&x);\nx\n}"
         `shouldReturn` "6"
 
+-- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
+testModule :: String
+testModule = "main"
+
+-- テストのソース（testModule）で定義した fn・static のシンボル名
+sym :: String -> String
+sym = mangle testModule
+
 -- 単一ソース（import なし）をコンパイルし、(main以外のfn, mainの戻り値型, mainの命令列) を返す。main は必須。
 -- 命令列を検査するテスト用（static の初期値・公開シンボルは返さない）
 compileMain :: Program -> Either String ([(String, Type, [Instr])], Type, [Instr])
 compileMain prog = do
   when (null [() | FnDecl _ "main" _ _ _ <- progFns prog]) $ Left "missing function: main"
-  m <- compile Map.empty Map.empty prog
+  m <- compile testModule Map.empty Map.empty prog
   case cmMain m of
     Just (mainType, mainInstrs) -> Right (cmFns m, mainType, mainInstrs)
     Nothing -> Left "missing function: main"
@@ -3189,7 +3267,7 @@ buildAndRun runBinary src =
   withSystemTempDirectory "hs006" $ \tmpDir -> do
     let asmPath = tmpDir </> "out.s"
         binPath = tmpDir </> "out"
-    case tokenize src >>= parse >>= compile Map.empty Map.empty of
+    case tokenize src >>= parse >>= compile testModule Map.empty Map.empty of
       Left err -> error ("compile failed: " ++ err)
       Right m -> do
         writeFile asmPath (codegen (cmPublic m) (cmStatics m) (cmFns m) (cmMain m))

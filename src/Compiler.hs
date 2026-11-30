@@ -1,8 +1,9 @@
-module Compiler (Instr (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticData, CompiledModule (..), compile, buildFnSigs, buildGlobals, publicNames, slotCount, run) where
+module Compiler (Instr (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticData, CompiledModule (..), compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, run) where
 
 import Control.Monad (foldM, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State (StateT, evalStateT, get, put)
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int32)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -214,10 +215,34 @@ cmpInstr ty signedInstr unsignedInstr = case intRepr ty of
   Just (Unsigned, _) -> unsignedInstr
   _ -> signedInstr
 
--- 関数シグネチャ表: 名前 -> (仮引数の型リスト, 戻り値の型)。
+-- fn のシグネチャ: 仮引数の型リスト, 戻り値の型, 呼び出すときのシンボル名（定義したソースのモジュール名でマングリングしたもの）
+data FnSig = FnSig {fsParams :: [Type], fsRet :: Type, fsSymbol :: String}
+  deriving (Show, Eq)
+
+-- 関数シグネチャ表: 名前 -> シグネチャ。
 -- 全fnの本体をコンパイルする前に一括構築する、コンパイル中不変のグローバルな読み取り専用テーブル
 -- （宣言順に依存しない相互再帰を可能にするための二パスコンパイルの核）。
-type FnSigs = Map String ([Type], Type)
+type FnSigs = Map String FnSig
+
+-- fn・static のシンボル名: `_SL` ＋ 長さ付きのモジュール名 ＋ 長さ付きの名前（例：util の add → _SL4util3add）。
+-- 数字か '_' で始まる要素は、長さとの境界が曖昧にならないよう、長さの後に区切りの '_' を挟む（Rust の v0 方式と同じ）。
+-- main は C のランタイムから呼ばれる入口なので、呼び出し側（buildFnSigs）でマングリングの対象から外す
+mangle :: String -> String -> String
+mangle modName name = "_SL" ++ part modName ++ part name
+  where
+    part str = show (length str) ++ separator str ++ str
+    separator (c : _) | isDigit c || c == '_' = "_"
+    separator _ = ""
+
+-- ソースファイルの basename（拡張子を除く）からモジュール名を求める。'-' は '_' に置き換える（Rust のクレート名と同じ）。
+-- シンボル名にそのまま書けるよう、置き換え後は ASCII の英数字と '_' だけでなければならない
+moduleName :: String -> Either String String
+moduleName base
+  | not (null name) && all isSymbolChar name = Right name
+  | otherwise = Left ("invalid module name: " ++ base ++ " (file name must consist of letters, digits, '_' and '-')")
+  where
+    name = map (\c -> if c == '-' then '_' else c) base
+    isSymbolChar c = isAsciiLower c || isAsciiUpper c || isDigit c || c == '_'
 
 -- グローバルの表: 名前 -> (場所, 型)。const は評価済みの値（LConst）、static はシンボル名（LStatic）を持つ。
 -- FnSigs と同じく、全fnの本体をコンパイルする前に構築するコンパイル中不変のテーブル
@@ -252,11 +277,11 @@ data CompiledModule = CompiledModule
 -- （同名ラベルの重複はアセンブル時に壊れるため）。
 -- mainは戻り値を表示して終了する特別な末尾（codegen側のepilogue）を持つため、他のfnとは分けて返す。
 -- main の有無はここでは検査しない（リンクする全ソースでちょうど1つあればよく、それはドライバが検査する）
-compile :: FnSigs -> Globals -> Program -> Either String CompiledModule
-compile importedSigs0 importedGlobals prog = do
+compile :: String -> FnSigs -> Globals -> Program -> Either String CompiledModule
+compile modName importedSigs0 importedGlobals prog = do
   let fnDecls = progFns prog
-  ownSigs <- buildFnSigs fnDecls
-  (ownGlobals, statics) <- buildGlobals (progGlobals prog)
+  ownSigs <- buildFnSigs modName fnDecls
+  (ownGlobals, statics) <- buildGlobals modName (progGlobals prog)
   -- fn・const・static は同じ名前空間を共有する
   case Map.keys (Map.intersection ownSigs ownGlobals) of
     (name : _) -> Left ("name already declared: " ++ name)
@@ -272,10 +297,12 @@ compile importedSigs0 importedGlobals prog = do
     (name : _) -> Left ("name already declared in imported file: " ++ name)
     [] -> Right ()
   (fns, mainPart) <- evalStateT (compileProgram (Map.union ownSigs importedSigs) (Map.union ownGlobals importedGlobals) fnDecls) 0
-  let public =
-        [name | FnDecl Public name _ _ _ <- fnDecls]
-          ++ [name | GlobalDecl Public GStatic name _ _ <- progGlobals prog]
-  Right (CompiledModule statics fns mainPart public)
+  -- fn・static は、アセンブリ上はマングリングしたシンボル名で定義・公開する
+  let symbol name = mangle modName name
+      public =
+        [symbol name | FnDecl Public name _ _ _ <- fnDecls, name /= "main"]
+          ++ [symbol name | GlobalDecl Public GStatic name _ _ <- progGlobals prog]
+  Right (CompiledModule statics [(symbol name, retTy, instrs) | (name, retTy, instrs) <- fns] mainPart public)
 
 -- import したソースから使える（pub を付けた）fn・const・static の名前
 publicNames :: Program -> [String]
@@ -658,7 +685,7 @@ inferMaybeType fnSigs env expr = do
     go (Call name args) =
       case Map.lookup name fnSigs of
         Nothing -> Left ("undeclared function: " ++ name)
-        Just (paramTys, retTy)
+        Just (FnSig paramTys retTy _)
           | length paramTys /= length args ->
               Left
                 ( "wrong number of arguments for "
@@ -777,8 +804,9 @@ validateFnShapes fnDecls = do
 -- 全fn定義からFnSigsを一括で作る（本体のコンパイルより前に行う1パス目）。
 -- シグネチャは宣言だけで確定する（仮引数の型注釈は必須、'->' 省略は ()）ため、関数本体や呼び出し箇所は見ない。
 -- 他のソースのfnも宣言さえあれば呼び出せるようにするための前提（複数ソースからのビルド）
-buildFnSigs :: [FnDecl] -> Either String FnSigs
-buildFnSigs fnDecls = do
+-- 呼び出しのシンボル名は、定義したソースのモジュール名 modName でマングリングする（main は除く）
+buildFnSigs :: String -> [FnDecl] -> Either String FnSigs
+buildFnSigs modName fnDecls = do
   validateFnShapes fnDecls
   let sigs = [(name, (map snd params, retTy)) | FnDecl _ name params retTy _ <- fnDecls]
   -- 配列はローカル変数専用のため、仮引数・戻り値の型には使えない
@@ -792,16 +820,19 @@ buildFnSigs fnDecls = do
   case lookup "main" sigs of
     Just (_, retTy@(TSlice _)) -> Left ("invalid return type for main: " ++ typeName retTy)
     _ -> Right ()
-  pure (Map.fromList sigs)
+  pure (Map.fromList [(name, FnSig paramTys retTy (symbol name)) | (name, (paramTys, retTy)) <- sigs])
   where
+    symbol "main" = "main"
+    symbol name = mangle modName name
     isArrayType (TArray _ _) = True
     isArrayType _ = False
 
 -- 1ソース分の const/static の定義からグローバルの表と static の初期値を作る。
 -- 型を検査し、初期値（定数式）をコンパイル時に評価する。定数式から参照できるのは同じソースの const だけで
 -- （import したソースの const は参照できない）、宣言順によらず参照できるよう依存する const を先に評価する
-buildGlobals :: [GlobalDecl] -> Either String (Globals, [StaticData])
-buildGlobals decls = do
+-- static のシンボル名（場所・初期値・アドレスの定数）は、モジュール名 modName でマングリングする
+buildGlobals :: String -> [GlobalDecl] -> Either String (Globals, [StaticData])
+buildGlobals modName decls = do
   _ <- foldM addName Map.empty decls
   mapM_ checkGlobalType decls
   let constDecls = Map.fromList [(name, (ty, e)) | GlobalDecl _ GConst name ty e <- decls]
@@ -812,9 +843,13 @@ buildGlobals decls = do
   let globals =
         Map.union
           (Map.map (\(v, ty) -> (LConst v, ty)) consts)
-          (Map.fromList [(name, (LStatic name, ty)) | GlobalDecl _ GStatic name ty _ <- decls])
-  Right (globals, statics)
+          (Map.fromList [(name, (LStatic (symbol name), ty)) | GlobalDecl _ GStatic name ty _ <- decls])
+  -- 初期値の評価は元の名前で行い、最後にシンボル名へ置き換える
+  Right (globals, [(symbol name, w, map symbolInit vs) | (name, w, vs) <- statics])
   where
+    symbol = mangle modName
+    symbolInit (SAddr x off) = SAddr (symbol x) off
+    symbolInit v = v
     addName seen (GlobalDecl _ _ name _ _)
       | Map.member name seen = Left ("name already declared: " ++ name)
       | otherwise = Right (Map.insert name () seen)
@@ -1060,7 +1095,7 @@ compileExprTyped _ _ (Call "main" _) = failC "cannot call main"
 compileExprTyped ctx expected (Call name args) =
   case Map.lookup name (ctxSigs ctx) of
     Nothing -> failC ("undeclared function: " ++ name)
-    Just (paramTys, retTy)
+    Just (FnSig paramTys retTy sym)
       | retTy /= expected ->
           failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName retTy)
       | length paramTys /= length args ->
@@ -1074,7 +1109,7 @@ compileExprTyped ctx expected (Call name args) =
             )
       | otherwise -> do
           argInstrs <- zipWithM (compileExprTyped ctx) paramTys args
-          pure (concat argInstrs ++ [ICall name (sum (map slotCount paramTys)) (slotCount retTy)])
+          pure (concat argInstrs ++ [ICall sym (sum (map slotCount paramTys)) (slotCount retTy)])
 -- [let ]xxx = &lvalue;（lvalueの実効アドレスを計算する。expectedはlvalue自身の型をTPtrで包んだものでなければならない）
 compileExprTyped ctx expected (AddrOf e) = do
   (pointeeTy, instrs) <- addressOf ctx e

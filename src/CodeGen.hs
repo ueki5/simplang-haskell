@@ -123,7 +123,8 @@ printfEpilogue label =
     "    ret"
   ]
 
--- ゼロ除算・配列の範囲外アクセス時のエラー処理は全関数で共通、ファイル全体で一度だけ出力する
+-- ゼロ除算・配列の範囲外アクセス時のエラー処理は全関数で共通、ファイル全体で一度だけ出力する。
+-- ユーザーの fn・static のシンボル名は _SL で始まる（Compiler の mangle）ので、puts・exit は常に libc のものに解決される
 runtimeErrors :: [String]
 runtimeErrors =
   [ ".Ldiv_zero_error:",
