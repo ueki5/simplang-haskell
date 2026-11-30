@@ -35,14 +35,16 @@ fn main() -> i64 {
 ```
 program     ::= import-decl* item*
 import-decl ::= 'import' STRING ';'
-item        ::= 'pub'? (fn-decl | const-decl | static-decl)
+item        ::= 'pub'? (fn-decl | const-decl | static-decl) | extern-block
 fn-decl     ::= 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')' ('->' type)? block
 block       ::= '{' stmt* expr? '}'
 const-decl  ::= 'const' IDENT ':' type '=' expr ';'
 static-decl ::= 'static' IDENT ':' type '=' expr ';'
+extern-block ::= 'extern' STRING '{' extern-fn* '}'
+extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')' ('->' type)? ';'
 ```
 
-- トップレベルには `import`、`fn` 定義、`const`/`static` の定義だけを書ける（文・式は書けない）。`import` は他の定義より前に書く
+- トップレベルには `import`、`fn` 定義、`const`/`static` の定義、`extern "C"` ブロック（→ 9）だけを書ける（文・式は書けない）。`import` は他の定義より前に書く
 - fn・const・static の定義には `pub` を付けられる。`pub` の定義だけを import したソースから使える（→ 8）
 - `fn main()` がプログラムの入口。リンクする全ソースを通してちょうど1つ必要（→ 5.3）
 - fn・const・static の宣言順に意味は無い（後で定義した fn も、相互再帰も呼べる。後で定義した const も参照できる）
@@ -276,6 +278,7 @@ fn main() -> i64 { add(1) }     // BASE は非公開なので main.sl からは�
 - 公開範囲が制御するのは名前で参照できる範囲だけで、pub の static・fn を通して得たポインタからは、非公開の static も読み書きできる
 - パスは import を書いたソースのディレクトリからの相対パスで、拡張子は `.sl`
 - 取り込むのは**直接** import したソースの定義だけ（import 先がさらに import しているソースの定義は使えない）。import 先の `main` は取り込まない
+- `extern "C"` ブロックの pub の宣言も、fn と同じく import したソースから呼べる（→ 9）
 - 自ソースと import 先の pub の定義、または import 先どうしの pub の定義が同名だとエラー（import 先の非公開の定義とは同名でもよい）。import の循環は許される
 - 定数式からは import した const を参照できない（fn の本体からは参照できる）
 - 名前空間の構文（`util::add` のような修飾名）は無い。名前で参照できる範囲は、上の import の規則だけで決まる
@@ -286,3 +289,27 @@ fn main() -> i64 { add(1) }     // BASE は非公開なので main.sl からは�
 - main は `pub` の有無によらずプログラムの入口として公開される（`pub fn main` と書いてもよい）
 
 ビルドの方法は `docs/cli.md` を参照。
+
+## 9. C の関数の呼び出し
+
+```
+extern "C" {
+    fn putchar(c: i32) -> i32;
+    pub fn labs(x: i64) -> i64;
+}
+
+fn main() -> i64 {
+    putchar(72);
+    putchar(10);
+    labs(-5)        // H と改行を出力した後、5 を表示する
+}
+```
+
+- `extern "C" { … }` の中に、本体の無い fn の宣言を `;` で終えて並べると、その C の関数を simplang の fn と同じ書き方で呼び出せる。ブロックはトップレベルに何個でも書け、空でもよい
+- ABI の文字列は `"C"` だけ（省略・ほかの文字列はエラー）
+- 呼び出しは、宣言した名前のまま（マングリングせずに）行い、リンク時に解決される。リンクするのは gcc の既定のライブラリ（libc）だけで、定義が見つからなければリンクのエラーになる。自作の C の関数を使うときは、`-c` で作った .o を C の .o と gcc でリンクする
+- `pub` は宣言ごとに付ける（`pub extern "C" { … }` はエラー）。pub の宣言は import したソースから呼べる
+- 宣言の名前は fn・const・static と同じ名前空間にあり、同名はエラー。`main` は宣言できない
+- 仮引数に使える型は整数型・bool・ポインタ、戻り値の型はそれらと `()`（C の `void`）。スライス・配列・`()` の仮引数はエラー（`type not allowed in extern function signature: &[i64] (f)`）
+- 引数の渡し方は simplang の fn と同じ SysV AMD64 ABI（7個目以降はスタック渡し）。C の関数の戻り値の、型の幅より上のビットは不定なので、呼び出しの直後に正規化する（i32 は符号拡張、u32 はゼロ拡張、bool は下位 8bit のゼロ拡張、`()` は 0）
+- 可変長引数の関数（`printf` など）は宣言できない。Rust と異なり、呼び出しに `unsafe` は要らない（simplang に unsafe は無い）

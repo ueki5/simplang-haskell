@@ -12,7 +12,7 @@
   → compile        (src/Compiler.hs)  型検査 + 定数式の評価 + 中間命令列への変換    Program → [Instr]（fn ごと）+ static の初期値
   → codegen        (src/CodeGen.hs)   x86-64 AT&T 構文アセンブリ    [Instr] → String
   → gcc -c         (src/Driver.hs)    アセンブル                    .s → .o
-  → gcc            (src/Driver.hs)    リンク（libc の printf/puts/exit を使う）  .o... → 実行ファイル
+  → gcc            (src/Driver.hs)    リンク（libc の printf/puts/exit と、extern "C" で宣言した関数を使う）  .o... → 実行ファイル
 ```
 
 コンパイルはソースファイル単位で行い、他のソースの fn はシグネチャ（定義したソースのモジュール名でマングリングしたシンボル名を含む）だけを使って呼び出す（本体はリンク時に解決される）。他のソースの static は型とシンボル名だけを使って参照し、const は評価済みの値を取り込む。
@@ -34,8 +34,9 @@
 
 ```haskell
 -- AST（src/Parser.hs）
-data Program    = Program { progImports :: [FilePath], progGlobals :: [GlobalDecl], progFns :: [FnDecl] }
+data Program    = Program { progImports :: [FilePath], progGlobals :: [GlobalDecl], progFns :: [FnDecl], progExterns :: [ExternFn] }
 data FnDecl     = FnDecl Visibility String [(String, Type)] Type Body   -- 公開範囲, 名前, 仮引数, 戻り値型, 本体
+data ExternFn   = ExternFn Visibility String [(String, Type)] Type      -- extern "C" の宣言：公開範囲, 名前, 仮引数, 戻り値型（本体なし）
 type Body       = ([Stmt], Expr)                                        -- 文の列 + 末尾式（fn 本体・ブロック・if/while の本体）
 -- Expr の with-block 式：Block Body（ブロック式）、If [(Expr, Body)] (Maybe Body)（if 式）、While Expr Body（while 式）
 -- Stmt の SExprWithBlock Expr は、with-block 式を ';' 無しで文の位置に置いたもの（値は () でなければならない）
@@ -56,13 +57,13 @@ data Type = TyInt Signedness Width          -- i32 / i64 / u32 / u64
 data Loc     = LLocal Int | LStatic String | LConst Int   -- %rbp 相対オフセット / static のシンボル名 / const の値
 type Env     = [Map String (Loc, Type)]     -- 変数名 → (場所, 型)。スコープのスタック（先頭が最内側、末尾がグローバル）
 data Ctx     = Ctx { ctxSigs :: FnSigs, ctxEnv :: Env, ctxCursor :: Int, ctxLoop :: LoopCtx, ctxReturn :: ReturnCtx }  -- 文・式のコンパイルの文脈
-data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String }  -- 仮引数の型, 戻り値型, 呼び出すシンボル名
+data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fsExtern :: Bool }  -- 仮引数の型, 戻り値型, 呼び出すシンボル名, extern "C" の宣言か
 type FnSigs  = Map String FnSig             -- fn 名 → シグネチャ
 type Globals = Map String (Loc, Type)       -- const/static 名 → (LConst 値 / LStatic 名, 型)
 data StaticInit = SInt Int | SAddr String Int   -- static の初期値の要素：整数 / アドレスの定数（シンボル名, バイトオフセット）
 type StaticData = (String, Width, [StaticInit])  -- static の初期値（シンボル名, 要素の格納幅, 値の列）
 data CompiledModule = CompiledModule { cmStatics :: [StaticData], cmFns :: [(String, Type, [Instr])], cmMain :: Maybe (Type, [Instr]) }  -- fn は (名前, 戻り値の型, 命令列)
-data Instr   = Push Int | IAdd Width | ... | Jmp String | JmpDrop String | ICall String Int Int | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ）
+data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ）
 ```
 
 ## 4. パーサ
@@ -75,13 +76,14 @@ data Instr   = Push Int | IAdd Width | ... | Jmp String | JmpDrop String | ICall
 - 文の判別（`parseStmts`）：キーワード、または `IDENT =`（先読み2トークン）で判別する。戻り値は (文の列, 末尾式として読んだ with-block 式, 残りのトークン列)。`{`・`if`・`while` なら with-block 式を読み、直後が `}` ならそれを末尾式として返し（外側の `parseBlockBody` は読み直さない。読み直すと入れ子の深さに対して指数時間になる）、それ以外は `SExprWithBlock`。どれでもなければ式を試し読みし、次が `=` なら場所式への代入 `SAssignPlace`、`;` なら式文 `SExpr`、それ以外なら文の列の終わり（末尾式）として元のトークン列で戻り、`parseBlockBody` が読み直す
 - 脱糖：ブロック（fn 本体を含む）の末尾式の省略と `return;` は `UnitLit` に、`->` の省略は戻り値型 `TUnit` にする。AST 上は末尾式・return の値が常に存在する
 - 型サフィックス付き整数リテラル（`9999i64`）は字句解析で1トークン `TIntSuffixed` にまとめる。サフィックスの直後が識別子の構成文字なら（`10i64x`）サフィックスとみなさない
-- トップレベル（`parseItems`）は `fn` / `const` / `static` を混在して読み、`progGlobals` と `progFns` に振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる
+- トップレベル（`parseItems`）は `fn` / `const` / `static` / `extern` を混在して読み、`progGlobals`・`progFns`・`progExterns` に振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる
+- `extern` ブロック（`parseExternBlock`）は ABI の文字列が `"C"` であることを検査し、`'pub'? 'fn' シグネチャ ';'` を `}` まで読む。シグネチャ（名前・仮引数・戻り値型）は fn 定義と共通の `parseFnSignature` で読む。`pub extern` はエラー
 
 ## 5. 型検査と IR 生成
 
 ### 5.1 二パス構成
 
-1. `buildFnSigs modName`：全 fn の宣言から `FnSigs` を作る。シンボル名は `mangle modName name`（main は `main` のまま。→ 6「シンボル名」）。重複定義・`main` の引数なし（`validateFnShapes`）と、シグネチャ中の配列型の禁止・`main` の戻り値のスライスの禁止を検査する。本体は見ないので宣言順に依存しない
+1. `buildFnSigs modName`：全 fn の宣言から `FnSigs` を作る。シンボル名は `mangle modName name`（main は `main` のまま。→ 6「シンボル名」）。重複定義・`main` の引数なし（`validateFnShapes`）と、シグネチャ中の配列型の禁止・`main` の戻り値のスライスの禁止を検査する。本体は見ないので宣言順に依存しない。`extern "C"` の宣言（`progExterns`）も同じ表に入れる（`validateExterns`：fn・他の宣言との重複、`main` の禁止、型の制限。`fsSymbol` は宣言した名前そのまま、`fsExtern = True`）
 2. `buildGlobals modName`：全 const/static の宣言から `Globals` と static の初期値を作る（→ 5.9）。初期値は元の名前で評価し、static の場所（`LStatic`）・初期値（`StaticData`）・アドレスの定数（`SAddr`）の名前を最後にシンボル名へ置き換える
 3. `compile modName importedSigs importedGlobals prog`：自ソースと import 先の fn シグネチャ（`main` を除く）・グローバルをマージし（fn・const・static は同じ名前空間で、同名はエラー）、各 fn の本体を `compileFnDecl` でコンパイルする。結果の `CompiledModule` の fn の名前（`cmFns`）と、`.globl` にする pub の fn・static の名前（`cmPublic`）はシンボル名。名前解決・エラーメッセージには元の名前を使う
 
@@ -152,6 +154,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 整数型の判定・命令選択は `TyInt` へ直接マッチせず、`intRepr :: Type -> Maybe (Signedness, Width)` を経由する（usize は `(Unsigned, W64)` に分解される。コード生成は u64 と同一だが型としては区別される）
 - 操作スタック上の値は常に 64bit で、不変条件は「**i32 は符号拡張済み、u32 はゼロ拡張済み、i64/u64/usize はそのまま**」
 - 加減乗は符号によらず下位ビットが同じなので命令を共用し、u32 のみ直後に `IZext32` を付ける（`arithFixup`）。`Load W32`/`LoadInd W32` は符号拡張するので、u32 の読み出し後にも `IZext32` を付ける（`loadFixup`）
+- C の関数（`fsExtern`）の戻り値は型の幅より上のビットが不定なので、`ICall` の直後に正規化する（`externRetFixup`：i32 は `ISext32`、u32 は `IZext32`、bool は `IZext8`、`()` は `IPop`・`Push 0`）。simplang の fn は正規形を返すので不要
 - 除算は符号なしなら `IDivU`、大小比較は符号なしなら `ICmpLtU` 等（`cmpInstr`）
 - キャスト（`castInstrs`）：32bit への変換はキャスト先の符号で正規化（`ISext32` / `IZext32`）、32→64bit の拡大はキャスト元の符号で拡張、64bit 同士は命令なし
 - bool と () は 32bit スロットに格納する（() は常に 0）。ポインタは指す先によらず 8 バイト（`storageWidth`）

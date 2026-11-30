@@ -1,4 +1,4 @@
-module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), GlobalKind (..), GlobalDecl (..), Width (..), Signedness (..), Type (..), Program (..), Body, intRepr, tokenize, parse) where
+module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), Width (..), Signedness (..), Type (..), Program (..), Body, intRepr, tokenize, parse) where
 
 import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
 import Data.List (stripPrefix)
@@ -23,6 +23,7 @@ data Token
   | TConst
   | TStatic
   | TPub
+  | TExtern
   | -- 文字列リテラル `"..."`（import のパス指定にのみ使う。エスケープは無い）
     TString String
   | TArrow
@@ -124,6 +125,11 @@ data Visibility = Private | Public
 data FnDecl = FnDecl Visibility String [(String, Type)] Type Body
   deriving (Show, Eq)
 
+-- extern "C" ブロックの中の C の関数の宣言: 公開範囲, 名前, 仮引数(名前, 型)の列, 戻り値の型（本体は無い）。
+-- 呼び出しはマングリングしない宣言どおりの名前で行う
+data ExternFn = ExternFn Visibility String [(String, Type)] Type
+  deriving (Show, Eq)
+
 -- トップレベルの const（コンパイル時定数）と static（静的領域に置くグローバル変数）の区別
 data GlobalKind = GConst | GStatic
   deriving (Show, Eq)
@@ -138,7 +144,9 @@ data GlobalDecl = GlobalDecl Visibility GlobalKind String Type Expr
 data Program = Program
   { progImports :: [FilePath],
     progGlobals :: [GlobalDecl],
-    progFns :: [FnDecl]
+    progFns :: [FnDecl],
+    -- extern "C" ブロックで宣言した C の関数（全ブロックの宣言を出現順に並べたもの）
+    progExterns :: [ExternFn]
   }
   deriving (Show, Eq)
 
@@ -197,6 +205,7 @@ tokenize (c : cs)
             "const" -> (TConst :) <$> tokenize rest
             "static" -> (TStatic :) <$> tokenize rest
             "pub" -> (TPub :) <$> tokenize rest
+            "extern" -> (TExtern :) <$> tokenize rest
             _ -> (TIdent ident :) <$> tokenize rest
   | c == '"' =
       case break (\ch -> ch == '"' || ch == '\n') cs of
@@ -242,7 +251,9 @@ matchIntSuffix s
 --
 -- program    ::= import-decl* item*（トップレベルに文・式は書けない。import は他の定義より前にのみ書ける）
 -- import-decl ::= 'import' STRING ';'
--- item       ::= 'pub'? (fn-decl | const-decl | static-decl)（pub の無い定義は非公開）
+-- item       ::= 'pub'? (fn-decl | const-decl | static-decl) | extern-block（pub の無い定義は非公開）
+-- extern-block ::= 'extern' STRING '{' extern-fn* '}'（STRING は "C" のみ）
+-- extern-fn  ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')' ('->' type)? ';'
 -- const-decl ::= 'const' IDENT ':' type '=' expr ';'
 -- static-decl ::= 'static' IDENT ':' type '=' expr ';'
 -- fn-decl    ::= 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')' ('->' type)? block
@@ -279,8 +290,8 @@ type ParseResult a = Either String (a, [Token])
 parse :: [Token] -> Either String Program
 parse tokens = do
   (imports, rest) <- parseImports tokens
-  (globals, fns) <- parseItems rest
-  Right (Program imports globals fns)
+  (globals, fns, externs) <- parseItems rest
+  Right (Program imports globals fns externs)
 
 -- import-decl ::= 'import' STRING ';'
 parseImports :: [Token] -> ParseResult [FilePath]
@@ -291,30 +302,64 @@ parseImports (TImport : TString _ : _) = Left "expected ';' after import"
 parseImports (TImport : _) = Left "expected string literal after import"
 parseImports tokens = Right ([], tokens)
 
--- item*（const/static の定義と fn 定義を、それぞれ出現順に集める）
-parseItems :: [Token] -> Either String ([GlobalDecl], [FnDecl])
-parseItems [] = Right ([], [])
+-- item*（const/static の定義、fn 定義、extern ブロックの宣言を、それぞれ出現順に集める）
+type Items = ([GlobalDecl], [FnDecl], [ExternFn])
+
+parseItems :: [Token] -> Either String Items
+parseItems [] = Right ([], [], [])
 parseItems (TPub : rest) = case rest of
   (t : _) | t `elem` [TFn, TConst, TStatic] -> parseItem Public rest
+  -- Rust と同じく、公開範囲はブロックの中の宣言ごとに付ける
+  (TExtern : _) -> Left "pub is not allowed on extern block (put pub on each declaration)"
   _ -> Left "expected 'fn', 'const' or 'static' after pub"
 parseItems tokens = parseItem Private tokens
 
-parseItem :: Visibility -> [Token] -> Either String ([GlobalDecl], [FnDecl])
+parseItem :: Visibility -> [Token] -> Either String Items
 parseItem vis (TFn : rest) = do
   (fnDecl, rest') <- parseFnDecl vis rest
-  (globals, fns) <- parseItems rest'
-  Right (globals, fnDecl : fns)
+  (globals, fns, externs) <- parseItems rest'
+  Right (globals, fnDecl : fns, externs)
 parseItem vis (TConst : rest) = parseGlobalItem vis GConst "const" rest
 parseItem vis (TStatic : rest) = parseGlobalItem vis GStatic "static" rest
+parseItem _ (TExtern : rest) = do
+  (decls, rest') <- parseExternBlock rest
+  (globals, fns, externs) <- parseItems rest'
+  Right (globals, fns, decls ++ externs)
 parseItem _ (TImport : _) = Left "import must appear before other definitions"
-parseItem _ (t : _) = Left ("expected 'fn', 'const' or 'static' at top level, got: " ++ show t)
-parseItem _ [] = Right ([], [])
+parseItem _ (t : _) = Left ("expected 'fn', 'const', 'static' or 'extern' at top level, got: " ++ show t)
+parseItem _ [] = Right ([], [], [])
 
-parseGlobalItem :: Visibility -> GlobalKind -> String -> [Token] -> Either String ([GlobalDecl], [FnDecl])
+parseGlobalItem :: Visibility -> GlobalKind -> String -> [Token] -> Either String Items
 parseGlobalItem vis kind keyword tokens = do
   (decl, rest) <- parseGlobalDecl vis kind keyword tokens
-  (globals, fns) <- parseItems rest
-  Right (decl : globals, fns)
+  (globals, fns, externs) <- parseItems rest
+  Right (decl : globals, fns, externs)
+
+-- extern-block ::= 'extern' STRING '{' extern-fn* '}'（先頭の 'extern' は呼び出し側で消費済み）。
+-- 呼び出し規約は C だけに対応する（Rust と異なり、ABI の文字列は省略できない）
+parseExternBlock :: [Token] -> ParseResult [ExternFn]
+parseExternBlock (TString "C" : TLBrace : rest) = go rest
+  where
+    go (TRBrace : rest') = Right ([], rest')
+    go (TPub : TFn : rest') = item Public rest'
+    go (TFn : rest') = item Private rest'
+    go [] = Left "expected closing brace"
+    go (t : _) = Left ("expected 'fn' in extern block, got: " ++ show t)
+    item vis tokens = do
+      (decl, rest') <- parseExternFn vis tokens
+      (decls, rest'') <- go rest'
+      Right (decl : decls, rest'')
+parseExternBlock (TString "C" : _) = Left "expected '{' after extern \"C\""
+parseExternBlock (TString abi : _) = Left ("unsupported ABI: \"" ++ abi ++ "\"")
+parseExternBlock _ = Left "expected ABI string after extern"
+
+-- extern-fn ::= 'pub'? 'fn' IDENT '(' params ')' ('->' type)? ';'（'pub' と 'fn' は呼び出し側で消費済み）
+parseExternFn :: Visibility -> [Token] -> ParseResult ExternFn
+parseExternFn vis tokens = do
+  (name, params, retTy, rest) <- parseFnSignature tokens
+  case rest of
+    (TSemicolon : rest') -> Right (ExternFn vis name params retTy, rest')
+    _ -> Left "expected ';' after extern function declaration"
 
 -- const-decl / static-decl（先頭の 'const'/'static' は呼び出し側で消費済み）。
 -- 型注釈は必須（fnのシグネチャと同じく、宣言だけで型を確定させる）
@@ -333,6 +378,14 @@ parseGlobalDecl vis kind keyword tokens = do
 -- fn定義（先頭の'fn'は呼び出し側で消費済み）
 parseFnDecl :: Visibility -> [Token] -> ParseResult FnDecl
 parseFnDecl vis tokens = do
+  (name, params, retTy, rest) <- parseFnSignature tokens
+  rest' <- expectToken TLBrace rest
+  (body, rest'') <- parseBlockBody rest'
+  Right (FnDecl vis name params retTy body, rest'')
+
+-- fn のシグネチャ: IDENT '(' params ')' ('->' type)?（fn 定義と extern の宣言で共用する）
+parseFnSignature :: [Token] -> Either String (String, [(String, Type)], Type, [Token])
+parseFnSignature tokens = do
   (name, rest) <- expectIdent tokens
   rest' <- expectToken TLParen rest
   (params, rest'') <- parseParamList rest'
@@ -340,9 +393,7 @@ parseFnDecl vis tokens = do
   (retTy, rest3) <- case rest'' of
     (TArrow : rest2) -> parseTypeAnnotation rest2
     _ -> Right (TUnit, rest'')
-  rest5 <- expectToken TLBrace rest3
-  (body, rest6) <- parseBlockBody rest5
-  Right (FnDecl vis name params retTy body, rest6)
+  Right (name, params, retTy, rest3)
 
 -- block ::= '{' stmt* expr? '}'（'{' は呼び出し側で消費済み、終端の '}' はここで消費する）。
 -- fn本体・ブロック式・if/while式の本体で共用する。末尾式の省略（直後が '}'）は () とする

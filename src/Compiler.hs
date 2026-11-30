@@ -9,7 +9,7 @@ import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (listToMaybe, mapMaybe, maybeToList)
 import Data.Word (Word32, Word64)
-import Parser (Body, Expr (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), Type (..), Visibility (..), Width (..), intRepr)
+import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), Type (..), Visibility (..), Width (..), intRepr)
 
 -- -- Debug Printサンプル（pTraceShow: 純粋関数内, pTraceShowM: モナド内）
 -- import Debug.Pretty.Simple (pTraceShow, pTraceShowM)
@@ -57,6 +57,8 @@ data Instr
     ISext32
   | -- 下位32bitをゼロ拡張して64bitへ戻す（u32 の正規化。as u32 や u32 の演算・読み出しの後に使う）
     IZext32
+  | -- 下位8bitをゼロ拡張して64bitへ戻す（C の関数が返した _Bool の正規化。上位ビットは不定なため）
+    IZext8
   | -- ローカル変数の%rbp相対実効アドレスを計算しpushする（&lvalue 用）
     LoadAddr Int
   | -- 操作スタック先頭のアドレスをpopし、指定幅でその先の値をロードして
@@ -215,8 +217,9 @@ cmpInstr ty signedInstr unsignedInstr = case intRepr ty of
   Just (Unsigned, _) -> unsignedInstr
   _ -> signedInstr
 
--- fn のシグネチャ: 仮引数の型リスト, 戻り値の型, 呼び出すときのシンボル名（定義したソースのモジュール名でマングリングしたもの）
-data FnSig = FnSig {fsParams :: [Type], fsRet :: Type, fsSymbol :: String}
+-- fn のシグネチャ: 仮引数の型リスト, 戻り値の型, 呼び出すときのシンボル名（定義したソースのモジュール名でマングリングしたもの。
+-- extern "C" の宣言は宣言どおりの名前）, extern "C" の宣言か（呼び出しの後に戻り値を正規形へ揃える必要がある）
+data FnSig = FnSig {fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fsExtern :: Bool}
   deriving (Show, Eq)
 
 -- 関数シグネチャ表: 名前 -> シグネチャ。
@@ -280,7 +283,7 @@ data CompiledModule = CompiledModule
 compile :: String -> FnSigs -> Globals -> Program -> Either String CompiledModule
 compile modName importedSigs0 importedGlobals prog = do
   let fnDecls = progFns prog
-  ownSigs <- buildFnSigs modName fnDecls
+  ownSigs <- buildFnSigs modName fnDecls (progExterns prog)
   (ownGlobals, statics) <- buildGlobals modName (progGlobals prog)
   -- fn・const・static は同じ名前空間を共有する
   case Map.keys (Map.intersection ownSigs ownGlobals) of
@@ -308,6 +311,7 @@ compile modName importedSigs0 importedGlobals prog = do
 publicNames :: Program -> [String]
 publicNames prog =
   [name | FnDecl Public name _ _ _ <- progFns prog]
+    ++ [name | ExternFn Public name _ _ <- progExterns prog]
     ++ [name | GlobalDecl Public _ name _ _ <- progGlobals prog]
 
 compileProgram :: FnSigs -> Globals -> [FnDecl] -> CompileM ([(String, Type, [Instr])], Maybe (Type, [Instr]))
@@ -685,7 +689,7 @@ inferMaybeType fnSigs env expr = do
     go (Call name args) =
       case Map.lookup name fnSigs of
         Nothing -> Left ("undeclared function: " ++ name)
-        Just (FnSig paramTys retTy _)
+        Just (FnSig paramTys retTy _ _)
           | length paramTys /= length args ->
               Left
                 ( "wrong number of arguments for "
@@ -801,13 +805,37 @@ validateFnShapes fnDecls = do
       | name == "main" && not (null params) = Left "main function must not take parameters"
       | otherwise = Right (Map.insert name () seen)
 
+-- extern "C" の宣言を検査してシグネチャを作る。名前は fn 定義とも他の宣言とも重複できず、main は宣言できない。
+-- 型は C に対応するもの（仮引数は整数型・bool・ポインタ、戻り値はそれらと ()）に限る
+validateExterns :: [FnDecl] -> [ExternFn] -> Either String [(String, FnSig)]
+validateExterns fnDecls externs = do
+  _ <- foldM addName (Map.fromList [(name, ()) | FnDecl _ name _ _ _ <- fnDecls]) externs
+  mapM sig externs
+  where
+    addName seen (ExternFn _ name _ _)
+      | name == "main" = Left "cannot declare main in extern block"
+      | Map.member name seen = Left ("function already declared: " ++ name)
+      | otherwise = Right (Map.insert name () seen)
+    sig (ExternFn _ name params retTy) = do
+      mapM_ (check name isParamType . snd) params
+      check name (\t -> isParamType t || t == TUnit) retTy
+      Right (name, FnSig (map snd params) retTy name True)
+    check name ok ty
+      | ok ty = Right ()
+      | otherwise = Left ("type not allowed in extern function signature: " ++ typeName ty ++ " (" ++ name ++ ")")
+    isParamType ty = isIntType ty || ty == TBool || isPtr ty
+    isPtr (TPtr _) = True
+    isPtr _ = False
+
 -- 全fn定義からFnSigsを一括で作る（本体のコンパイルより前に行う1パス目）。
 -- シグネチャは宣言だけで確定する（仮引数の型注釈は必須、'->' 省略は ()）ため、関数本体や呼び出し箇所は見ない。
 -- 他のソースのfnも宣言さえあれば呼び出せるようにするための前提（複数ソースからのビルド）
 -- 呼び出しのシンボル名は、定義したソースのモジュール名 modName でマングリングする（main は除く）
-buildFnSigs :: String -> [FnDecl] -> Either String FnSigs
-buildFnSigs modName fnDecls = do
+-- extern "C" の宣言（externs）も同じ表に入れ、宣言どおりの名前で呼び出す
+buildFnSigs :: String -> [FnDecl] -> [ExternFn] -> Either String FnSigs
+buildFnSigs modName fnDecls externs = do
   validateFnShapes fnDecls
+  externSigs <- validateExterns fnDecls externs
   let sigs = [(name, (map snd params, retTy)) | FnDecl _ name params retTy _ <- fnDecls]
   -- 配列はローカル変数専用のため、仮引数・戻り値の型には使えない
   mapM_
@@ -820,7 +848,7 @@ buildFnSigs modName fnDecls = do
   case lookup "main" sigs of
     Just (_, retTy@(TSlice _)) -> Left ("invalid return type for main: " ++ typeName retTy)
     _ -> Right ()
-  pure (Map.fromList [(name, FnSig paramTys retTy (symbol name)) | (name, (paramTys, retTy)) <- sigs])
+  pure (Map.fromList ([(name, FnSig paramTys retTy (symbol name) False) | (name, (paramTys, retTy)) <- sigs] ++ externSigs))
   where
     symbol "main" = "main"
     symbol name = mangle modName name
@@ -1095,7 +1123,7 @@ compileExprTyped _ _ (Call "main" _) = failC "cannot call main"
 compileExprTyped ctx expected (Call name args) =
   case Map.lookup name (ctxSigs ctx) of
     Nothing -> failC ("undeclared function: " ++ name)
-    Just (FnSig paramTys retTy sym)
+    Just (FnSig paramTys retTy sym isExtern)
       | retTy /= expected ->
           failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName retTy)
       | length paramTys /= length args ->
@@ -1109,7 +1137,11 @@ compileExprTyped ctx expected (Call name args) =
             )
       | otherwise -> do
           argInstrs <- zipWithM (compileExprTyped ctx) paramTys args
-          pure (concat argInstrs ++ [ICall sym (sum (map slotCount paramTys)) (slotCount retTy)])
+          pure
+            ( concat argInstrs
+                ++ [ICall sym (sum (map slotCount paramTys)) (slotCount retTy)]
+                ++ (if isExtern then externRetFixup retTy else [])
+            )
 -- [let ]xxx = &lvalue;（lvalueの実効アドレスを計算する。expectedはlvalue自身の型をTPtrで包んだものでなければならない）
 compileExprTyped ctx expected (AddrOf e) = do
   (pointeeTy, instrs) <- addressOf ctx e
@@ -1157,6 +1189,18 @@ compileExprTyped ctx expected (While cond body)
   | otherwise = (++ [Push 0]) <$> compileWhile ctx cond body
 
 -- 整数型（usize を含む）かどうか
+-- C の関数の戻り値を 64bit の正規形へ揃える命令。SysV ABI では型の幅より上のビットが不定
+-- （int は %eax、_Bool は %al だけが意味を持ち、void は %rax 自体が不定）
+externRetFixup :: Type -> [Instr]
+externRetFixup ty = case intRepr ty of
+  Just (Signed, W32) -> [ISext32]
+  Just (Unsigned, W32) -> [IZext32]
+  Just _ -> []
+  Nothing -> case ty of
+    TBool -> [IZext8]
+    TUnit -> [IPop, Push 0]
+    _ -> []
+
 isIntType :: Type -> Bool
 isIntType ty = maybe False (const True) (intRepr ty)
 
@@ -1309,6 +1353,7 @@ run instrs = go instrs [] Map.empty
     go (INot : rest) (a : stack) vars = go rest ((if a == 0 then 1 else 0) : stack) vars
     go (ISext32 : rest) (a : stack) vars = go rest (trunc W32 a : stack) vars
     go (IZext32 : rest) (a : stack) vars = go rest (zext32 a : stack) vars
+    go (IZext8 : rest) (a : stack) vars = go rest (a `mod` 256 : stack) vars
     -- vars はオフセットをキーとする抽象メモリなので、"アドレス"はオフセット値そのもの（%rbp=0とみなす）として表現する
     go (LoadAddr off : rest) stack vars = go rest (off : stack) vars
     go (LoadInd w : rest) (addr : stack) vars =

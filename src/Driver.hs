@@ -204,7 +204,7 @@ importedSigs m = do
   perFile <- forM imported $ \im -> do
     -- 呼び出し・参照のシンボル名は、import 先のモジュール名でマングリングしたもの
     modName <- inFile (modPath im) (moduleNameOf im)
-    sigs <- inFile (modPath im) (buildFnSigs modName (progFns (modProgram im)))
+    sigs <- inFile (modPath im) (buildFnSigs modName (progFns (modProgram im)) (progExterns (modProgram im)))
     (globals, _) <- inFile (modPath im) (buildGlobals modName (progGlobals (modProgram im)))
     let pubNames = Map.fromList [(name, ()) | name <- publicNames (modProgram im)]
     pure (modPath im, Map.delete "main" (Map.intersection sigs pubNames), Map.intersection globals pubNames)

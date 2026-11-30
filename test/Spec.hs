@@ -5,11 +5,11 @@ import Compiler (CompiledModule (..), FnSig (..), Instr (..), Loc (..), StaticIn
 import Control.Exception (bracket)
 import Control.Monad (when)
 import Data.Either (isLeft, isRight)
-import Data.List (isPrefixOf)
+import Data.List (isInfixOf, isPrefixOf)
 import Data.Map qualified as Map
 import Data.Text.Lazy qualified as TL
 import Driver (BuildOpts (BuildOpts), CodegenInput (CodegenInput), Mode (..), Module (Module), build)
-import Parser (Expr (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), Token (..), Type (..), Visibility (..), Width (..), parse, tokenize)
+import Parser (Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), Token (..), Type (..), Visibility (..), Width (..), parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
@@ -1916,13 +1916,13 @@ main = hspec $ do
     let parseProgram src = tokenize src >>= parse
     it "トップレベルはfn定義の列" $
       parseProgram "fn f() -> i64 { 1 }\nfn main() -> i64 { f() }"
-        `shouldBe` Right (Program [] [] [FnDecl Private "f" [] (TyInt Signed W64) ([], Lit 1), FnDecl Private "main" [] (TyInt Signed W64) ([], Call "f" [])])
+        `shouldBe` Right (Program [] [] [FnDecl Private "f" [] (TyInt Signed W64) ([], Lit 1), FnDecl Private "main" [] (TyInt Signed W64) ([], Call "f" [])] [])
     it "空のプログラムはfn定義0個（mainの有無はcompile側で検査）" $
-      parseProgram "" `shouldBe` Right (Program [] [] [])
+      parseProgram "" `shouldBe` Right (Program [] [] [] [])
     it "トップレベルの文はエラー" $
-      parseProgram "let x = 1;\nfn main() { x }" `shouldBe` Left "expected 'fn', 'const' or 'static' at top level, got: TLet"
+      parseProgram "let x = 1;\nfn main() { x }" `shouldBe` Left "expected 'fn', 'const', 'static' or 'extern' at top level, got: TLet"
     it "トップレベルの式はエラー" $
-      parseProgram "fn main() { 1 }\n2" `shouldBe` Left "expected 'fn', 'const' or 'static' at top level, got: TInt 2"
+      parseProgram "fn main() { 1 }\n2" `shouldBe` Left "expected 'fn', 'const', 'static' or 'extern' at top level, got: TInt 2"
 
   describe "明示的なmain（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
@@ -1992,7 +1992,7 @@ main = hspec $ do
       tokenize "import \"lib\n\";" `shouldBe` Left "unterminated string literal"
     it "importの列とfn定義の列をパースする" $
       parseProgram "import \"a.sl\";\nimport \"lib/b.sl\";\nfn main() {}"
-        `shouldBe` Right (Program ["a.sl", "lib/b.sl"] [] [FnDecl Private "main" [] TUnit ([], UnitLit)])
+        `shouldBe` Right (Program ["a.sl", "lib/b.sl"] [] [FnDecl Private "main" [] TUnit ([], UnitLit)] [])
     it "importの後に;が無いとエラー" $
       parseProgram "import \"a.sl\"\nfn main() {}" `shouldBe` Left "expected ';' after import"
     it "importのパスが文字列リテラルでないとエラー" $
@@ -2001,7 +2001,7 @@ main = hspec $ do
       parseProgram "fn main() {}\nimport \"a.sl\";" `shouldBe` Left "import must appear before other definitions"
 
   describe "import したfnの呼び出し（compile）" $ do
-    let importedSigs = Map.fromList [("add", FnSig [TyInt Signed W64, TyInt Signed W64] (TyInt Signed W64) "_SL4util3add")]
+    let importedSigs = Map.fromList [("add", FnSig [TyInt Signed W64, TyInt Signed W64] (TyInt Signed W64) "_SL4util3add" False)]
         compileWith sigs src = tokenize src >>= parse >>= compile testModule sigs Map.empty
     it "importしたfnを呼び出せる" $
       fmap fst . cmMain <$> compileWith importedSigs "fn main() -> i64 { add(1, 2) }"
@@ -2014,7 +2014,7 @@ main = hspec $ do
       compileWith importedSigs "fn add(a: i64, b: i64) -> i64 { a }\nfn main() {}"
         `shouldBe` Left "function already declared in imported file: add"
     it "import先のmainは取り込まない" $
-      compileWith (Map.fromList [("main", FnSig [] TUnit "main")]) "fn main() {}" `shouldSatisfy` isRight
+      compileWith (Map.fromList [("main", FnSig [] TUnit "main" False)]) "fn main() {}" `shouldSatisfy` isRight
     it "mainが無くてもコンパイルできる" $
       (\m -> ([name | (name, _, _) <- cmFns m], fmap fst (cmMain m))) <$> compileWith Map.empty "fn f() -> i64 { 1 }"
         `shouldBe` Right (["_SL4main1f"], Nothing)
@@ -2575,10 +2575,11 @@ main = hspec $ do
               []
               [GlobalDecl Public GConst "N" (TyInt Signed W64) (Lit 1), GlobalDecl Private GStatic "X" (TyInt Signed W64) (Lit 2)]
               [FnDecl Public "f" [] TUnit ([], UnitLit), FnDecl Private "main" [] TUnit ([], UnitLit)]
+              []
           )
     it "pub staticもPublic" $
       (tokenize "pub static X: i64 = 2;" >>= parse)
-        `shouldBe` Right (Program [] [GlobalDecl Public GStatic "X" (TyInt Signed W64) (Lit 2)] [])
+        `shouldBe` Right (Program [] [GlobalDecl Public GStatic "X" (TyInt Signed W64) (Lit 2)] [] [])
     it "pubのあとにfn・const・static以外が続くとエラー" $
       (tokenize "pub let x = 1;" >>= parse) `shouldBe` Left "expected 'fn', 'const' or 'static' after pub"
     it "pub importはエラー" $
@@ -2701,7 +2702,7 @@ main = hspec $ do
     it "mainはマングリングしない" $
       fmap fst . cmMain <$> compileAs "util" libSrc `shouldBe` Right (Just (TyInt Signed W64))
     it "importしたfnはシグネチャのシンボル名で呼び出す" $
-      (\m -> fmap snd (cmMain m)) <$> (tokenize "fn main() -> i64 { add(1) }" >>= parse >>= compile "main" (Map.fromList [("add", FnSig [TyInt Signed W64] (TyInt Signed W64) "_SL4util3add")]) Map.empty)
+      (\m -> fmap snd (cmMain m)) <$> (tokenize "fn main() -> i64 { add(1) }" >>= parse >>= compile "main" (Map.fromList [("add", FnSig [TyInt Signed W64] (TyInt Signed W64) "_SL4util3add" False)]) Map.empty)
         `shouldBe` Right (Just [Push 1, ICall "_SL4util3add" 1 1, Label ".Lfn_end0"])
     it "エラーメッセージには元の名前を使う" $
       compileAs "util" "fn f(x: i64) -> i64 { x }\nfn main() -> i64 { f() }" `shouldBe` Left "wrong number of arguments for f: expected 1, found 0"
@@ -2737,6 +2738,157 @@ main = hspec $ do
       withSources [("main.sl", "import \"1lib.sl\";\nimport \"my-lib.sl\";\nfn main() -> i64 { f() * 10 + g() }"), ("1lib.sl", "pub fn f() -> i64 { 1 }"), ("my-lib.sl", "pub fn g() -> i64 { 2 }")] $ \dir -> do
         build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
         readProcess (dir </> "prog") [] "" `shouldReturn` "12\n"
+
+  describe "C の関数の呼び出し（tokenize/parse）" $ do
+    let parseProgram src = tokenize src >>= parse
+    it "externはTExtern" $
+      tokenize "extern \"C\" {}" `shouldBe` Right [TExtern, TString "C", TLBrace, TRBrace]
+    it "externブロックの中の宣言を出現順に集め、pubは宣言ごとに付ける" $
+      progExterns <$> parseProgram "extern \"C\" {\nfn putchar(c: i32) -> i32;\npub fn labs(x: i64) -> i64;\nfn srand(seed: u32);\n}"
+        `shouldBe` Right
+          [ ExternFn Private "putchar" [("c", TyInt Signed W32)] (TyInt Signed W32),
+            ExternFn Public "labs" [("x", TyInt Signed W64)] (TyInt Signed W64),
+            ExternFn Private "srand" [("seed", TyInt Unsigned W32)] TUnit
+          ]
+    it "空のexternブロックと、ほかの定義との混在" $
+      (\p -> (length (progFns p), length (progGlobals p), map (\(ExternFn _ n _ _) -> n) (progExterns p)))
+        <$> parseProgram "extern \"C\" {}\nfn main() {}\nextern \"C\" { fn abs(x: i32) -> i32; }\nstatic X: i64 = 1;\nextern \"C\" { fn labs(x: i64) -> i64; }"
+        `shouldBe` Right (1, 1, ["abs", "labs"])
+    it "ABIの文字列が無いとエラー" $
+      parseProgram "extern { fn abs(x: i32) -> i32; }" `shouldBe` Left "expected ABI string after extern"
+    it "C以外のABIはエラー" $
+      parseProgram "extern \"Rust\" { fn abs(x: i32) -> i32; }" `shouldBe` Left "unsupported ABI: \"Rust\""
+    it "ABIの文字列の後に{が無いとエラー" $
+      parseProgram "extern \"C\" fn abs(x: i32) -> i32;" `shouldBe` Left "expected '{' after extern \"C\""
+    it "本体付きの宣言はエラー" $
+      parseProgram "extern \"C\" { fn abs(x: i32) -> i32 { x } }" `shouldBe` Left "expected ';' after extern function declaration"
+    it "fn以外の定義はエラー" $
+      parseProgram "extern \"C\" { static X: i64 = 1; }" `shouldBe` Left "expected 'fn' in extern block, got: TStatic"
+    it "閉じ括弧が無いとエラー" $
+      parseProgram "extern \"C\" { fn abs(x: i32) -> i32;" `shouldBe` Left "expected closing brace"
+    it "pub extern はエラー" $
+      parseProgram "pub extern \"C\" { fn abs(x: i32) -> i32; }" `shouldBe` Left "pub is not allowed on extern block (put pub on each declaration)"
+
+  describe "C の関数の呼び出し（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        mainInstrs src = (\(_, _, is) -> is) <$> compileSource src
+        callOf retTy = mainInstrs ("extern \"C\" { fn f() -> " ++ retTy ++ "; }\nfn main() { f(); }")
+    it "マングリングしない名前で呼び出し、i32の戻り値は符号拡張する" $
+      mainInstrs "extern \"C\" { fn putchar(c: i32) -> i32; }\nfn main() -> i32 { putchar(72) }"
+        `shouldBe` Right [Push 72, ICall "putchar" 1 1, ISext32, Label ".Lfn_end0"]
+    it "u32の戻り値はゼロ拡張、boolは下位8bitのゼロ拡張" $ do
+      (isInfixOf [ICall "f" 0 1, IZext32] <$> callOf "u32") `shouldBe` Right True
+      (isInfixOf [ICall "f" 0 1, IZext8] <$> callOf "bool") `shouldBe` Right True
+    it "()の戻り値は捨てて0を積む" $
+      callOf "()" `shouldBe` Right [ICall "f" 0 1, IPop, Push 0, IPop, Push 0, Label ".Lfn_end0"]
+    it "64bitの戻り値はそのまま" $ do
+      callOf "i64" `shouldBe` Right [ICall "f" 0 1, IPop, Push 0, Label ".Lfn_end0"]
+      callOf "&i64" `shouldBe` Right [ICall "f" 0 1, IPop, Push 0, Label ".Lfn_end0"]
+    it "simplangのfnの呼び出しには正規化を付けない" $
+      mainInstrs "fn g() -> i32 { 1i32 }\nfn main() -> i32 { g() }" `shouldBe` Right [ICall (sym "g") 0 1, Label ".Lfn_end1"]
+    it "externの宣言はcmFns・cmPublicに入らない" $
+      (\m -> (cmFns m, cmPublic m)) <$> (tokenize "extern \"C\" { pub fn labs(x: i64) -> i64; }" >>= parse >>= compile testModule Map.empty Map.empty)
+        `shouldBe` Right ([], [])
+
+  describe "C の関数の呼び出し（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+    it "スライスの仮引数はエラー" $
+      compileSource "extern \"C\" { fn f(s: &[i64]); }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: &[i64] (f)"
+    it "配列の仮引数はエラー" $
+      compileSource "extern \"C\" { fn f(a: [i64; 2]); }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: [i64; 2] (f)"
+    it "()の仮引数はエラー" $
+      compileSource "extern \"C\" { fn f(u: ()); }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: () (f)"
+    it "スライスの戻り値はエラー" $
+      compileSource "extern \"C\" { fn f() -> &[i64]; }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: &[i64] (f)"
+    it "ポインタ・bool・usizeは使える" $
+      compileSource "extern \"C\" { fn f(p: &i64, b: bool, n: usize, q: &[i32; 3]) -> &u32; }\nfn main() {}" `shouldBe` Right ()
+    it "mainは宣言できない" $
+      fmap (const ()) (tokenize "extern \"C\" { fn main() -> i32; }" >>= parse >>= compile testModule Map.empty Map.empty)
+        `shouldBe` Left "cannot declare main in extern block"
+    it "fnと同名の宣言はエラー" $
+      compileSource "extern \"C\" { fn f(); }\nfn f() {}\nfn main() {}" `shouldBe` Left "function already declared: f"
+    it "同じ名前の二重の宣言はエラー" $
+      compileSource "extern \"C\" { fn f(); }\nextern \"C\" { fn f(); }\nfn main() {}" `shouldBe` Left "function already declared: f"
+    it "staticと同名の宣言はエラー" $
+      compileSource "extern \"C\" { fn X(); }\nstatic X: i64 = 1;\nfn main() {}" `shouldBe` Left "name already declared: X"
+    it "引数の型・個数はシグネチャで検査する" $ do
+      compileSource "extern \"C\" { fn abs(x: i32) -> i32; }\nfn main() -> i32 { abs(true) }" `shouldBe` Left "type mismatch: expected i32, found bool"
+      compileSource "extern \"C\" { fn abs(x: i32) -> i32; }\nfn main() -> i32 { abs() }" `shouldBe` Left "wrong number of arguments for abs: expected 1, found 0"
+    it "未宣言の関数はエラー" $
+      compileSource "fn main() -> i32 { abs(1) }" `shouldBe` Left "undeclared function: abs"
+
+  describe "C の関数の呼び出し（Driver）" $ do
+    it "pubのexternの宣言をimportして呼び出せる" $
+      withSources [("main.sl", "import \"libc.sl\";\nfn main() -> i64 { labs(-4) }"), ("libc.sl", "extern \"C\" { pub fn labs(x: i64) -> i64; }")] $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "4\n"
+    it "非公開のexternの宣言はimportしたソースから使えない" $
+      withSources [("main.sl", "import \"libc.sl\";\nfn main() -> i64 { labs(-4) }"), ("libc.sl", "extern \"C\" { fn labs(x: i64) -> i64; }")] $ \dir -> do
+        result <- build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing)
+        result `shouldBe` Left (dir </> "main.sl: undeclared function: labs")
+    it "-Sの出力はマングリングしない名前でcallし、.globlを出さない" $
+      withSources [("main.sl", "extern \"C\" { pub fn labs(x: i64) -> i64; }\nfn main() -> i64 { labs(-4) }")] $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing) `shouldReturn` Right ()
+        asm <- readFile (dir </> "main.s")
+        asm `shouldContain` "call  labs"
+        asm `shouldNotContain` ".globl labs"
+    it "定義の無い関数はリンクのエラー" $
+      withSources [("main.sl", "extern \"C\" { fn no_such_function() -> i64; }\nfn main() -> i64 { no_such_function() }")] $ \dir -> do
+        result <- build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing)
+        either (\e -> "gcc failed:" `isPrefixOf` e && "no_such_function" `isInfixOf` e) (const False) result `shouldBe` True
+
+  describe "compile + codegen + gcc（C の関数の呼び出しの結合テスト）" $ do
+    let runAll = buildAndRun (\binPath -> readProcess binPath [] "")
+    it "putcharで出力し、labsの結果を表示する" $
+      runAll "extern \"C\" {\nfn putchar(c: i32) -> i32;\nfn labs(x: i64) -> i64;\n}\nfn main() -> i64 {\nputchar(72);\nputchar(105);\nputchar(10);\nlabs(-5)\n}"
+        `shouldReturn` "Hi\n5\n"
+    it "absの結果をi32として算術に使う" $
+      compileSourceAndRun "extern \"C\" { fn abs(x: i32) -> i32; }\nfn main() -> i64 { (abs(-3) - 10) as i64 * 2 }" `shouldReturn` "-14"
+    it "exitで終了コードを指定して終了する" $ do
+      (code, _) <- compileSourceAndRunExit "extern \"C\" { fn exit(code: i32); }\nfn main() -> i64 { exit(3); 1 }"
+      code `shouldBe` ExitFailure 3
+    it "自作のCの関数を9個の引数で呼び出せる（スタック渡しのABIの互換）"
+      $ withSources
+        [ ("main.sl", "extern \"C\" { fn w9(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i32) -> i64; }\nfn main() -> i64 { w9(1, 2, 3, 4, 5, 6, 7, 8, -9i32) }"),
+          ("w9.c", "long w9(long a, long b, long c, long d, long e, long f, long g, long h, int i) {\nreturn ((((((((a * 10 + b) * 10 + c) * 10 + d) * 10 + e) * 10 + f) * 10 + g) * 10 + h) * 10) + i;\n}\n")
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "main.o") ObjOnly Nothing) `shouldReturn` Right ()
+        _ <- readProcess "gcc" ["-c", dir </> "w9.c", "-o", dir </> "w9.o"] ""
+        _ <- readProcess "gcc" [dir </> "main.o", dir </> "w9.o", "-o", dir </> "prog"] ""
+        readProcess (dir </> "prog") [] "" `shouldReturn` "123456771\n"
+    it "上位ビットが不定な戻り値（int・unsigned int・_Bool・void）を正規形へ揃える"
+      $ withSources
+        [ ( "main.sl",
+            "extern \"C\" {\nfn ret_i32() -> i32;\nfn ret_u32() -> u32;\nfn ret_bool() -> bool;\nfn ret_void();\n}\n"
+              ++ "fn main() -> i64 {\nlet u: () = ret_void();\nlet b = if ret_bool() == true { 1000 } else { 0 };\n(ret_i32() as i64) + (ret_u32() as i64) + b\n}"
+          ),
+          -- C ではなくアセンブリで書き、%rax の上位ビットにわざと不定の値を残す
+          ( "garbage.s",
+            unlines
+              [ "    .text",
+                "    .globl ret_i32, ret_u32, ret_bool, ret_void",
+                "ret_i32:",
+                "    movabsq $0x12345678fffffff9, %rax",
+                "    ret",
+                "ret_u32:",
+                "    movabsq $0x1234567800000005, %rax",
+                "    ret",
+                "ret_bool:",
+                "    movabsq $0x1234567812345601, %rax",
+                "    ret",
+                "ret_void:",
+                "    movabsq $0x1234567812345678, %rax",
+                "    ret",
+                "    .section .note.GNU-stack,\"\",@progbits"
+              ]
+          )
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "main.o") ObjOnly Nothing) `shouldReturn` Right ()
+        _ <- readProcess "gcc" ["-c", dir </> "garbage.s", "-o", dir </> "garbage.o"] ""
+        _ <- readProcess "gcc" [dir </> "main.o", dir </> "garbage.o", "-o", dir </> "prog"] ""
+        readProcess (dir </> "prog") [] "" `shouldReturn` "998\n"
 
   describe "スライス（tokenize/parse）" $ do
     let parseSource src = tokenize src >>= fmap splitMain . parse
@@ -3239,7 +3391,7 @@ codegenMain fns finalType mainInstrs = codegen [] [] fns (Just (finalType, mainI
 
 -- パース結果を (main以外のfn定義, mainの文の列, mainの末尾式) に分解する（main が無ければテスト失敗）
 splitMain :: Program -> ([FnDecl], [Stmt], Expr)
-splitMain (Program _ _ prog) =
+splitMain (Program _ _ prog _) =
   case [body | FnDecl _ "main" _ _ body <- prog] of
     [(stmts, e)] -> ([d | d@(FnDecl _ name _ _ _) <- prog, name /= "main"], stmts, e)
     _ -> error "splitMain: expected exactly one main"
@@ -3253,7 +3405,7 @@ compileAndRun retTy expr =
   withSystemTempDirectory "hs006" $ \tmpDir -> do
     let asmPath = tmpDir </> "out.s"
         binPath = tmpDir </> "out"
-    case compileMain (Program [] [] [FnDecl Private "main" [] retTy ([], expr)]) of
+    case compileMain (Program [] [] [FnDecl Private "main" [] retTy ([], expr)] []) of
       Left err -> error ("compile failed: " ++ err)
       Right (fns, finalType, instrs) -> do
         writeFile asmPath (codegenMain fns finalType instrs)
