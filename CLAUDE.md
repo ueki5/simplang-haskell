@@ -36,6 +36,7 @@ ormolu --mode inplace $(git ls-files '*.hs')                   # 整形（devShe
    - `docs/README.md` の step 一覧に追加する
    - 影響を受ける `sample/*.sl` を更新する。新機能のサンプルは `sample/sampNNN-K.sl` として追加する
 5. **コミット・PR**：日本語のコミットメッセージで、step の内容を1行で表す。コミットと PR の作成はユーザーの指示があってから行う
+6. **マージ後**：main に切り替えて最新化する（`git switch main && git pull --ff-only`）。`stepNNN` ブランチは、あとから差分を見られるよう、ローカル・リモートとも削除しない（PR のマージ時も削除しない）
 
 ## ドキュメントの規約
 
