@@ -266,6 +266,7 @@ stackDelta (JmpDrop _) = 0
 stackDelta (Label _) = 0
 stackDelta ISext32 = 0
 stackDelta IZext32 = 0
+stackDelta IZext8 = 0
 stackDelta (LoadAddr _) = 1
 stackDelta (LoadInd _) = 0
 stackDelta (StoreArg _ _ _) = 0
@@ -549,6 +550,11 @@ genInstr ISext32 =
 genInstr IZext32 =
   [ "    popq  %rax",
     "    movl  %eax, %eax",
+    "    pushq %rax"
+  ]
+genInstr IZext8 =
+  [ "    popq  %rax",
+    "    movzbl %al, %eax",
     "    pushq %rax"
   ]
 genInstr (LoadAddr off) =

@@ -56,3 +56,4 @@
 | [step037](step037.md) | 値を返す if・while（if 式・while 式） |
 | [step038](step038.md) | Haskell の言語の版を GHC2024 にする |
 | [step039](step039.md) | 名前マングリング（モジュール名を含むシンボル名） |
+| [step040](step040.md) | C の関数の呼び出し（`extern "C"` ブロック） |
