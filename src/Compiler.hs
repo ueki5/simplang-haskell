@@ -144,6 +144,7 @@ checkNotGlobal name env
 
 -- 型ごとのスタック占有バイト数（物理格納幅）
 widthBytes :: Width -> Int
+widthBytes W8 = 1
 widthBytes W32 = 4
 widthBytes W64 = 8
 
@@ -185,6 +186,8 @@ storeLocal ty off = [Store (storageWidth ty) o | o <- reverse (slotOffsets ty of
 
 -- エラーメッセージ表示用の型名
 typeName :: Type -> String
+typeName (TyInt Unsigned W8) = "u8"
+typeName (TyInt Signed W8) = "i8"
 typeName (TyInt Signed W32) = "i32"
 typeName (TyInt Signed W64) = "i64"
 typeName (TyInt Unsigned W32) = "u32"
@@ -206,10 +209,17 @@ loadFixup :: Type -> [Instr]
 loadFixup (TyInt Unsigned W32) = [IZext32]
 loadFixup _ = []
 
--- 加減乗の結果を期待型の正規形へ揃える命令（i32 は IAdd W32 等が符号拡張済み、u32 のみゼロ拡張し直す）
+-- 加減乗の結果を期待型の正規形へ揃える命令（i32 は IAdd W32 等が符号拡張済み、u32・u8 はゼロ拡張し直す）
 arithFixup :: Signedness -> Width -> [Instr]
 arithFixup Unsigned W32 = [IZext32]
+arithFixup Unsigned W8 = [IZext8]
 arithFixup _ _ = []
+
+-- 算術命令（IAdd・ISub・IMul・IDiv・IDivU）の幅。u8 は32bitで計算し、結果を arithFixup で8bitに揃える
+-- （被演算子はゼロ拡張済みなので、32bitの加減乗の下位8bitは8bitで計算した結果と一致する）
+opWidth :: Width -> Width
+opWidth W8 = W32
+opWidth w = w
 
 -- 被演算子の型に応じた大小比較命令の選択（符号なし整数のみ U 版。符号あり整数・ポインタは従来の命令）
 cmpInstr :: Type -> Instr -> Instr -> Instr
@@ -1062,6 +1072,7 @@ evalConstExpr consts name ty e = do
     Right v -> Right $ case intRepr ty of
       Just (Signed, W32) -> trunc W32 v
       Just (Unsigned, W32) -> zext32 v
+      Just (_, W8) -> zext8 v
       _ -> v
 
 -- 配列の長さ（型の `[T; N]` と式の `[e; N]` の N）を usize の定数式として評価する。
@@ -1099,11 +1110,15 @@ compileExprTyped ctx (TSlice elemTy) e
       pure (instrs ++ [Push n])
 -- [let ]xxx = 1234;（リテラルは無型なので expected をそのまま採用する。ただし整数型以外は不可）
 compileExprTyped _ expected (Lit n)
-  | isIntType expected = pure [Push n]
+  | isIntType expected = do
+      lift (checkLiteralRange expected n)
+      pure [Push n]
   | otherwise = failC ("type mismatch: expected " ++ typeName expected ++ ", found integer literal")
 -- [let ]xxx = 1234i64; / 1234usize; など（サフィックスで型が確定済み。Varと同様、expectedと食い違えばエラー）
 compileExprTyped _ expected (LitTyped n ty)
-  | expected == ty = pure [Push n]
+  | expected == ty = do
+      lift (checkLiteralRange ty n)
+      pure [Push n]
   | otherwise = failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
 -- [let ]xxx = true; / false;（bool以外のコンテキストでは不可）
 compileExprTyped _ TBool (BoolLit b) = pure [Push (if b then 1 else 0)]
@@ -1127,12 +1142,12 @@ compileExprTyped ctx expected (Var name) =
           -- const は評価済み（型の正規形へ揃え済み）の値をそのまま積む
           LConst v -> [Push v]
 -- [let ]xxx = expr + expr; / - / *（加減乗は符号の有無で下位ビットが変わらないため命令を共用し、u32のみ正規化し直す）
-compileExprTyped ctx expected (Add l r) = compileArith ctx expected l r (\sg w -> IAdd w : arithFixup sg w)
-compileExprTyped ctx expected (Sub l r) = compileArith ctx expected l r (\sg w -> ISub w : arithFixup sg w)
-compileExprTyped ctx expected (Mul l r) = compileArith ctx expected l r (\sg w -> IMul w : arithFixup sg w)
+compileExprTyped ctx expected (Add l r) = compileArith ctx expected l r (\sg w -> IAdd (opWidth w) : arithFixup sg w)
+compileExprTyped ctx expected (Sub l r) = compileArith ctx expected l r (\sg w -> ISub (opWidth w) : arithFixup sg w)
+compileExprTyped ctx expected (Mul l r) = compileArith ctx expected l r (\sg w -> IMul (opWidth w) : arithFixup sg w)
 -- [let ]xxx = expr / expr;
 compileExprTyped ctx expected (Div l r) =
-  compileArith ctx expected l r (\sg w -> [if sg == Unsigned then IDivU w else IDiv w])
+  compileArith ctx expected l r (\sg w -> [if sg == Unsigned then IDivU (opWidth w) else IDiv (opWidth w)])
 -- [let ]xxx = -expr;
 compileExprTyped ctx expected (Neg e) =
   case intRepr expected of
@@ -1244,6 +1259,12 @@ compileExprTyped ctx expected (While cond body)
   | expected /= TUnit = failC ("type mismatch: expected " ++ typeName expected ++ ", found ()")
   | otherwise = (++ [Push 0]) <$> compileWhile ctx cond body
 
+-- 整数リテラルの範囲の検査（u8 のみ。範囲が狭く誤りやすいため。他の整数型は検査しない）
+checkLiteralRange :: Type -> Int -> Either String ()
+checkLiteralRange ty n = case intRepr ty of
+  Just (Unsigned, W8) | n < 0 || n > 255 -> Left ("literal out of range for u8: " ++ show n)
+  _ -> Right ()
+
 -- 整数型（usize を含む）かどうか
 -- C の関数の戻り値を 64bit の正規形へ揃える命令。SysV ABI では型の幅より上のビットが不定
 -- （int は %eax、_Bool は %al だけが意味を持ち、void は %rax 自体が不定）
@@ -1251,6 +1272,7 @@ externRetFixup :: Type -> [Instr]
 externRetFixup ty = case intRepr ty of
   Just (Signed, W32) -> [ISext32]
   Just (Unsigned, W32) -> [IZext32]
+  Just (_, W8) -> [IZext8]
   Just _ -> []
   Nothing -> case ty of
     TBool -> [IZext8]
@@ -1368,7 +1390,10 @@ compileArrayInit ctx elemTy len off initExpr =
 -- 32bitから64bitへの拡大はキャスト元の符号で拡張する（i32 は符号拡張、u32 はゼロ拡張）。
 -- 64bit同士（i64/u64/usize間の再解釈を含む）は命令不要。
 castInstrs :: Signedness -> Width -> Signedness -> Width -> [Instr]
+castInstrs _ _ _ W8 = [IZext8]
 castInstrs _ _ dstSg W32 = [normalize32 dstSg]
+-- u8 はゼロ拡張済みなので、64bit へは命令不要
+castInstrs _ W8 _ W64 = []
 castInstrs srcSg W32 _ W64 = [normalize32 srcSg]
 castInstrs _ W64 _ W64 = []
 
@@ -1410,7 +1435,7 @@ run instrs = go instrs [] Map.empty
     go (INot : rest) (a : stack) vars = go rest ((if a == 0 then 1 else 0) : stack) vars
     go (ISext32 : rest) (a : stack) vars = go rest (trunc W32 a : stack) vars
     go (IZext32 : rest) (a : stack) vars = go rest (zext32 a : stack) vars
-    go (IZext8 : rest) (a : stack) vars = go rest (a `mod` 256 : stack) vars
+    go (IZext8 : rest) (a : stack) vars = go rest (zext8 a : stack) vars
     -- vars はオフセットをキーとする抽象メモリなので、"アドレス"はオフセット値そのもの（%rbp=0とみなす）として表現する
     go (LoadAddr off : rest) stack vars = go rest (off : stack) vars
     go (LoadInd w : rest) (addr : stack) vars =
@@ -1428,8 +1453,14 @@ run instrs = go instrs [] Map.empty
 
 -- 実アセンブリの movl/movslq 等が行う切り詰め・符号拡張を再現する
 trunc :: Width -> Int -> Int
+-- W8 は u8 の格納幅で、movzbq のゼロ拡張を再現する（算術命令に W8 は来ない。opWidth 参照）
+trunc W8 n = zext8 n
 trunc W64 n = n
 trunc W32 n = fromIntegral (fromIntegral n :: Int32)
+
+-- movzbl/movzbq が行う下位8bitのゼロ拡張を再現する
+zext8 :: Int -> Int
+zext8 n = n `mod` 256
 
 -- movl %eax, %eax が行うゼロ拡張を再現する
 zext32 :: Int -> Int
@@ -1441,5 +1472,6 @@ toU64 = fromIntegral
 
 -- divl/divq による符号なし除算を再現する（結果は u32 ならゼロ拡張済みの値になる）
 divU :: Width -> Int -> Int -> Int
+divU W8 a b = divU W32 a b
 divU W32 a b = fromIntegral ((fromIntegral a :: Word32) `quot` (fromIntegral b :: Word32))
 divU W64 a b = fromIntegral (toU64 a `quot` toU64 b)

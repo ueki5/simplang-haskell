@@ -47,9 +47,9 @@ data GlobalKind = GConst | GStatic
 data Visibility = Private | Public                                      -- pub の有無
 
 -- 型
-data Width      = W32 | W64                 -- 整数のビット幅 = codegen のレジスタ幅
+data Width      = W8 | W32 | W64            -- 整数のビット幅 = codegen のレジスタ幅（W8 は u8 の格納幅としてだけ使い、演算は 32bit）
 data Signedness = Signed | Unsigned
-data TypeOf n = TyInt Signedness Width      -- i32 / i64 / u32 / u64
+data TypeOf n = TyInt Signedness Width      -- i32 / i64 / u8 / u32 / u64
           | TUsize | TBool | TUnit
           | TPtr (TypeOf n)                 -- &T（再帰的）
           | TArray (TypeOf n) n             -- [T; N]（長さの表現 n でパラメータ化。Functor/Foldable/Traversable を導出）
@@ -83,6 +83,7 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - 脱糖：ブロック（fn 本体を含む）の末尾式の省略と `return;` は `UnitLit` に、`->` の省略は戻り値型 `TUnit` にする。AST 上は末尾式・return の値が常に存在する
 - 字句の文字の判定（識別子・空白）は ASCII に限る（`isAsciiAlpha`・`isIdentChar`・`isAsciiSpace`）。文字列リテラルの外の ASCII 以外の文字は `unexpected character: あ (U+3042)` とし、コードポイントを添える
 - 型サフィックス付き整数リテラル（`9999i64`）は字句解析で1トークン `TIntSuffixed` にまとめる。サフィックスの直後が識別子の構成文字なら（`10i64x`）サフィックスとみなさない
+- バイトリテラル `b'a'` も字句解析で `TIntSuffixed 97 u8` にする（`byteLiteral`）。エスケープの解釈は `escapeSequence`（step044 の文字列リテラルでも使う）
 - トップレベル（`parseItems`）は `fn` / `const` / `static` / `extern` を混在して読み、`progGlobals`・`progFns`・`progExterns` に振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる
 - `extern` ブロック（`parseExternBlock`）は ABI の文字列が `"C"` であることを検査し、`'pub'? 'fn' シグネチャ ';'` を `}` まで読む。シグネチャ（名前・仮引数・戻り値型）は fn 定義と共通の `parseFnSignature` で読む。`pub extern` はエラー
 
@@ -159,19 +160,20 @@ main の有無は `compile` では検査しない（main の無いソースも�
 ### 5.8 整数の表現と命令選択
 
 - 整数型の判定・命令選択は `TyInt` へ直接マッチせず、`intRepr :: Type -> Maybe (Signedness, Width)` を経由する（usize は `(Unsigned, W64)` に分解される。コード生成は u64 と同一だが型としては区別される）
-- 操作スタック上の値は常に 64bit で、不変条件は「**i32 は符号拡張済み、u32 はゼロ拡張済み、i64/u64/usize はそのまま**」
-- 加減乗は符号によらず下位ビットが同じなので命令を共用し、u32 のみ直後に `IZext32` を付ける（`arithFixup`）。`Load W32`/`LoadInd W32` は符号拡張するので、u32 の読み出し後にも `IZext32` を付ける（`loadFixup`）
-- C の関数（`fsExtern`）の戻り値は型の幅より上のビットが不定なので、`ICall` の直後に正規化する（`externRetFixup`：i32 は `ISext32`、u32 は `IZext32`、bool は `IZext8`、`()` は `IPop`・`Push 0`）。simplang の fn は正規形を返すので不要
+- 操作スタック上の値は常に 64bit で、不変条件は「**i32 は符号拡張済み、u8・u32 はゼロ拡張済み、i64/u64/usize はそのまま**」
+- 加減乗は符号によらず下位ビットが同じなので命令を共用し、u32 は直後に `IZext32`、u8 は `IZext8` を付ける（`arithFixup`）。u8 の算術命令は 32bit で行う（`opWidth` が `W8` を `W32` にする。コード生成に 8bit の算術命令は無い）。u8 の除算は `IDivU W32` で、結果は 0〜255 に収まる。`Load W8`/`LoadInd W8` はゼロ拡張して読む（`movzbq`）ので、u8 の読み出し後の正規化は要らない。`Load W32`/`LoadInd W32` は符号拡張するので、u32 の読み出し後にも `IZext32` を付ける（`loadFixup`）
+- C の関数（`fsExtern`）の戻り値は型の幅より上のビットが不定なので、`ICall` の直後に正規化する（`externRetFixup`：i32 は `ISext32`、u32 は `IZext32`、u8・bool は `IZext8`、`()` は `IPop`・`Push 0`）。simplang の fn は正規形を返すので不要
 - 除算は符号なしなら `IDivU`、大小比較は符号なしなら `ICmpLtU` 等（`cmpInstr`）
-- キャスト（`castInstrs`）：32bit への変換はキャスト先の符号で正規化（`ISext32` / `IZext32`）、32→64bit の拡大はキャスト元の符号で拡張、64bit 同士は命令なし
-- bool と () は 32bit スロットに格納する（() は常に 0）。ポインタは指す先によらず 8 バイト（`storageWidth`）
+- キャスト（`castInstrs`）：u8 への変換は `IZext8`、32bit への変換はキャスト先の符号で正規化（`ISext32` / `IZext32`）、32→64bit の拡大はキャスト元の符号で拡張、u8 から 64bit と 64bit 同士は命令なし
+- u8 の整数リテラルはコンパイル時に範囲（0〜255）を検査する（`checkLiteralRange`）。他の整数型は検査しない
+- bool と () は 32bit スロットに格納する（() は常に 0）。u8 は 1 バイト（配列の要素も詰めて置く）。ポインタは指す先によらず 8 バイト（`storageWidth`）
 
 ### 5.9 const/static と定数式の評価
 
 - `buildGlobals` が型（const はスカラー、static はスカラーとその配列）と名前の重複を検査し、初期値を評価する
 - 定数式は `checkConstExpr` が AST で検査する（リテラル・変数参照・単項/二項演算・キャストのみ。static の参照は不可）
 - const は `evalConst` が依存する const を深さ優先で先に評価する（評価中の const に戻ってきたら循環エラー）。参照できるのは同じソースの const だけ
-- 評価は、評価済みの const だけを含む Env で `compileExprTyped` にかけて命令列にし、VM（`run`、→ 8）で実行する。型検査・ラップアラウンドは通常の式と同じになる。結果は型の正規形（i32 は符号拡張、u32 はゼロ拡張）に揃える
+- 評価は、評価済みの const だけを含む Env で `compileExprTyped` にかけて命令列にし、VM（`run`、→ 8）で実行する。型検査・ラップアラウンドは通常の式と同じになる。結果は型の正規形（i32 は符号拡張、u8・u32 はゼロ拡張）に揃える
 - static の配列は要素ごとに評価する（`[e; N]` は e を1回評価して N 個並べる）
 - ポインタ型の要素は `evalAddrConst` がアドレスの定数として評価する。受け付けるのは同じソースの static の `&X`（`SAddr X 0`）と `&T[i]`（`SAddr T (i × 要素の格納幅)`。i は `evalConstExpr` で usize として評価し、範囲を検査する）。アドレスはロード時まで決まらないので VM は使わない
 - const の型はスカラーだけなので長さを含まない（`traverse (const Nothing)` で変換できなければ `invalid type for constant`）。static の型と `[e; N]` の長さは、const を評価した後に同じソースの const（と、長さに書けば「定数でない」とするための static）だけの Env で解決する
@@ -198,14 +200,14 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - **除算**：`cmpq $0` で除数を検査し、0 なら `.Ldiv_zero_error` へ。符号ありで除数が -1 のときは `cmove` で「被除数の符号反転・除数 1」に置き換えて割る（`最小値 / -1` で idiv が例外を起こすのを避け、最小値へラップさせる）
 - **範囲検査**：`IBoundsCheck N` は添字を符号なしで N と比較し、範囲外なら `.Lindex_error` へ（負の添字も巨大な値として検出される）。`IBoundsCheckDyn` は N の代わりに操作スタック上の長さと比べる
 - **スタックフレーム**：命令列中の `Load`/`Store`/`StoreArg`/`LoadAddr` のオフセットの最大絶対値を 16 バイトに切り上げてフレームサイズとし（`frameSize`）、プロローグで一度だけ `subq`。エピローグは `leave`
-- **関数呼び出し**：SysV AMD64 ABI。1〜6個目の引数はレジスタ（`%rdi` `%rsi` `%rdx` `%rcx` `%r8` `%r9`、`argRegs`）で渡し、7個目以降はスタックで渡す（call の時点で7個目が `(%rsp)`、8個目が `8(%rsp)`…。引数の個数に上限はない）。呼ばれた側はプロローグ直後に `StoreArg` でローカルのスロットへ退避する（7個目以降は `16(%rbp)` から8バイト間隔の位置からコピーする。`stackArgOffset`）。引数の位置はスロット単位で割り当てる（スライスは先頭ポインタと長さで2つ）。戻り値は `%rax`、2スロットの値（スライス）は `%rax`（先頭ポインタ）と `%rdx`（長さ）。`epilogueRet` が fn の戻り値の型を受け取って取り出し、`genCall` は call の後に戻り値のスロット数だけ積む
+- **関数呼び出し**：SysV AMD64 ABI。1〜6個目の引数はレジスタ（`%rdi` `%rsi` `%rdx` `%rcx` `%r8` `%r9`、`argRegs`）で渡し、7個目以降はスタックで渡す（call の時点で7個目が `(%rsp)`、8個目が `8(%rsp)`…。引数の個数に上限はない）。呼ばれた側はプロローグ直後に `StoreArg` でローカルのスロットへ退避する（7個目以降は `16(%rbp)` から8バイト間隔の位置からコピーする。`stackArgOffset`。u8 は下位 8bit のレジスタ `argReg8` から `movb` で退避する）。引数の位置はスロット単位で割り当てる（スライスは先頭ポインタと長さで2つ）。戻り値は `%rax`、2スロットの値（スライス）は `%rax`（先頭ポインタ）と `%rdx`（長さ）。`epilogueRet` が fn の戻り値の型を受け取って取り出し、`genCall` は call の後に戻り値のスロット数だけ積む
 - **スタック渡しの並べ替え**：実引数は左から右へ評価して積むため、操作スタック上の並びは ABI と逆になる。7個以上の呼び出しでは `genCall` が、最後の引数から順に `pushq off(%rsp)` で7個目以降を複製して並べ直し、レジスタ渡しの分は元の位置から `movq` で読む。call 後に複製・パディング・元の引数をまとめて `addq` で捨てる
 - **アライメント**：`genBody` が操作スタックの深さを左から右へ追跡し（`stackDelta`）、`call` 直前に 16 バイト境界からずれていれば `subq $8` でパディングする（7個以上の呼び出しでは、スタック渡しの引数と call の間に隙間ができないよう、複製より先にパディングを積む）。`printf`/`puts`/`exit` の直前は `andq $-16, %rsp` で強制的に揃える
 - **ラベルの深さ**：ブロック式・if 式・while 式により if/while/break/continue/return は式の途中（操作スタックが空でない位置）にも現れるため、`genBody` は2パスで深さを決める。まず `labelDepths` が各ラベルの深さを求め（フォールスルーの深さ。無条件ジャンプの後でフォールスルーが無ければ、先に現れた `Jmp`/`JmpIfZero` の深さ。`JmpDrop` は根拠にしない）、生成時はラベルの位置で深さを置き直す。無条件ジャンプから次のラベルまでは到達不能なので深さは不明とする。`JmpDrop L` は現在の深さと L の深さの差だけ `addq $8k, %rsp` で捨ててから `jmp` する
 - **main**：他の fn と同じく `compileFnDecl` でコンパイルするが、`ret` の代わりに戻り値を型に応じたフォーマットで `printf` して終了するエピローグで終わる（`epilogue`）。そのため main は呼び出せない
 - **シンボル名（名前マングリング）**：fn（main を除く）・static は `mangle modName name` = `_SL` ＋ 長さ付きのモジュール名 ＋ 長さ付きの名前（数字か `_` で始まる要素は長さの後に区切りの `_` を挟む。Rust の v0 方式と同じ）。モジュール名はソースの basename の `-` を `_` に置き換えたもの（`moduleName`。英数字と `_` 以外が残ればエラー）。ユーザーのシンボルはすべて `_SL` で始まるので、ランタイムが呼ぶ libc の `puts`/`exit`/`printf` と衝突しない（docs/step039.md）
 - **シンボル**：pub の fn・static と main だけを `.globl` で公開する（`codegen` が `cmPublic` を受け取る）。非公開の fn・static はファイルローカルなシンボルになり、ほかのオブジェクトと同名でも衝突しない。`call` の対象や参照した static が未定義なら外部参照になる。`.L` ラベル（rodata の `.Lfmt64` 等を含む）はファイルローカルで、ユーザーのシンボルと衝突しない
-- **static**：`.data` セクションに（pub なら `.globl` と）`.balign`・`.quad`（64bit）／`.long`（32bit）で初期値を置き（`dataSection`。アドレスの定数は `.quad X` / `.quad T+16` と書き、PIE でもロード時の再配置で解決される）、RIP 相対（`name(%rip)`）で読み書きする。32bit の読み出しは `movslq` で、u32 は `loadFixup` でゼロ拡張し直す
+- **static**：`.data` セクションに（pub なら `.globl` と）`.balign`・`.quad`（64bit）／`.long`（32bit）／`.byte`（8bit）で初期値を置き（`dataSection`。アドレスの定数は `.quad X` / `.quad T+16` と書き、PIE でもロード時の再配置で解決される）、RIP 相対（`name(%rip)`）で読み書きする。32bit の読み出しは `movslq` で、u32 は `loadFixup` でゼロ拡張し直す。8bit は `movzbq` で読み、`movb` で書く
 - **共通部**：エラー処理（`.Ldiv_zero_error`、`.Lindex_error`：メッセージを `puts` して `exit(1)`。`runtimeErrors`）と rodata（`rodataSection`）はファイルごとに1回出力する
 
 ## 7. ドライバ
