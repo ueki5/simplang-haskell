@@ -141,7 +141,7 @@ runtimeErrors =
     "    call  exit"
   ]
 
--- static の初期値を .data セクションへ並べる（格納幅ごとに .quad/.long。static が無ければ何も出力しない）。
+-- static の初期値を .data セクションへ並べる（格納幅ごとに .quad/.long/.byte。static が無ければ何も出力しない）。
 -- .data 内のアドレスは PIE でもロード時の再配置（R_X86_64_RELATIVE）で解決される
 dataSection :: [String] -> [StaticData] -> [String]
 dataSection _ [] = []
@@ -159,8 +159,10 @@ dataSection public statics = "    .section .data" : concatMap genStatic statics
     initValue (SAddr sym off) = sym ++ "+" ++ show off
     directive W64 = ".quad"
     directive W32 = ".long"
+    directive W8 = ".byte"
     widthBytes W64 = 8 :: Int
     widthBytes W32 = 4
+    widthBytes W8 = 1
 
 -- 公開するシンボルなら .globl を出す（.globl の無いラベルはファイルローカルなシンボルになる）
 globl :: [String] -> String -> [String]
@@ -197,6 +199,9 @@ fmtLabel Signed W32 = ".Lfmt32"
 fmtLabel Signed W64 = ".Lfmt64"
 fmtLabel Unsigned W32 = ".LfmtU32"
 fmtLabel Unsigned W64 = ".LfmtU64"
+-- u8 はゼロ拡張済みなので %u で表示する（i8 は無いが、同じく32bitの書式で表示できる）
+fmtLabel Unsigned W8 = ".LfmtU32"
+fmtLabel Signed W8 = ".Lfmt32"
 
 -- 関数本体の命令列をアセンブリへ変換する。ICall（ユーザー関数呼び出し）の直前のスタックアライメントと、
 -- JmpDrop（break/continue）で捨てる値の数を静的に決めるため、操作スタックの深さ
@@ -348,11 +353,30 @@ argReg32 4 = "%r8d"
 argReg32 5 = "%r9d"
 argReg32 i = error ("argReg32: parameter index out of range: " ++ show i)
 
+argReg8 :: Int -> String
+argReg8 0 = "%dil"
+argReg8 1 = "%sil"
+argReg8 2 = "%dl"
+argReg8 3 = "%cl"
+argReg8 4 = "%r8b"
+argReg8 5 = "%r9b"
+argReg8 i = error ("argReg8: parameter index out of range: " ++ show i)
+
+-- u8 の算術は32bitの命令で行う（compile 側の opWidth）ため、W8 の算術命令は生成されない
+noArith8 :: String -> [String]
+noArith8 op = error (op ++ " W8: u8 arithmetic must be computed in 32bit (opWidth)")
+
 genInstr :: Instr -> [String]
 genInstr (Push n) =
   [ "    movabsq $" ++ show n ++ ", %rax",
     "    pushq %rax"
   ]
+genInstr (IAdd W8) = noArith8 "IAdd"
+genInstr (ISub W8) = noArith8 "ISub"
+genInstr (IMul W8) = noArith8 "IMul"
+genInstr (IDiv W8) = noArith8 "IDiv"
+genInstr (IDivU W8) = noArith8 "IDivU"
+genInstr (INeg W8) = noArith8 "INeg"
 genInstr (IAdd W64) =
   [ "    popq  %rax",
     "    popq  %rbx",
@@ -464,6 +488,15 @@ genInstr (Load W32 off) =
   [ "    movslq " ++ show off ++ "(%rbp), %rax",
     "    pushq %rax"
   ]
+-- u8 は8bitをゼロ拡張して読み、下位8bitを書く
+genInstr (Load W8 off) =
+  [ "    movzbq " ++ show off ++ "(%rbp), %rax",
+    "    pushq %rax"
+  ]
+genInstr (Store W8 off) =
+  [ "    popq  %rax",
+    "    movb  %al, " ++ show off ++ "(%rbp)"
+  ]
 genInstr (Store W64 off) =
   [ "    popq  %rax",
     "    movq  %rax, " ++ show off ++ "(%rbp)"
@@ -566,6 +599,11 @@ genInstr (LoadInd W64) =
     "    movq  (%rax), %rax",
     "    pushq %rax"
   ]
+genInstr (LoadInd W8) =
+  [ "    popq  %rax",
+    "    movzbq (%rax), %rax",
+    "    pushq %rax"
+  ]
 genInstr (LoadInd W32) =
   [ "    popq  %rax",
     "    movslq (%rax), %rax",
@@ -596,6 +634,11 @@ genInstr (StoreInd W64) =
     "    popq  %rcx",
     "    movq  %rax, (%rcx)"
   ]
+genInstr (StoreInd W8) =
+  [ "    popq  %rax",
+    "    popq  %rcx",
+    "    movb  %al, (%rcx)"
+  ]
 genInstr (StoreInd W32) =
   [ "    popq  %rax",
     "    popq  %rcx",
@@ -618,6 +661,14 @@ genInstr (StoreArg i W32 off)
   | otherwise =
       [ "    movl  " ++ argReg32 i ++ ", " ++ show off ++ "(%rbp)"
       ]
+genInstr (StoreArg i W8 off)
+  | i >= length argRegs =
+      [ "    movzbl " ++ show (stackArgOffset i) ++ "(%rbp), %eax",
+        "    movb  %al, " ++ show off ++ "(%rbp)"
+      ]
+  | otherwise =
+      [ "    movb  " ++ argReg8 i ++ ", " ++ show off ++ "(%rbp)"
+      ]
 genInstr IPop =
   [ "    addq  $8, %rsp"
   ]
@@ -628,6 +679,14 @@ genInstr (LoadGlobal W64 name) =
 genInstr (LoadGlobal W32 name) =
   [ "    movslq " ++ name ++ "(%rip), %rax",
     "    pushq %rax"
+  ]
+genInstr (LoadGlobal W8 name) =
+  [ "    movzbq " ++ name ++ "(%rip), %rax",
+    "    pushq %rax"
+  ]
+genInstr (StoreGlobal W8 name) =
+  [ "    popq  %rax",
+    "    movb  %al, " ++ name ++ "(%rip)"
   ]
 genInstr (StoreGlobal W64 name) =
   [ "    popq  %rax",

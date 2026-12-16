@@ -3562,6 +3562,143 @@ main = (setUtf8Encoding >>) . hspec $ do
         build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
         readProcess (dir </> "prog") [] "" `shouldReturn` "5\n"
 
+  describe "u8（tokenize/parse）" $ do
+    let u8 = TyInt Unsigned W8
+    it "型サフィックスu8" $
+      tokenize "97u8" `shouldBe` Right [TIntSuffixed 97 u8]
+    it "u8の後が識別子の構成文字ならサフィックスとみなさない" $
+      tokenize "1u8x" `shouldBe` Right [TInt 1, TIdent "u8x"]
+    it "バイトリテラルはu8の整数リテラルになる" $
+      tokenize "b'a'" `shouldBe` Right [TIntSuffixed 97 u8]
+    it "バイトリテラルのエスケープ" $
+      tokenize "b'\\n' b'\\r' b'\\t' b'\\\\' b'\\'' b'\"' b'\\0' b'\\x41' b'\\xff' b'\"'"
+        `shouldBe` Right (map (`TIntSuffixed` u8) [10, 13, 9, 92, 39, 34, 0, 65, 255, 34])
+    it "bで始まる識別子は従来どおり" $
+      tokenize "b ba" `shouldBe` Right [TIdent "b", TIdent "ba"]
+    it "2文字以上のバイトリテラルはエラー" $
+      tokenize "b'ab'" `shouldBe` Left "invalid byte literal"
+    it "空のバイトリテラルはエラー" $
+      tokenize "b''" `shouldBe` Left "invalid byte literal"
+    it "閉じていないバイトリテラルはエラー" $
+      tokenize "b'a" `shouldBe` Left "invalid byte literal"
+    it "バイトリテラルのASCII以外の文字はエラー" $
+      tokenize "b'あ'" `shouldBe` Left "non-ASCII character in byte literal"
+    it "未知のエスケープはエラー" $
+      tokenize "b'\\q'" `shouldBe` Left "unknown escape sequence: \\q"
+    it "\\xの後が2桁の16進でないとエラー" $
+      tokenize "b'\\x4'" `shouldBe` Left "invalid \\x escape"
+    it "u8の型注釈とバイトリテラルをパースする" $
+      splitMain <$> (tokenize "fn main() {\nlet x: u8 = b'a';\n}" >>= parse)
+        `shouldBe` Right ([], [SLet "x" (TyInt Unsigned W8) (LitTyped 97 u8)], UnitLit)
+
+  describe "u8（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule Map.empty Map.empty)
+        u8 = TyInt Unsigned W8
+    it "u8の加算は32bitで計算し、IZext8で8bitに揃える" $
+      compileSource "fn main() -> u8 {\n1u8 + 2u8\n}"
+        `shouldBe` Right ([], u8, [Push 1, Push 2, IAdd W32, IZext8, Label ".Lfn_end0"])
+    it "u8の減算・乗算もIZext8で揃える" $
+      compileSource "fn main() -> u8 {\n1u8 - 2u8 * 3u8\n}"
+        `shouldBe` Right ([], u8, [Push 1, Push 2, Push 3, IMul W32, IZext8, ISub W32, IZext8, Label ".Lfn_end0"])
+    it "u8の除算はIDivU W32" $
+      compileSource "fn main() -> u8 {\n7u8 / 2u8\n}"
+        `shouldBe` Right ([], u8, [Push 7, Push 2, IDivU W32, Label ".Lfn_end0"])
+    it "u8の大小比較は符号なし比較命令を使う" $
+      compileSource "fn main() -> bool {\n1u8 < 2u8\n}"
+        `shouldBe` Right ([], TBool, [Push 1, Push 2, ICmpLtU, Label ".Lfn_end0"])
+    it "u8の変数は1バイトで格納する" $
+      compileSource "fn main() -> u8 {\nlet x: u8 = 5;\nx\n}"
+        `shouldBe` Right ([], u8, [Push 5, Store W8 (-1), Load W8 (-1), Label ".Lfn_end0"])
+    it "u8の配列の要素は1バイトずつ詰めて置く" $
+      compileSource "fn main() -> i64 {\nlet a: [u8; 3] = [1, 2, 3];\nlet y: i64 = 4;\ny\n}"
+        `shouldBe` Right ([], TyInt Signed W64, [Push 1, Store W8 (-3), Push 2, Store W8 (-2), Push 3, Store W8 (-1), Push 4, Store W64 (-11), Load W64 (-11), Label ".Lfn_end0"])
+    it "as u8は下位8bitに切り詰める" $
+      compileSource "fn main() -> u8 {\nlet x: i64 = 300;\nx as u8\n}"
+        `shouldBe` Right ([], u8, [Push 300, Store W64 (-8), Load W64 (-8), IZext8, Label ".Lfn_end0"])
+    it "u8から64bitへのキャストは命令不要" $
+      compileSource "fn main() -> i64 {\nlet x: u8 = 5;\nx as i64\n}"
+        `shouldBe` Right ([], TyInt Signed W64, [Push 5, Store W8 (-1), Load W8 (-1), Label ".Lfn_end0"])
+    it "u8のconstは8bitでラップアラウンドする" $
+      compileSource "const C: u8 = 200 + 100;\nfn main() -> u8 { C }"
+        `shouldBe` Right ([], u8, [Push 44, Label ".Lfn_end0"])
+    it "u8のstaticの配列" $
+      compileStatics "static T: [u8; 3] = [1, 2, 255];\nfn main() {}"
+        `shouldBe` Right [(sym "T", W8, [SInt 1, SInt 2, SInt 255])]
+    it "u8を返すCの関数の戻り値はIZext8で揃える" $
+      compileSource "extern \"C\" { fn g() -> u8; }\nfn main() -> u8 { g() }"
+        `shouldBe` Right ([], u8, [ICall "g" 0 1, IZext8, Label ".Lfn_end0"])
+
+  describe "u8（意味論エラー）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+    it "範囲外の型なしリテラルはエラー" $
+      compileSource "fn main() -> u8 {\nlet x: u8 = 256;\nx\n}" `shouldBe` Left "literal out of range for u8: 256"
+    it "範囲外の型付きリテラルはエラー" $
+      compileSource "fn main() -> u8 { 300u8 }" `shouldBe` Left "literal out of range for u8: 300"
+    it "u8との比較の範囲外のリテラルはエラー" $
+      compileSource "fn main() -> bool {\nlet x: u8 = 1;\nx == 300\n}" `shouldBe` Left "literal out of range for u8: 300"
+    it "u8の配列の範囲外の要素はエラー" $
+      compileSource "fn main() -> u8 {\nlet a: [u8; 2] = [1, 256];\na[0]\n}" `shouldBe` Left "literal out of range for u8: 256"
+    it "u8のconstの範囲外のリテラルはエラー" $
+      compileSource "const C: u8 = 1000;\nfn main() -> u8 { C }" `shouldBe` Left "literal out of range for u8: 1000"
+    it "u8の単項マイナスはエラー" $
+      compileSource "fn main() -> u8 {\nlet x: u8 = 1;\n-x\n}" `shouldBe` Left "cannot apply unary minus to unsigned type u8"
+    it "u8とi32の混在はエラー（暗黙の型変換は行わない）" $
+      compileSource "fn main() -> u8 {\nlet x: u8 = 1;\nx + 1i32\n}" `shouldBe` Left "type mismatch: expected u8, found i32"
+    it "u8とu32の混在はエラー" $
+      compileSource "fn main() -> u32 {\nlet x: u8 = 1;\nlet y: u32 = x;\ny\n}" `shouldBe` Left "type mismatch: expected u32, found u8"
+
+  describe "u8（VM・codegen）" $ do
+    it "VMのLoad/Store W8は下位8bitをゼロ拡張する" $
+      run [Push 300, Store W8 (-1), Load W8 (-1)] `shouldBe` Right 44
+    it "VMで32bitの加算の後にIZext8で8bitへラップする" $
+      run [Push 250, Push 10, IAdd W32, IZext8] `shouldBe` Right 4
+    it "Load W8はmovzbqでゼロ拡張して読む" $
+      codegenMain [] (TyInt Unsigned W8) [Push 1, Store W8 (-1), Load W8 (-1)] `shouldContain` "movzbq -1(%rbp), %rax"
+    it "Store W8はmovbで書く" $
+      codegenMain [] (TyInt Unsigned W8) [Push 1, Store W8 (-1), Load W8 (-1)] `shouldContain` "movb  %al, -1(%rbp)"
+    it "StoreInd W8・LoadInd W8" $ do
+      let asm = codegenMain [] (TyInt Unsigned W8) [Push 1, Store W8 (-1), LoadAddr (-1), Push 2, StoreInd W8, LoadAddr (-1), LoadInd W8]
+      asm `shouldContain` "movb  %al, (%rcx)"
+      asm `shouldContain` "movzbq (%rax), %rax"
+    it "u8の仮引数はレジスタの下位8bitからストアする" $
+      codegen [] [] [("f", TyInt Unsigned W8, [StoreArg 0 W8 (-1), Load W8 (-1)])] Nothing `shouldContain` "movb  %dil, -1(%rbp)"
+    it "u8のstaticは.byteで置く" $
+      codegen [] [("T", W8, [SInt 1, SInt 255])] [] Nothing `shouldContain` ".byte 1, 255"
+    it "mainのu8の戻り値は%uで表示する" $
+      codegenMain [] (TyInt Unsigned W8) [Push 1] `shouldContain` ".LfmtU32(%rip)"
+
+  describe "compile + codegen + gcc（u8 の結合テスト）" $ do
+    it "step043の例（配列・ラップアラウンド・除算・バイトリテラル）" $
+      compileSourceAndRun "fn main() -> u8 {\nlet a: [u8; 4] = [b'a', b'b', b'c', 200];\nlet x = a[3] + 100u8;\nlet c: u8 = 255;\nx + c / 5 - b'a' + 97\n}"
+        `shouldReturn` "95"
+    it "mainのu8の戻り値" $
+      compileSourceAndRun "fn main() -> u8 { 255 }" `shouldReturn` "255"
+    it "u8の配列の要素の書き込みと読み出し" $
+      compileSourceAndRun "fn main() -> u8 {\nlet a = [0u8; 4];\na[3] = 255;\na[2] = a[3] / 2u8;\na[3] + 1 + a[2]\n}" `shouldReturn` "127"
+    it "staticのu8の配列と、8個のu8の引数（7個目以降はスタック渡し）" $
+      compileSourceAndRun
+        "static T: [u8; 3] = [1, 2, 255];\nstatic B: u8 = 7;\nfn f(a: u8, b: u8, c: u8, d: u8, e: u8, g: u8, h: u8, i: u8) -> u8 { a + b + c + d + e + g + h + i }\nfn main() -> u64 { T[2] = T[2] + B; f(1, 2, 3, 4, 5, 6, 7, T[2]) as u64 * 1000 + T.len() as u64 }"
+        `shouldReturn` "34003"
+    it "&u8経由の書き込みとキャスト" $
+      compileSourceAndRun "fn main() -> i32 {\nlet x: u8 = 250;\nlet p = &x;\n*p = *p + 10;\n(x as i32) - (300 as u8) as i32 + (-1i32 as u8) as i32\n}"
+        `shouldReturn` "215"
+    it "u8の比較は符号なし" $
+      compileSourceAndRun "fn main() -> bool {\nlet x: u8 = 200;\nlet y: u8 = 100;\nx > y\n}" `shouldReturn` "true"
+    it "Cの関数にu8を渡し、u8を受け取る（上位ビットが不定な戻り値を揃える）"
+      $ withSources
+        [ ("main.sl", "extern \"C\" {\nfn dbl(c: u8) -> i32;\nfn ret_u8() -> u8;\n}\nfn main() -> i32 { dbl(200) + ret_u8() as i32 }"),
+          ("dbl.c", "int dbl(unsigned char c) { return c * 2; }\n"),
+          -- %rax の上位ビットにわざと不定の値を残す
+          ("ret.s", unlines ["    .text", "    .globl ret_u8", "ret_u8:", "    movabsq $0x1234567812345605, %rax", "    ret", "    .section .note.GNU-stack,\"\",@progbits"])
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "main.o") ObjOnly Nothing) `shouldReturn` Right ()
+        _ <- readProcess "gcc" ["-c", dir </> "dbl.c", "-o", dir </> "dbl.o"] ""
+        _ <- readProcess "gcc" ["-c", dir </> "ret.s", "-o", dir </> "ret.o"] ""
+        _ <- readProcess "gcc" [dir </> "main.o", dir </> "dbl.o", dir </> "ret.o", "-o", dir </> "prog"] ""
+        readProcess (dir </> "prog") [] "" `shouldReturn` "405\n"
+
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"

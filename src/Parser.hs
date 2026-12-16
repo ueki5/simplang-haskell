@@ -1,6 +1,6 @@
 module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), Body, intRepr, tokenize, parse) where
 
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit, toUpper)
+import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toUpper)
 import Data.List (stripPrefix)
 import Numeric (showHex)
 
@@ -151,8 +151,9 @@ data Program = Program
   }
   deriving (Show, Eq)
 
--- 整数演算・変数のビット幅（codegenのレジスタ幅）
-data Width = W32 | W64 deriving (Show, Eq)
+-- 整数演算・変数のビット幅（codegenのレジスタ幅）。W8 は u8 の格納幅としてだけ使い、
+-- u8 の演算は32bitで行う（compile 側の opWidth）
+data Width = W8 | W32 | W64 deriving (Show, Eq)
 
 -- 整数の符号の有無（i32/i64 は Signed、u32/u64 は Unsigned）
 data Signedness = Signed | Unsigned deriving (Show, Eq)
@@ -189,6 +190,10 @@ tokenize ('!' : '=' : cs) = (TNeq :) <$> tokenize cs
 tokenize ('<' : '=' : cs) = (TLe :) <$> tokenize cs
 tokenize ('>' : '=' : cs) = (TGe :) <$> tokenize cs
 tokenize ('-' : '>' : cs) = (TArrow :) <$> tokenize cs
+-- バイトリテラル b'a'（u8 の型サフィックス付き整数リテラルと同じトークンにする）
+tokenize ('b' : '\'' : cs) = do
+  (v, rest) <- byteLiteral cs
+  (TIntSuffixed v (TyInt Unsigned W8) :) <$> tokenize rest
 tokenize (c : cs)
   | isAsciiSpace c = tokenize cs
   | isDigit c =
@@ -248,6 +253,37 @@ tokenize (c : cs)
       | otherwise = [ch] ++ " (U+" ++ hex4 (fromEnum ch) ++ ")"
     hex4 n = let h = map toUpper (showHex n "") in replicate (4 - length h) '0' ++ h
 
+-- バイトリテラルの b' より後ろ（1文字かエスケープと、閉じる '）を読み、値と残りを返す
+byteLiteral :: String -> Either String (Int, String)
+byteLiteral ('\\' : cs) = do
+  (v, rest) <- escapeSequence cs
+  case rest of
+    ('\'' : rest') -> Right (v, rest')
+    _ -> Left "invalid byte literal"
+byteLiteral (c : '\'' : rest)
+  | c == '\'' || c == '\n' = Left "invalid byte literal"
+  | fromEnum c >= 0x80 = Left "non-ASCII character in byte literal"
+  | otherwise = Right (fromEnum c, rest)
+byteLiteral (c : _)
+  | fromEnum c >= 0x80 = Left "non-ASCII character in byte literal"
+byteLiteral _ = Left "invalid byte literal"
+
+-- エスケープシーケンス（'\' の後ろ）を読み、値と残りを返す。\xHH は2桁の16進で 0x00〜0xFF
+-- （バイトリテラルと、step044 の文字列リテラルで共用する）
+escapeSequence :: String -> Either String (Int, String)
+escapeSequence ('n' : rest) = Right (10, rest)
+escapeSequence ('r' : rest) = Right (13, rest)
+escapeSequence ('t' : rest) = Right (9, rest)
+escapeSequence ('\\' : rest) = Right (92, rest)
+escapeSequence ('\'' : rest) = Right (39, rest)
+escapeSequence ('"' : rest) = Right (34, rest)
+escapeSequence ('0' : rest) = Right (0, rest)
+escapeSequence ('x' : h1 : h2 : rest)
+  | isHexDigit h1 && isHexDigit h2 = Right (digitToInt h1 * 16 + digitToInt h2, rest)
+escapeSequence ('x' : _) = Left "invalid \\x escape"
+escapeSequence (c : _) = Left ("unknown escape sequence: \\" ++ [c])
+escapeSequence [] = Left "invalid byte literal"
+
 -- 字句の文字の判定は ASCII に限る（識別子はシンボル名にそのまま出るため。全角空白などは unexpected character にする）
 isAsciiAlpha :: Char -> Bool
 isAsciiAlpha c = isAsciiUpper c || isAsciiLower c
@@ -270,6 +306,7 @@ matchIntSuffix s
   | Just rest <- stripPrefix "u64" s, boundary rest = Just (TyInt Unsigned W64, rest)
   | Just rest <- stripPrefix "u32" s, boundary rest = Just (TyInt Unsigned W32, rest)
   | Just rest <- stripPrefix "usize" s, boundary rest = Just (TUsize, rest)
+  | Just rest <- stripPrefix "u8" s, boundary rest = Just (TyInt Unsigned W8, rest)
   | otherwise = Nothing
   where
     boundary (ch : _) = not (isIdentChar ch)
@@ -545,6 +582,7 @@ parseType "i32" = Right (TyInt Signed W32)
 parseType "i64" = Right (TyInt Signed W64)
 parseType "u32" = Right (TyInt Unsigned W32)
 parseType "u64" = Right (TyInt Unsigned W64)
+parseType "u8" = Right (TyInt Unsigned W8)
 parseType "usize" = Right TUsize
 parseType "bool" = Right TBool
 parseType ty = Left ("unsupported type: " ++ ty)
