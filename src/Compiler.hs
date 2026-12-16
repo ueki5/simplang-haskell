@@ -1,6 +1,6 @@
 module Compiler (Instr (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticData, CompiledModule (..), compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, run) where
 
-import Control.Monad (foldM, when, zipWithM)
+import Control.Monad (foldM, unless, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State (StateT, evalStateT, get, put)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
@@ -9,7 +9,7 @@ import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (listToMaybe, mapMaybe, maybeToList)
 import Data.Word (Word32, Word64)
-import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), Type (..), Visibility (..), Width (..), intRepr)
+import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), intRepr)
 
 -- -- Debug Printサンプル（pTraceShow: 純粋関数内, pTraceShowM: モナド内）
 -- import Debug.Pretty.Simple (pTraceShow, pTraceShowM)
@@ -283,8 +283,9 @@ data CompiledModule = CompiledModule
 compile :: String -> FnSigs -> Globals -> Program -> Either String CompiledModule
 compile modName importedSigs0 importedGlobals prog = do
   let fnDecls = progFns prog
-  ownSigs <- buildFnSigs modName fnDecls (progExterns prog)
+  -- シグネチャの配列の長さに同じソースの const を使うため、グローバルを先に作る
   (ownGlobals, statics) <- buildGlobals modName (progGlobals prog)
+  ownSigs <- buildFnSigs modName ownGlobals fnDecls (progExterns prog)
   -- fn・const・static は同じ名前空間を共有する
   case Map.keys (Map.intersection ownSigs ownGlobals) of
     (name : _) -> Left ("name already declared: " ++ name)
@@ -376,10 +377,12 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
     fnSigs = ctxSigs ctx0
     at env cursor = ctx0 {ctxEnv = env, ctxCursor = cursor}
     -- let xxx: 型 = ...
-    step (env, cursor, acc) (SLet name ty expr) = do
+    step (env, cursor, acc) (SLet name tyExpr expr) = do
       -- 変数の二重定義をチェック（同一ブロック内の再宣言のみ対象。外側との同名はシャドーイングとして許可）
       when (declaredLocally name env) $ failC ("variable already declared: " ++ name)
       lift (checkNotGlobal name env)
+      -- 配列の長さは、文を置いた位置の Env（import した const を含む）で評価する
+      ty <- lift (resolveType env tyExpr)
       -- 新しく登録する変数のスタック上のアドレスを、型の占有バイト数分だけ詰めて計算
       let off = cursor - stackBytes ty
       -- 式の表現から命令を抽出（宣言された型を期待型として渡す）＋変数のストア。
@@ -545,10 +548,15 @@ allocParams params = (reverse revAssigned, Map.fromList [(n, (LLocal o, t)) | (n
 -- 一切参照できない。その外側にグローバルのスコープだけがある）から開始し、パラメータはプロローグ直後に
 -- レジスタからスタックへスピルする（StoreArg）。早期returnと末尾式のフォールスルーは同じ関数末尾ラベルへ合流する
 compileFnDecl :: FnSigs -> Globals -> FnDecl -> CompileM (String, Type, [Instr])
-compileFnDecl fnSigs globals (FnDecl _ name params retTy (stmts, tailExpr)) = do
+compileFnDecl fnSigs globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
   endLabel <- freshLabel "fn_end"
-  lift (mapM_ (\(p, _) -> checkNotGlobal p [globals]) params)
-  let (assigned, paramEnv, paramCursor) = allocParams params
+  lift (mapM_ (\(p, _) -> checkNotGlobal p [globals]) paramDecls)
+  -- 仮引数・戻り値の型は、配列の長さを解決済みのシグネチャ（buildFnSigs）から取る
+  (paramTys, retTy) <- case Map.lookup name fnSigs of
+    Just sig -> pure (fsParams sig, fsRet sig)
+    Nothing -> failC ("undeclared function: " ++ name)
+  let params = zip (map fst paramDecls) paramTys
+      (assigned, paramEnv, paramCursor) = allocParams params
       env0 = [paramEnv, globals]
       -- 引数の位置はスロットの通し番号（スライスは先頭ポインタと長さで2つ使う）
       spillInstrs = zipWith (\i (w, off) -> StoreArg i w off) [0 ..] [(storageWidth ty, o) | (_, off, ty) <- assigned, o <- slotOffsets ty off]
@@ -598,7 +606,9 @@ isLocalRef _ _ _ = Nothing
 blockEnv :: FnSigs -> Env -> [Stmt] -> Either String Env
 blockEnv fnSigs env0 = foldM declare (Map.empty : env0)
   where
-    declare env (SLet name ty _) = Right (insertVar name (LLocal 0, ty) env)
+    declare env (SLet name tyExpr _) = do
+      ty <- resolveType env tyExpr
+      Right (insertVar name (LLocal 0, ty) env)
     declare env (SLetInferred name e) = do
       ty <- inferType fnSigs env e
       Right (insertVar name (LLocal 0, ty) env)
@@ -654,8 +664,9 @@ inferMaybeType fnSigs env expr = do
     go (ArrayLit es) = do
       elemTy <- foldM (\acc e -> go e >>= unifyMaybeType acc) Nothing es
       Right (Just (TArray (maybe (TyInt Signed W64) id elemTy) (length es)))
-    go (ArrayRepeat e n) = do
+    go (ArrayRepeat e lenExpr) = do
       elemTy <- go e
+      n <- evalArrayLen env lenExpr
       Right (Just (TArray (maybe (TyInt Signed W64) id elemTy) n))
     -- a[i] の型は配列の要素型（p[i] のように配列へのポインタも自動デリファレンスする）
     go (Index base _) = do
@@ -806,9 +817,10 @@ validateFnShapes fnDecls = do
       | otherwise = Right (Map.insert name () seen)
 
 -- extern "C" の宣言を検査してシグネチャを作る。名前は fn 定義とも他の宣言とも重複できず、main は宣言できない。
--- 型は C に対応するもの（仮引数は整数型・bool・ポインタ、戻り値はそれらと ()）に限る
-validateExterns :: [FnDecl] -> [ExternFn] -> Either String [(String, FnSig)]
-validateExterns fnDecls externs = do
+-- 型は C に対応するもの（仮引数は整数型・bool・ポインタ、戻り値はそれらと ()）に限る。
+-- 型の配列の長さは env（同じソースのグローバル）で解決する
+validateExterns :: Env -> [FnDecl] -> [ExternFn] -> Either String [(String, FnSig)]
+validateExterns env fnDecls externs = do
   _ <- foldM addName (Map.fromList [(name, ()) | FnDecl _ name _ _ _ <- fnDecls]) externs
   mapM sig externs
   where
@@ -816,7 +828,9 @@ validateExterns fnDecls externs = do
       | name == "main" = Left "cannot declare main in extern block"
       | Map.member name seen = Left ("function already declared: " ++ name)
       | otherwise = Right (Map.insert name () seen)
-    sig (ExternFn _ name params retTy) = do
+    sig (ExternFn _ name paramDecls retDecl) = do
+      params <- mapM (\(p, tyExpr) -> (p,) <$> resolveType env tyExpr) paramDecls
+      retTy <- resolveType env retDecl
       mapM_ (check name isParamType . snd) params
       check name (\t -> isParamType t || t == TUnit) retTy
       Right (name, FnSig (map snd params) retTy name True)
@@ -832,11 +846,20 @@ validateExterns fnDecls externs = do
 -- 他のソースのfnも宣言さえあれば呼び出せるようにするための前提（複数ソースからのビルド）
 -- 呼び出しのシンボル名は、定義したソースのモジュール名 modName でマングリングする（main は除く）
 -- extern "C" の宣言（externs）も同じ表に入れ、宣言どおりの名前で呼び出す
-buildFnSigs :: String -> [FnDecl] -> [ExternFn] -> Either String FnSigs
-buildFnSigs modName fnDecls externs = do
+-- 型の配列の長さは、同じソースのグローバル globals（buildGlobals の結果）の const で解決する
+-- （import したソースの const は使えない。import 先のシグネチャを、その先の import を読まずに作れるようにするため）
+buildFnSigs :: String -> Globals -> [FnDecl] -> [ExternFn] -> Either String FnSigs
+buildFnSigs modName globals fnDecls externs = do
   validateFnShapes fnDecls
-  externSigs <- validateExterns fnDecls externs
-  let sigs = [(name, (map snd params, retTy)) | FnDecl _ name params retTy _ <- fnDecls]
+  externSigs <- validateExterns env fnDecls externs
+  sigs <-
+    mapM
+      ( \(FnDecl _ name params retTy _) -> do
+          paramTys <- mapM (resolveType env . snd) params
+          retTy' <- resolveType env retTy
+          Right (name, (paramTys, retTy'))
+      )
+      fnDecls
   -- 配列はローカル変数専用のため、仮引数・戻り値の型には使えない
   mapM_
     ( \(name, (paramTys, retTy)) ->
@@ -850,6 +873,7 @@ buildFnSigs modName fnDecls externs = do
     _ -> Right ()
   pure (Map.fromList ([(name, FnSig paramTys retTy (symbol name) False) | (name, (paramTys, retTy)) <- sigs] ++ externSigs))
   where
+    env = [globals]
     symbol "main" = "main"
     symbol name = mangle modName name
     isArrayType (TArray _ _) = True
@@ -862,16 +886,19 @@ buildFnSigs modName fnDecls externs = do
 buildGlobals :: String -> [GlobalDecl] -> Either String (Globals, [StaticData])
 buildGlobals modName decls = do
   _ <- foldM addName Map.empty decls
-  mapM_ checkGlobalType decls
-  let constDecls = Map.fromList [(name, (ty, e)) | GlobalDecl _ GConst name ty e <- decls]
-      staticTypes = Map.fromList [(name, ty) | GlobalDecl _ GStatic name ty _ <- decls]
-      staticNames = Map.keys staticTypes
+  constDecls <- Map.fromList <$> mapM constDecl [(name, ty, e) | GlobalDecl _ GConst name ty e <- decls]
+  let staticNames = [name | GlobalDecl _ GStatic name _ _ <- decls]
   consts <- foldM (evalConst constDecls staticNames []) Map.empty (Map.keys constDecls)
-  statics <- mapM (evalStatic consts staticTypes) [(name, ty, e) | GlobalDecl _ GStatic name ty e <- decls]
+  -- static の型・初期値の配列の長さは、const を評価した後に同じソースの const で解決する
+  -- （const の型は長さを含まないので循環しない）。static も入れておき、長さに書けば「定数でない」とする（型は使わない）
+  let lenEnv = [Map.union (Map.map (\(v, ty) -> (LConst v, ty)) consts) (Map.fromList [(name, (LStatic name, TUnit)) | name <- staticNames])]
+  staticDecls <- mapM (\(name, tyExpr, e) -> (name,,e) <$> staticType lenEnv name tyExpr) [(name, ty, e) | GlobalDecl _ GStatic name ty e <- decls]
+  let staticTypes = Map.fromList [(name, ty) | (name, ty, _) <- staticDecls]
+  statics <- mapM (evalStatic lenEnv consts staticTypes) staticDecls
   let globals =
         Map.union
           (Map.map (\(v, ty) -> (LConst v, ty)) consts)
-          (Map.fromList [(name, (LStatic (symbol name), ty)) | GlobalDecl _ GStatic name ty _ <- decls])
+          (Map.fromList [(name, (LStatic (symbol name), ty)) | (name, ty, _) <- staticDecls])
   -- 初期値の評価は元の名前で行い、最後にシンボル名へ置き換える
   Right (globals, [(symbol name, w, map symbolInit vs) | (name, w, vs) <- statics])
   where
@@ -887,13 +914,16 @@ buildGlobals modName decls = do
     isStaticElem ty = isScalar ty || isPtrType ty
     isPtrType (TPtr _) = True
     isPtrType _ = False
-    checkGlobalType (GlobalDecl _ GConst name ty _)
-      | isScalar ty = Right ()
-      | otherwise = Left ("invalid type for constant: " ++ name)
-    checkGlobalType (GlobalDecl _ GStatic name ty _) = case ty of
-      TArray elemTy _ | isStaticElem elemTy -> Right ()
-      _ | isStaticElem ty -> Right ()
-      _ -> Left ("invalid type for static: " ++ name)
+    -- const の型はスカラーだけなので、配列の長さを含まない（解決に const の値を必要としない）
+    constDecl (name, tyExpr, e) = case traverse (const Nothing) tyExpr of
+      Just ty | isScalar ty -> Right (name, (ty, e))
+      _ -> Left ("invalid type for constant: " ++ name)
+    staticType env name tyExpr = do
+      ty <- resolveType env tyExpr
+      case ty of
+        TArray elemTy _ | isStaticElem elemTy -> Right ty
+        _ | isStaticElem ty -> Right ty
+        _ -> Left ("invalid type for static: " ++ name)
 
 -- const name を（依存する const を先に評価してから）評価し、評価済みの表へ加える。
 -- visiting は評価中の const の列で、そこへ戻ってきたら循環とする
@@ -911,17 +941,19 @@ evalConst constDecls staticNames visiting done name
         Right (Map.insert name (v, ty) done')
 
 -- static の初期値を評価する（配列は要素ごと。[e; N] は e を1回評価して N 個並べる）。
--- staticTypes は同じソースの static の型の表（定数式からの参照の禁止と、アドレスの定数の解決に使う）
-evalStatic :: Map String (Int, Type) -> Map String Type -> (String, Type, Expr) -> Either String StaticData
-evalStatic consts staticTypes (name, ty, e) = case ty of
+-- staticTypes は同じソースの static の型の表（定数式からの参照の禁止と、アドレスの定数の解決に使う）。
+-- lenEnv は `[e; N]` の長さの評価に使う Env（同じソースの const と static）
+evalStatic :: Env -> Map String (Int, Type) -> Map String Type -> (String, Type, Expr) -> Either String StaticData
+evalStatic lenEnv consts staticTypes (name, ty, e) = case ty of
   TArray elemTy len -> do
     vs <- case e of
       ArrayLit es
         | length es /= len -> lengthMismatch len (length es)
         | otherwise -> mapM (evalElem elemTy) es
-      ArrayRepeat e1 k
-        | k /= len -> lengthMismatch len k
-        | otherwise -> replicate len <$> evalElem elemTy e1
+      ArrayRepeat e1 kExpr -> do
+        k <- evalArrayLen lenEnv kExpr
+        when (k /= len) $ lengthMismatch len k
+        replicate len <$> evalElem elemTy e1
       _ -> Left "array must be initialized with an array literal"
     Right (name, storageWidth elemTy, vs)
   _ -> do
@@ -971,30 +1003,33 @@ evalAddrConst consts staticTypes name pointeeTy expr = case expr of
 -- 定数式として書ける式（リテラル・変数参照・単項/二項演算・キャスト）だけで構成されているかを検査する。
 -- static は実行時に値が変わるため参照できない
 checkConstExpr :: [String] -> String -> Expr -> Either String ()
-checkConstExpr staticNames name = go
+checkConstExpr staticNames name e
+  | isConstExprShape e && not (any (`elem` staticNames) (exprVars e)) = Right ()
+  | otherwise = Left ("initializer of " ++ name ++ " is not a constant expression")
+
+-- 定数式の形（リテラル・変数参照・単項/二項演算・キャスト）だけで構成されているか。変数が const かどうかは見ない
+isConstExprShape :: Expr -> Bool
+isConstExprShape = go
   where
-    go (Lit _) = Right ()
-    go (LitTyped _ _) = Right ()
-    go (BoolLit _) = Right ()
-    go UnitLit = Right ()
-    go (Var v)
-      | v `elem` staticNames = notConst
-      | otherwise = Right ()
+    go (Lit _) = True
+    go (LitTyped _ _) = True
+    go (BoolLit _) = True
+    go UnitLit = True
+    go (Var _) = True
     go (Neg e) = go e
     go (Not e) = go e
     go (Cast e _) = go e
-    go (Add a b) = go a >> go b
-    go (Sub a b) = go a >> go b
-    go (Mul a b) = go a >> go b
-    go (Div a b) = go a >> go b
-    go (Eq a b) = go a >> go b
-    go (Neq a b) = go a >> go b
-    go (Lt a b) = go a >> go b
-    go (Le a b) = go a >> go b
-    go (Gt a b) = go a >> go b
-    go (Ge a b) = go a >> go b
-    go _ = notConst
-    notConst = Left ("initializer of " ++ name ++ " is not a constant expression")
+    go (Add a b) = go a && go b
+    go (Sub a b) = go a && go b
+    go (Mul a b) = go a && go b
+    go (Div a b) = go a && go b
+    go (Eq a b) = go a && go b
+    go (Neq a b) = go a && go b
+    go (Lt a b) = go a && go b
+    go (Le a b) = go a && go b
+    go (Gt a b) = go a && go b
+    go (Ge a b) = go a && go b
+    go _ = False
 
 -- 定数式が参照する変数名（checkConstExpr を通った式のみを対象とする）
 exprVars :: Expr -> [String]
@@ -1028,6 +1063,27 @@ evalConstExpr consts name ty e = do
       Just (Signed, W32) -> trunc W32 v
       Just (Unsigned, W32) -> zext32 v
       _ -> v
+
+-- 配列の長さ（型の `[T; N]` と式の `[e; N]` の N）を usize の定数式として評価する。
+-- 式中の名前は env で引き、const（LConst）だけを参照できる（ローカル変数・static は定数でない）。
+-- fn 本体では import した const も入った Env を、シグネチャ・static の型では同じソースのグローバルだけの Env を渡す
+evalArrayLen :: Env -> Expr -> Either String Int
+evalArrayLen env e = do
+  unless (isConstExprShape e) notConst
+  consts <- Map.fromList <$> mapM lookupConst (exprVars e)
+  n <- evalConstExpr consts "array length" TUsize e
+  when (n == 0) $ Left "array length must be at least 1"
+  Right n
+  where
+    lookupConst v = case lookupVar v env of
+      Just (LConst c, ty) -> Right (v, (c, ty))
+      Just _ -> notConst
+      Nothing -> Left ("undeclared variable: " ++ v)
+    notConst = Left "array length must be a constant expression"
+
+-- ソース上の型の配列の長さを評価し、解決済みの型にする（Env の意味は evalArrayLen と同じ）
+resolveType :: Env -> TypeExpr -> Either String Type
+resolveType env = traverse (evalArrayLen env)
 
 -- 期待する型（expected）を一様に伝播させながら命令を抽出する。
 -- Var の実際の型が expected と食い違えば型不一致エラーとする。
@@ -1294,15 +1350,16 @@ compileArrayInit ctx elemTy len off initExpr =
               (\i e -> (++ [Store w (elemOff i)]) <$> compileExprTyped ctx elemTy e)
               [0 ..]
               es
-    ArrayRepeat e k
-      | k /= len -> lengthMismatch k
-      | otherwise -> do
-          ei <- compileExprTyped ctx elemTy e
-          pure (ei ++ [Store w (elemOff 0)] ++ concat [[Load w (elemOff 0), Store w (elemOff i)] | i <- [1 .. len - 1]])
+    ArrayRepeat e kExpr -> do
+      k <- lift (evalArrayLen (ctxEnv ctx) kExpr)
+      when (k /= len) $ lengthMismatch k
+      ei <- compileExprTyped ctx elemTy e
+      pure (ei ++ [Store w (elemOff 0)] ++ concat [[Load w (elemOff 0), Store w (elemOff i)] | i <- [1 .. len - 1]])
     _ -> failC "array must be initialized with an array literal"
   where
     w = storageWidth elemTy
     elemOff i = off + i * widthBytes w
+    lengthMismatch :: Int -> CompileM a
     lengthMismatch found =
       failC ("array length mismatch: expected " ++ show len ++ ", found " ++ show found)
 

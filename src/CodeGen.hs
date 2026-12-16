@@ -5,7 +5,7 @@ import Data.List (intercalate, mapAccumL)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe)
-import Parser (Signedness (..), Type (..), Width (..))
+import Parser (Signedness (..), Type, TypeOf (..), Width (..))
 
 -- -- Debug Printサンプル（pTraceShow: 純粋関数内, pTraceShowM: モナド内）
 -- import Debug.Pretty.Simple (pTraceShow, pTraceShowM)
