@@ -54,6 +54,7 @@ data TypeOf n = TyInt Signedness Width      -- i32 / i64 / u8 / u32 / u64
           | TPtr (TypeOf n)                 -- &T（再帰的）
           | TArray (TypeOf n) n             -- [T; N]（長さの表現 n でパラメータ化。Functor/Foldable/Traversable を導出）
           | TSlice (TypeOf n)               -- &[T]（スライス。[T] 単独の型は持たない）
+          | TStr                            -- &str（UTF-8 のバイト列への参照。&[u8] と同じ表現の別の型。str 単独の型は持たない）
 type Type     = TypeOf Int                  -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラル）
 type TypeExpr = TypeOf Expr                 -- ソース上の型（長さが定数式。AST の型注釈）
 
@@ -67,14 +68,14 @@ type Globals = Map String (Loc, Type)       -- const/static 名 → (LConst 値 
 data StaticInit = SInt Int | SAddr String Int   -- static の初期値の要素：整数 / アドレスの定数（シンボル名, バイトオフセット）
 type StaticData = (String, Width, [StaticInit])  -- static の初期値（シンボル名, 要素の格納幅, 値の列）
 data CompiledModule = CompiledModule { cmStatics :: [StaticData], cmFns :: [(String, Type, [Instr])], cmMain :: Maybe (Type, [Instr]) }  -- fn は (名前, 戻り値の型, 命令列)
-data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ）
+data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | PushStr [Int] | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ。PushStr は文字列リテラルのバイト列の先頭アドレスを積む）
 ```
 
 ## 4. パーサ
 
 - 左再帰を除去した反復ループで左結合を実現する：`parseExpr` → `parseEquality` → `parseComparison` → `parseAdditive` → `parseMultiplicative` → `parseCast` → `parseFactor`（前置の単項演算子）→ `parsePostfixRest`（添字・メソッド呼び出し `e.name(args)`）→ `parsePrimary`
 - `parseCast` は `as` の後の型が整数型でなければパース時にエラーにする
-- 型（`parseTypeAnnotation`）：`&` の直後が `[` なら要素型を読み、`]` が続けばスライス `TSlice`、`;` が続けば配列へのポインタ。`&` のない `[T]`、`&&[T]`、スライス・配列の要素にスライスを置く形はパース時にエラーにする
+- 型（`parseTypeAnnotation`）：`&` の直後が `[` なら要素型を読み、`]` が続けばスライス `TSlice`、`;` が続けば配列へのポインタ。`&` のない `[T]`、`&&[T]`、スライス・配列の要素にスライスを置く形はパース時にエラーにする。`&` の直後の識別子 `str` は `TStr` にする（`str` は予約語にせず、`str` 単独・`&&str`・`[&str; N]`・`&[&str]` はエラー）
 - 配列の長さ（型の `[T; N]` と式の `[e; N]`）は `parseArrayLen` が式として読み、`TypeExpr`・`ArrayRepeat` に式のまま入れる（評価はコンパイラが行う。→ 5.10）。リテラルの 0 だけはパース時にエラーにする
 - `parseCast` は読んだ `TypeExpr` を `traverse (const Nothing)` で長さを含まない `Type` に変換する
 - ブロック（`parseBlockBody`）：`{` の直後から `stmt* expr? }` を読んで `Body` を返す。fn 本体・ブロック式・if の各分岐と else・while の本体で共用する
@@ -83,7 +84,8 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - 脱糖：ブロック（fn 本体を含む）の末尾式の省略と `return;` は `UnitLit` に、`->` の省略は戻り値型 `TUnit` にする。AST 上は末尾式・return の値が常に存在する
 - 字句の文字の判定（識別子・空白）は ASCII に限る（`isAsciiAlpha`・`isIdentChar`・`isAsciiSpace`）。文字列リテラルの外の ASCII 以外の文字は `unexpected character: あ (U+3042)` とし、コードポイントを添える
 - 型サフィックス付き整数リテラル（`9999i64`）は字句解析で1トークン `TIntSuffixed` にまとめる。サフィックスの直後が識別子の構成文字なら（`10i64x`）サフィックスとみなさない
-- バイトリテラル `b'a'` も字句解析で `TIntSuffixed 97 u8` にする（`byteLiteral`）。エスケープの解釈は `escapeSequence`（step044 の文字列リテラルでも使う）
+- バイトリテラル `b'a'` も字句解析で `TIntSuffixed 97 u8` にする（`byteLiteral`）。エスケープの解釈は `escapeSequence`
+- 文字列リテラル（`stringLiteral`）はエスケープを処理し、Unicode の文字列の `TString` にする。`escapeSequence` を共用し、`\x` は `\x7F` までに限る。`\u{…}` は `unicodeEscape` が読む。式の位置では `StrLit`、import と extern の ABI ではパスと ABI の文字列として使う
 - トップレベル（`parseItems`）は `fn` / `const` / `static` / `extern` を混在して読み、`progGlobals`・`progFns`・`progExterns` に振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる
 - `extern` ブロック（`parseExternBlock`）は ABI の文字列が `"C"` であることを検査し、`'pub'? 'fn' シグネチャ ';'` を `}` まで読む。シグネチャ（名前・仮引数・戻り値型）は fn 定義と共通の `parseFnSignature` で読む。`pub extern` はエラー
 
@@ -150,12 +152,15 @@ main の有無は `compile` では検査しない（main の無いソースも�
 
 ### 5.7 複数スロットの値とスライス
 
-- 値が操作スタック・引数の位置で占める8バイトのスロットの数を `slotCount :: Type -> Int` で求める（スライスは 2、それ以外は 1）。変数の格納場所は `stackBytes`（スライスは16バイト。先頭ポインタが `off`、長さが `off+8`）
+- 値が操作スタック・引数の位置で占める8バイトのスロットの数を `slotCount :: Type -> Int` で求める（スライスと `&str` は 2、それ以外は 1）。変数の格納場所は `stackBytes`（スライスと `&str` は16バイト。先頭ポインタが `off`、長さが `off+8`）
 - ローカル変数の読み書きは `loadLocal` / `storeLocal` がスロットごとの `Load` / `Store` に展開する（書き込みは最上段の最後のスロットから）。式文はスロット数だけ `IPop` する
 - 仮引数のスピル（`StoreArg i`）の i はスロットの通し番号で、スライスは2つの引数の位置を使う。レジスタとスタックにまたがって分かれてもよい（Rust と同じ）
 - 呼び出しは `ICall 名前 引数のスロット数 戻り値のスロット数`。fn の命令列は戻り値の型と一緒に codegen へ渡す（`cmFns`）
 - 期待型が `TSlice T` で、式の推論型が `TPtr (TArray T N)` なら、`compileExprTyped` の入口で式を配列へのポインタとしてコンパイルし `Push N` を続ける（unsized coercion。型推論 `inferMaybeType` では変換しない）
 - スライスへのポインタ（`&s`）は `checkNotSlicePointee` でエラー、スライスどうしの比較は `compileCompare` でエラー、main の戻り値のスライスは `buildFnSigs` でエラーにする
+- let の初期化（`compileLetInit`）で、配列の要素型が2スロットの型（型注釈の無い `let a = [s, t];` で推論されたもの）ならエラーにする（配列の要素は1スロットが前提）
+- `&str`（`TStr`）は2スロットの値としてスライスと同じ仕組みを使う。文字列リテラル `StrLit` は、`utf8Bytes` で UTF-8 のバイト列にして `PushStr バイト列; Push バイト長` にする。添字アクセス（`arrayBase`）・比較・`&s` はエラー
+- `e.as_ptr()` の戻り値の型は `&u8`（`methodResultType`）。変数なら先頭のスロットを `Load`、それ以外は評価して長さを `IPop` で捨てる
 
 ### 5.8 整数の表現と命令選択
 
@@ -208,7 +213,9 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - **シンボル名（名前マングリング）**：fn（main を除く）・static は `mangle modName name` = `_SL` ＋ 長さ付きのモジュール名 ＋ 長さ付きの名前（数字か `_` で始まる要素は長さの後に区切りの `_` を挟む。Rust の v0 方式と同じ）。モジュール名はソースの basename の `-` を `_` に置き換えたもの（`moduleName`。英数字と `_` 以外が残ればエラー）。ユーザーのシンボルはすべて `_SL` で始まるので、ランタイムが呼ぶ libc の `puts`/`exit`/`printf` と衝突しない（docs/step039.md）
 - **シンボル**：pub の fn・static と main だけを `.globl` で公開する（`codegen` が `cmPublic` を受け取る）。非公開の fn・static はファイルローカルなシンボルになり、ほかのオブジェクトと同名でも衝突しない。`call` の対象や参照した static が未定義なら外部参照になる。`.L` ラベル（rodata の `.Lfmt64` 等を含む）はファイルローカルで、ユーザーのシンボルと衝突しない
 - **static**：`.data` セクションに（pub なら `.globl` と）`.balign`・`.quad`（64bit）／`.long`（32bit）／`.byte`（8bit）で初期値を置き（`dataSection`。アドレスの定数は `.quad X` / `.quad T+16` と書き、PIE でもロード時の再配置で解決される）、RIP 相対（`name(%rip)`）で読み書きする。32bit の読み出しは `movslq` で、u32 は `loadFixup` でゼロ拡張し直す。8bit は `movzbq` で読み、`movb` で書く
-- **共通部**：エラー処理（`.Ldiv_zero_error`、`.Lindex_error`：メッセージを `puts` して `exit(1)`。`runtimeErrors`）と rodata（`rodataSection`）はファイルごとに1回出力する
+- **共通部**：エラー処理（`.Ldiv_zero_error`、`.Lindex_error`：メッセージを `puts` して `exit(1)`。`runtimeErrors`）と rodata（`rodataSection`）はファイルごとに1回出力する。末尾にスタックを実行不可にする `.note.GNU-stack` を置く
+- **文字列リテラル**：`codegen` がファイル内の `PushStr` のバイト列を出現順に集め（同じ内容は1つにまとめる）、`.LstrLit0`・`.LstrLit1`… のラベルを振って `.rodata` に `.byte …, 0`（末尾に NUL）で置く（`strLitSection`。`.s` は常に ASCII になる）。`genBody` はバイト列からラベルを引く関数を受け取り、`PushStr` を `leaq .LstrLitN(%rip), %rax` にする
+- **main の &str**：`printf("%.*s\n", 長さ, 先頭ポインタ)` で表示する（`.LfmtStr`）
 
 ## 7. ドライバ
 

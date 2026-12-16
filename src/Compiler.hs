@@ -21,6 +21,9 @@ import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), Glo
 
 data Instr
   = Push Int
+  | -- 文字列リテラルのバイト列（UTF-8）の先頭アドレスを積む。実体は codegen が .rodata に NUL 付きで置く
+    -- （ラベルはファイルごとに codegen が振り、同じ内容のリテラルは1つにまとめる）
+    PushStr [Int]
   | IAdd Width
   | ISub Width
   | IMul Width
@@ -159,6 +162,7 @@ storageWidth (TPtr _) = W64
 storageWidth (TArray elemTy _) = storageWidth elemTy
 -- スライスは2スロットとも64bit（先頭ポインタと長さ）
 storageWidth (TSlice _) = W64
+storageWidth TStr = W64
 
 -- 変数がスタック上に占有するバイト数（配列は 要素数 × 要素の格納幅）
 stackBytes :: Type -> Int
@@ -168,6 +172,7 @@ stackBytes ty = slotCount ty * widthBytes (storageWidth ty)
 -- 値が操作スタック・引数の位置で占めるスロット（8バイト）の数。スライスは先頭ポインタと長さの2スロット
 slotCount :: Type -> Int
 slotCount (TSlice _) = 2
+slotCount TStr = 2
 slotCount _ = 1
 
 -- オフセット off の変数の各スロットのオフセット（先頭のスロットが下位アドレス）
@@ -198,6 +203,7 @@ typeName TUnit = "()"
 typeName (TPtr t) = "&" ++ typeName t
 typeName (TArray t n) = "[" ++ typeName t ++ "; " ++ show n ++ "]"
 typeName (TSlice t) = "&[" ++ typeName t ++ "]"
+typeName TStr = "&str"
 
 -- 32bit整数の値を64bitスタック上の正規形（i32 は符号拡張、u32 はゼロ拡張）へ揃える命令
 normalize32 :: Signedness -> Instr
@@ -491,6 +497,8 @@ compileUnitExpr ctx e = (++ [IPop]) <$> compileExprTyped ctx TUnit e
 -- let の初期化式をコンパイルし、オフセット off の変数へストアする命令列を返す。
 -- 配列型は要素ごとのストア（compileArrayInit）、それ以外は式を評価して1回ストアする
 compileLetInit :: Ctx -> Type -> Int -> Expr -> CompileM [Instr]
+compileLetInit _ (TArray (TSlice _) _) _ _ = failC "array of slices is not supported"
+compileLetInit _ (TArray TStr _) _ _ = failC "array of str is not supported"
 compileLetInit ctx (TArray elemTy len) off expr = compileArrayInit ctx elemTy len off expr
 compileLetInit ctx ty off expr = do
   instrs <- compileExprTyped ctx ty expr
@@ -647,6 +655,7 @@ inferMaybeType fnSigs env expr = do
     -- サフィックス付きリテラルは Var と同様、常に確定した型を持つ（expectedとは無関係）
     go (LitTyped _ ty) = Right (Just ty)
     go (BoolLit _) = Right (Just TBool)
+    go (StrLit _) = Right (Just TStr)
     go UnitLit = Right (Just TUnit)
     go (Var name) =
       maybe (Left ("undeclared variable: " ++ name)) (Right . Just . snd) (lookupVar name env)
@@ -695,8 +704,8 @@ inferMaybeType fnSigs env expr = do
     -- e.len() の型は usize（受け手の型の検査は methodRecvType に委譲する）
     go (MethodCall recv name args) = do
       t <- go recv
-      _ <- methodRecvType t name args
-      Right (Just TUsize)
+      recvTy <- methodRecvType t name args
+      Right (Just (methodResultType name recvTy))
     --  *ptr の型は ptr 自身の型からポインタを一枚剥がしたもの
     go (Deref e) = do
       t <- go e
@@ -737,25 +746,35 @@ inferMaybeType fnSigs env expr = do
       tb <- go b
       unifyMaybeType ta tb
 
--- メソッド呼び出しの受け手の型を検査して返す。受け付けるのは配列・配列へのポインタ・スライスの len() だけ
+-- メソッド呼び出しの受け手の型を検査して返す。受け付けるのは配列・配列へのポインタ・スライス・&str の len() と、
+-- &str の as_ptr() だけ
 methodRecvType :: Maybe Type -> String -> [Expr] -> Either String Type
 methodRecvType (Just ty) "len" []
   | isLenType ty = Right ty
 methodRecvType (Just ty) "len" args
   | isLenType ty = Left ("wrong number of arguments for len: expected 0, found " ++ show (length args))
+methodRecvType (Just TStr) "as_ptr" [] = Right TStr
+methodRecvType (Just TStr) "as_ptr" args = Left ("wrong number of arguments for as_ptr: expected 0, found " ++ show (length args))
 methodRecvType (Just ty) name _ = Left ("no method named " ++ name ++ " for type " ++ typeName ty)
 methodRecvType Nothing name _ = Left ("no method named " ++ name ++ " for type integer literal")
+
+-- メソッドの戻り値の型（len() は usize、as_ptr() は先頭のバイトへのポインタ &u8）
+methodResultType :: String -> Type -> Type
+methodResultType "as_ptr" _ = TPtr (TyInt Unsigned W8)
+methodResultType _ _ = TUsize
 
 -- len() を持つ型
 isLenType :: Type -> Bool
 isLenType (TArray _ _) = True
 isLenType (TPtr (TArray _ _)) = True
 isLenType (TSlice _) = True
+isLenType TStr = True
 isLenType _ = False
 
 -- スライスへのポインタ（&s）は扱わない（*p の読み書きが2スロットに対応していないため）
 checkNotSlicePointee :: Type -> Either String ()
 checkNotSlicePointee (TSlice _) = Left "pointer to slice is not supported"
+checkNotSlicePointee TStr = Left "pointer to str is not supported"
 checkNotSlicePointee _ = Right ()
 
 -- 最後まで未確定なら i64 をデフォルトとする。
@@ -1126,6 +1145,12 @@ compileExprTyped _ expected (BoolLit _) =
   failC ("type mismatch: expected " ++ typeName expected ++ ", found bool")
 -- [let ]xxx = ();（ユニット値は常に0として積む）
 compileExprTyped _ TUnit UnitLit = pure [Push 0]
+-- [let ]xxx = "...";（UTF-8 のバイト列の先頭アドレスとバイト長の2スロット。長さに末尾の NUL は含めない）
+compileExprTyped _ TStr (StrLit str) =
+  let bytes = utf8Bytes str
+   in pure [PushStr bytes, Push (length bytes)]
+compileExprTyped _ expected (StrLit _) =
+  failC ("type mismatch: expected " ++ typeName expected ++ ", found &str")
 compileExprTyped _ expected UnitLit =
   failC ("type mismatch: expected " ++ typeName expected ++ ", found ()")
 -- [let ]xxx = yyy;
@@ -1234,13 +1259,17 @@ compileExprTyped ctx expected (Index base idx) = do
 -- [let ]xxx = e.len();（配列・配列へのポインタは型の要素数 N、スライスは2スロット目の長さ）
 compileExprTyped ctx expected (MethodCall recv name args) = do
   recvTy <- lift (inferMaybeType (ctxSigs ctx) (ctxEnv ctx) recv >>= \t -> methodRecvType t name args)
-  when (expected /= TUsize) $
-    failC ("type mismatch: expected " ++ typeName expected ++ ", found usize")
+  let resultTy = methodResultType name recvTy
+  when (expected /= resultTy) $
+    failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName resultTy)
   case (recv, recvTy) of
-    -- 変数なら評価の必要が無い（スライスは長さのスロットだけを読む）
-    (Var x, TSlice _) | Just (LLocal off, _) <- lookupVar x (ctxEnv ctx) -> pure [Load W64 (off + 8)]
+    -- s.as_ptr()（&str の先頭ポインタ。変数なら先頭のスロットだけを読み、それ以外は評価して長さを捨てる）
+    (Var x, TStr) | name == "as_ptr", Just (LLocal off, _) <- lookupVar x (ctxEnv ctx) -> pure [Load W64 off]
+    (_, TStr) | name == "as_ptr" -> (++ [IPop]) <$> compileExprTyped ctx recvTy recv
+    -- 変数なら評価の必要が無い（スライス・&str は長さのスロットだけを読む）
+    (Var x, _) | slotCount recvTy == 2, Just (LLocal off, _) <- lookupVar x (ctxEnv ctx) -> pure [Load W64 (off + 8)]
     (Var _, TArray _ n) -> pure [Push n]
-    (_, TSlice _) -> (++ [INip]) <$> compileExprTyped ctx recvTy recv
+    (_, _) | slotCount recvTy == 2 -> (++ [INip]) <$> compileExprTyped ctx recvTy recv
     -- \*p（p: &[T; N]）は p を評価する
     (Deref e, TArray elemTy n) -> (++ [IPop, Push n]) <$> compileExprTyped ctx (TPtr (TArray elemTy n)) e
     (_, TPtr (TArray _ n)) -> (++ [IPop, Push n]) <$> compileExprTyped ctx recvTy recv
@@ -1258,6 +1287,18 @@ compileExprTyped ctx expected (If branches maybeElse) = compileIf ctx (compileBl
 compileExprTyped ctx expected (While cond body)
   | expected /= TUnit = failC ("type mismatch: expected " ++ typeName expected ++ ", found ()")
   | otherwise = (++ [Push 0]) <$> compileWhile ctx cond body
+
+-- 文字列を UTF-8 のバイト列にする（ソースは UTF-8 で読み、文字列リテラルは Unicode の文字列で持っている）
+utf8Bytes :: String -> [Int]
+utf8Bytes = concatMap (encode . fromEnum)
+  where
+    encode c
+      | c < 0x80 = [c]
+      | c < 0x800 = [0xC0 + c `div` 64, cont c]
+      | c < 0x10000 = [0xE0 + c `div` 4096, cont (c `div` 64), cont c]
+      | otherwise = [0xF0 + c `div` 262144, cont (c `div` 4096), cont (c `div` 64), cont c]
+    -- 継続バイト（下位6bit）
+    cont c = 0x80 + c `mod` 64
 
 -- 整数リテラルの範囲の検査（u8 のみ。範囲が狭く誤りやすいため。他の整数型は検査しない）
 checkLiteralRange :: Type -> Int -> Either String ()
@@ -1304,6 +1345,7 @@ compileCompare ctx expected l r allowBool cmp
         TUnit | not allowBool -> failC "type mismatch: expected i32 or i64, found ()"
         -- Rust のスライスの比較は要素どうしの比較になるため、先頭ポインタの比較と混同しないよう禁止する
         TSlice _ -> failC "cannot compare slices"
+        TStr -> failC "cannot compare strings"
         _ -> do
           li <- compileExprTyped ctx opTy l
           ri <- compileExprTyped ctx opTy r
