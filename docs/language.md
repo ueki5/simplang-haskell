@@ -52,12 +52,16 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 
 ## 2. 字句
 
+- ソースファイルの文字コードは **UTF-8**（実行環境のロケールによらない）。UTF-8 として正しくないバイト列を含むとエラー（`invalid UTF-8 in source file`）。ファイル先頭の BOM は読み飛ばす
+- 文字列リテラルの外に書けるのは ASCII の文字だけ。ASCII 以外の文字（日本語の識別子、全角空白など）はエラー（`unexpected character: あ (U+3042)`）
+- 空白は ASCII の空白（スペース・タブ・改行・復帰・改ページ・垂直タブ）
+
 | 種類 | 内容 |
 |---|---|
-| キーワード | `fn` `let` `if` `else` `while` `break` `continue` `return` `true` `false` `as` `import` `const` `static` `pub` |
-| 識別子 | 英字で始まり、英数字と `_` が続く |
+| キーワード | `fn` `let` `if` `else` `while` `break` `continue` `return` `true` `false` `as` `import` `const` `static` `pub` `extern` |
+| 識別子 | ASCII の英字で始まり、ASCII の英数字と `_` が続く |
 | 整数リテラル | 10進のみ。`42`（型なし）、`42i32` `42i64` `42u32` `42u64` `42usize`（型サフィックス付き。空白を挟まない） |
-| 文字列リテラル | `"..."`。import のパス指定にのみ使う。エスケープは無く、改行を含められない |
+| 文字列リテラル | `"..."`。import のパスと extern の ABI の指定にのみ使う。エスケープは無く、改行を含められない。ASCII 以外の文字も書ける |
 | 記号 | `+ - * / ! & = == != < <= > >= -> ( ) { } [ ] , : ; .` |
 
 ## 3. 型

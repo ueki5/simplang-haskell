@@ -1,6 +1,6 @@
 module Main where
 
-import Driver (BuildOpts (..), Mode (..), build)
+import Driver (BuildOpts (..), Mode (..), build, setUtf8Encoding)
 import Options.Applicative
 import System.Exit (exitFailure)
 
@@ -23,6 +23,8 @@ modeParser =
 
 main :: IO ()
 main = do
+  -- コマンドライン引数の解読より前に行う
+  setUtf8Encoding
   opts <-
     execParser $
       info

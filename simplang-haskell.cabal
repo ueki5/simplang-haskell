@@ -27,6 +27,7 @@ library
                       raw-strings-qq,
                       process,
                       text,
+                      bytestring,
                       directory,
                       filepath,
     hs-source-dirs:   src
@@ -54,6 +55,7 @@ test-suite simplang-haskell-test
         temporary,
         filepath,
         text,
+        bytestring,
         QuickCheck,
         checkers
     hs-source-dirs:   test
