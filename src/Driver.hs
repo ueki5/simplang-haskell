@@ -1,4 +1,4 @@
-module Driver (Mode (..), BuildOpts (..), CodegenInput (..), Module (..), build) where
+module Driver (Mode (..), BuildOpts (..), CodegenInput (..), Module (..), build, setUtf8Encoding) where
 
 import CodeGen (codegen)
 import Compiler (CompiledModule (..), FnSigs, Globals, Instr, StaticData, buildFnSigs, buildGlobals, compile, moduleName, publicNames)
@@ -6,15 +6,20 @@ import Control.Exception (IOException, finally, try)
 import Control.Monad (foldM, forM, forM_, unless, when, (>=>))
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT, runExceptT, throwE)
+import Data.ByteString qualified as BS
 import Data.IORef (IORef, modifyIORef, newIORef, readIORef)
 import Data.List (nub)
 import Data.Map qualified as Map
 import Data.Maybe (isJust)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Text.Lazy qualified as TL
+import GHC.IO.Encoding (setFileSystemEncoding, setForeignEncoding, setLocaleEncoding)
 import Parser (FnDecl (..), Program (..), Type, parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath (normalise, replaceExtension, takeBaseName, takeDirectory, takeExtension, (</>))
+import System.IO (hSetEncoding, mkTextEncoding, stderr, stdout)
 import System.Process (readProcessWithExitCode)
 import Text.Pretty.Simple (pShowNoColor)
 
@@ -178,10 +183,32 @@ loadModule :: FilePath -> BuildM Module
 loadModule path = do
   exists <- liftIO (doesFileExist path)
   unless exists $ throwE ("no such file: " ++ path)
-  src <- io (readFile path)
+  bytes <- io (BS.readFile path)
+  src <- inFile path (decodeSource bytes)
   prog <- inFile path (tokenize src >>= parse)
   canon <- io (canonicalizePath path)
   pure (Module (normalise path) canon prog)
+
+-- 標準出力・標準エラー出力・新しく開くファイル・ファイル名の文字コードを、ロケールによらず UTF-8 にする
+-- （ソースを UTF-8 で読むのに合わせ、エラーメッセージの文字や import のパスを環境によらず扱えるようにする）。
+-- ROUNDTRIP は UTF-8 として解読できないバイト（コマンドライン引数のファイル名など）を、元のバイトに戻せる形で保つ
+setUtf8Encoding :: IO ()
+setUtf8Encoding = do
+  enc <- mkTextEncoding "UTF-8//ROUNDTRIP"
+  setLocaleEncoding enc
+  setFileSystemEncoding enc
+  setForeignEncoding enc
+  hSetEncoding stdout enc
+  hSetEncoding stderr enc
+
+-- ソースのバイト列を UTF-8 として解読する（ロケールによらない）。先頭の BOM は読み飛ばす
+decodeSource :: BS.ByteString -> Either String String
+decodeSource bytes = case TE.decodeUtf8' bytes of
+  Left _ -> Left "invalid UTF-8 in source file"
+  Right txt -> Right (dropBom (T.unpack txt))
+  where
+    dropBom ('\xFEFF' : rest) = rest
+    dropBom s = s
 
 -- import のパスは、importを書いたソースのディレクトリからの相対パスとして解決する
 resolveImports :: Module -> BuildM [FilePath]

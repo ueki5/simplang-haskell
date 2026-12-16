@@ -4,11 +4,14 @@ import CodeGen (codegen)
 import Compiler (CompiledModule (..), FnSig (..), Instr (..), Loc (..), StaticInit (..), compile, mangle, moduleName, run)
 import Control.Exception (bracket)
 import Control.Monad (when)
+import Data.ByteString qualified as BS
 import Data.Either (isLeft, isRight)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.Map qualified as Map
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Text.Lazy qualified as TL
-import Driver (BuildOpts (BuildOpts), CodegenInput (CodegenInput), Mode (..), Module (Module), build)
+import Driver (BuildOpts (BuildOpts), CodegenInput (CodegenInput), Mode (..), Module (Module), build, setUtf8Encoding)
 import Parser (Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
@@ -20,7 +23,8 @@ import Test.Hspec
 import Text.Pretty.Simple (pShowNoColor)
 
 main :: IO ()
-main = hspec $ do
+-- テストのプロセスも、ロケールによらず UTF-8 で入出力する（コンパイラの main と同じ）
+main = (setUtf8Encoding >>) . hspec $ do
   describe "tokenize" $ do
     it "整数を変換する" $
       tokenize "42" `shouldBe` Right [TInt 42]
@@ -3497,6 +3501,66 @@ main = hspec $ do
       $ \dir -> do
         result <- build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing)
         result `shouldBe` Left (dir </> "util.sl: undeclared variable: M")
+
+  describe "ソースの文字コード（tokenize）" $ do
+    it "ASCII以外の文字の識別子はエラー（コードポイントも示す）" $
+      tokenize "let あ = 1;" `shouldBe` Left "unexpected character: あ (U+3042)"
+    it "英字の後のASCII以外の文字もエラー" $
+      tokenize "let xé = 1;" `shouldBe` Left "unexpected character: é (U+00E9)"
+    it "全角空白はエラー" $
+      tokenize "1\x3000+ 2" `shouldBe` Left "unexpected character: \x3000 (U+3000)"
+    it "Unicodeの数字は整数リテラルにならない" $
+      tokenize "１" `shouldBe` Left "unexpected character: １ (U+FF11)"
+    it "ASCIIの空白（タブ・復帰・改ページ・垂直タブ）は読み飛ばす" $
+      tokenize "1\t+\r\n2\f\v" `shouldBe` Right [TInt 1, TPlus, TInt 2]
+    it "文字列リテラルの中にはASCII以外の文字を書ける" $
+      tokenize "import \"日本語/a.sl\";" `shouldBe` Right [TImport, TString "日本語/a.sl", TSemicolon]
+
+  describe "ソースの文字コード（Driver）" $ do
+    -- ソースはバイト列で書き出し、ロケールによる符号化を経ないようにする
+    let withByteSources files action =
+          withSystemTempDirectory "hs042" $ \dir -> do
+            mapM_
+              ( \(path, bytes) -> do
+                  createDirectoryIfMissing True (takeDirectory (dir </> path))
+                  BS.writeFile (dir </> path) bytes
+              )
+              files
+            action dir
+        utf8 = TE.encodeUtf8 . T.pack
+    it "UTF-8として正しくないバイト列はエラー" $
+      withByteSources [("main.sl", utf8 "fn main() -> i64 { " <> BS.pack [0xff] <> utf8 " 1 }")] $
+        \dir -> do
+          result <- build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing)
+          result `shouldBe` Left (dir </> "main.sl: invalid UTF-8 in source file")
+    it "-pでもUTF-8として正しくないバイト列（SJISの「あ」）はエラー" $
+      withByteSources [("main.sl", BS.pack [0x82, 0xa0])] $
+        \dir -> do
+          result <- build (BuildOpts [dir </> "main.sl"] (dir </> "main.slp") ParseOnly Nothing)
+          result `shouldBe` Left (dir </> "main.sl: invalid UTF-8 in source file")
+    it "先頭のBOMは読み飛ばす" $
+      withByteSources [("main.sl", BS.pack [0xef, 0xbb, 0xbf] <> utf8 "fn main() -> i64 { 7 }")] $
+        \dir -> do
+          build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+          readProcess (dir </> "prog") [] "" `shouldReturn` "7\n"
+    it "先頭以外のBOMはエラー" $
+      withByteSources [("main.sl", utf8 "fn main() -> i64 {\xFEFF 7 }")] $
+        \dir -> do
+          result <- build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing)
+          result `shouldBe` Left (dir </> "main.sl: unexpected character: \xFEFF (U+FEFF)")
+    it "ASCII以外の識別子のエラーにはファイル名を前置する" $
+      withByteSources [("main.sl", utf8 "fn あ() {}\nfn main() {}")] $
+        \dir -> do
+          result <- build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing)
+          result `shouldBe` Left (dir </> "main.sl: unexpected character: あ (U+3042)")
+    it "日本語のディレクトリにあるソースをimportできる"
+      $ withByteSources
+        [ ("main.sl", utf8 "import \"日本語/lib.sl\";\nfn main() -> i64 { f() }"),
+          ("日本語/lib.sl", utf8 "pub fn f() -> i64 { 5 }")
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "5\n"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String

@@ -81,6 +81,7 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - with-block 式（`parseExprWithBlock`）：`{`・`if`・`while` で始まる式（`Block`・`If`・`While`）を読む。`parsePrimary` と文の判別の両方から使う
 - 文の判別（`parseStmts`）：キーワード、または `IDENT =`（先読み2トークン）で判別する。戻り値は (文の列, 末尾式として読んだ with-block 式, 残りのトークン列)。`{`・`if`・`while` なら with-block 式を読み、直後が `}` ならそれを末尾式として返し（外側の `parseBlockBody` は読み直さない。読み直すと入れ子の深さに対して指数時間になる）、それ以外は `SExprWithBlock`。どれでもなければ式を試し読みし、次が `=` なら場所式への代入 `SAssignPlace`、`;` なら式文 `SExpr`、それ以外なら文の列の終わり（末尾式）として元のトークン列で戻り、`parseBlockBody` が読み直す
 - 脱糖：ブロック（fn 本体を含む）の末尾式の省略と `return;` は `UnitLit` に、`->` の省略は戻り値型 `TUnit` にする。AST 上は末尾式・return の値が常に存在する
+- 字句の文字の判定（識別子・空白）は ASCII に限る（`isAsciiAlpha`・`isIdentChar`・`isAsciiSpace`）。文字列リテラルの外の ASCII 以外の文字は `unexpected character: あ (U+3042)` とし、コードポイントを添える
 - 型サフィックス付き整数リテラル（`9999i64`）は字句解析で1トークン `TIntSuffixed` にまとめる。サフィックスの直後が識別子の構成文字なら（`10i64x`）サフィックスとみなさない
 - トップレベル（`parseItems`）は `fn` / `const` / `static` / `extern` を混在して読み、`progGlobals`・`progFns`・`progExterns` に振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる
 - `extern` ブロック（`parseExternBlock`）は ABI の文字列が `"C"` であることを検査し、`'pub'? 'fn' シグネチャ ';'` を `}` まで読む。シグネチャ（名前・仮引数・戻り値型）は fn 定義と共通の `parseFnSignature` で読む。`pub extern` はエラー
@@ -212,7 +213,8 @@ main の有無は `compile` では検査しない（main の無いソースも�
 `src/Driver.hs` の `build :: BuildOpts -> IO (Either String ())` がビルド全体を担う。
 
 - 入力の種類を拡張子で判定し、`-p`/`-i`/`-S`/`-c` との組み合わせを検証する（`classifyInputs`）
-- ソースの読み込み（`loadModule`）：読み込んでパースし、`Module`（表示用のパス `modPath`・正規化したパス `modCanonical`・AST `modProgram`）を返す。`-p` はこれを `showPretty` で整形して書き出す（import の解決・型検査は行わない）
+- 文字コード：`app/Main.hs` の `main` は、コマンドライン引数を読む前に `setUtf8Encoding` を呼び、GHC のロケール・ファイル名・C との受け渡し・標準出力・標準エラー出力の文字コードを `UTF-8//ROUNDTRIP` にする。テストの `main` も同じ関数を呼ぶ
+- ソースの読み込み（`loadModule`）：バイト列として読み（`Data.ByteString.readFile`）、`decodeSource` が UTF-8 として解読し（`decodeUtf8'`。誤りは `invalid UTF-8 in source file`）、先頭の BOM を取り除いてからパースし、`Module`（表示用のパス `modPath`・正規化したパス `modCanonical`・AST `modProgram`）を返す。`-p` はこれを `showPretty` で整形して書き出す（import の解決・型検査は行わない）
 - import の解決（`resolveImports`）：import を書いたソースのディレクトリからの相対パス。同一ファイルの判定は `canonicalizePath`
 - 1ソースのコンパイル（`compileIR`）：ソースのモジュール名（`moduleNameOf`）を求め、**直接** import したソースのシグネチャとグローバル（`buildGlobals` で const を評価したもの）のうち、pub の定義（`publicNames`）だけを集めて `compile` に渡す（`importedSigs`。import 先のシグネチャ・グローバルは import 先のモジュール名で作るので、呼ぶ側も定義した側と同じシンボル名を使う。評価はソース全体で行うので、pub の const が非公開の const を参照してもよい。import 先のシグネチャの配列の長さは import 先自身の const で解決する。import 先どうしの pub の同名もここで検査する）。結果は codegen の入力のレコード `CodegenInput`（`public` 公開シンボル・`statics` static の初期値・`fns` main 以外の fn・`mainPart` main）で、`genAsm` がアセンブリに、`showPretty` が `.sli` の中身（pretty-simple の `pShowNoColor` で整形したもの。`.slp` と共通）にする
 - リンクまでの一括処理：入力から import を再帰的にたどって全ソースを集め（`collectSources`、循環可）、main がちょうど1つであることを検査する（`checkLinkUnits`）。fn・static のシンボル名はモジュール名（basename）を含み、basename の一意性は中間ファイル名の検査（`checkIntermediates`）が保証するので、シンボルの重複は検査しない

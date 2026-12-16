@@ -1,7 +1,8 @@
 module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), Body, intRepr, tokenize, parse) where
 
-import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit, toUpper)
 import Data.List (stripPrefix)
+import Numeric (showHex)
 
 data Token
   = TInt Int
@@ -189,15 +190,15 @@ tokenize ('<' : '=' : cs) = (TLe :) <$> tokenize cs
 tokenize ('>' : '=' : cs) = (TGe :) <$> tokenize cs
 tokenize ('-' : '>' : cs) = (TArrow :) <$> tokenize cs
 tokenize (c : cs)
-  | isSpace c = tokenize cs
+  | isAsciiSpace c = tokenize cs
   | isDigit c =
       let (digits, rest) = span isDigit (c : cs)
        in case matchIntSuffix rest of
             -- u64 の最大値のように Int の範囲を超える値は、read が同じビットパターンの負数へラップする
             Just (ty, rest') -> (TIntSuffixed (read digits) ty :) <$> tokenize rest'
             Nothing -> (TInt (read digits) :) <$> tokenize rest
-  | isAlpha c =
-      let (ident, rest) = span (\ch -> isAlphaNum ch || ch == '_') (c : cs)
+  | isAsciiAlpha c =
+      let (ident, rest) = span isIdentChar (c : cs)
        in case ident of
             "let" -> (TLet :) <$> tokenize rest
             "if" -> (TIf :) <$> tokenize rest
@@ -239,7 +240,25 @@ tokenize (c : cs)
   | c == '<' = (TLt :) <$> tokenize cs
   | c == '>' = (TGt :) <$> tokenize cs
   | c == ';' = (TSemicolon :) <$> tokenize cs
-  | otherwise = Left ("unexpected character: " ++ [c])
+  | otherwise = Left ("unexpected character: " ++ describeChar c)
+  where
+    -- ASCII 以外の文字は、全角空白のように見分けにくいものがあるのでコードポイントも示す
+    describeChar ch
+      | fromEnum ch < 0x80 = [ch]
+      | otherwise = [ch] ++ " (U+" ++ hex4 (fromEnum ch) ++ ")"
+    hex4 n = let h = map toUpper (showHex n "") in replicate (4 - length h) '0' ++ h
+
+-- 字句の文字の判定は ASCII に限る（識別子はシンボル名にそのまま出るため。全角空白などは unexpected character にする）
+isAsciiAlpha :: Char -> Bool
+isAsciiAlpha c = isAsciiUpper c || isAsciiLower c
+
+-- 識別子の2文字目以降に使える文字（ASCII の英数字と '_'）
+isIdentChar :: Char -> Bool
+isIdentChar c = isAsciiAlpha c || isDigit c || c == '_'
+
+-- ASCII の空白（スペース・タブ・改行・復帰・改ページ・垂直タブ）
+isAsciiSpace :: Char -> Bool
+isAsciiSpace c = c `elem` " \t\n\r\f\v"
 
 -- 整数リテラル直後の型サフィックス（'i64'/'i32'/'u64'/'u32'/'usize'）を認識する。識別子境界（次の文字が
 -- 識別子構成文字でない、または入力終端）まで含めて判定することで、`10i64`は`TIntSuffixed`に、
@@ -253,7 +272,7 @@ matchIntSuffix s
   | Just rest <- stripPrefix "usize" s, boundary rest = Just (TUsize, rest)
   | otherwise = Nothing
   where
-    boundary (ch : _) = not (isAlphaNum ch || ch == '_')
+    boundary (ch : _) = not (isIdentChar ch)
     boundary [] = True
 
 -- Parser
