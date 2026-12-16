@@ -1,4 +1,4 @@
-module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), Width (..), Signedness (..), Type (..), Program (..), Body, intRepr, tokenize, parse) where
+module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), Body, intRepr, tokenize, parse) where
 
 import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
 import Data.List (stripPrefix)
@@ -80,8 +80,8 @@ data Expr
   | Deref Expr
   | -- 配列リテラル `[e1, e2, ...]`（letの初期化式でのみ使える）
     ArrayLit [Expr]
-  | -- 繰り返し配列リテラル `[e; N]`（letの初期化式でのみ使える。Nは無型の整数リテラル）
-    ArrayRepeat Expr Int
+  | -- 繰り返し配列リテラル `[e; N]`（letの初期化式でのみ使える。N は usize の定数式で、compile 側で評価する）
+    ArrayRepeat Expr Expr
   | -- 添字アクセス `a[i]`（添字はusize型）
     Index Expr Expr
   | -- メソッド呼び出し `e.name(args)`（受け付けるメソッドと型の組み合わせはcompile側で検査する）
@@ -95,7 +95,7 @@ data Expr
   deriving (Show, Eq)
 
 data Stmt
-  = SLet String Type Expr
+  = SLet String TypeExpr Expr
   | -- 型注釈を省略したlet（例: `let x = 5;`）。型はcompileExprTyped側でinferTypeにより推論する
     SLetInferred String Expr
   | SAssign String Expr
@@ -122,12 +122,12 @@ data Visibility = Private | Public
 
 -- 関数定義: 公開範囲, 名前, 仮引数(名前, 型)の列, 戻り値の型, 本体。
 -- シグネチャは宣言だけで確定する（仮引数の型注釈は必須。'->' を省略した戻り値型は () とする）
-data FnDecl = FnDecl Visibility String [(String, Type)] Type Body
+data FnDecl = FnDecl Visibility String [(String, TypeExpr)] TypeExpr Body
   deriving (Show, Eq)
 
 -- extern "C" ブロックの中の C の関数の宣言: 公開範囲, 名前, 仮引数(名前, 型)の列, 戻り値の型（本体は無い）。
 -- 呼び出しはマングリングしない宣言どおりの名前で行う
-data ExternFn = ExternFn Visibility String [(String, Type)] Type
+data ExternFn = ExternFn Visibility String [(String, TypeExpr)] TypeExpr
   deriving (Show, Eq)
 
 -- トップレベルの const（コンパイル時定数）と static（静的領域に置くグローバル変数）の区別
@@ -135,7 +135,7 @@ data GlobalKind = GConst | GStatic
   deriving (Show, Eq)
 
 -- const/static の定義: 公開範囲, 種類, 名前, 型（注釈は必須）, 初期値（定数式であることはcompile側で検査する）
-data GlobalDecl = GlobalDecl Visibility GlobalKind String Type Expr
+data GlobalDecl = GlobalDecl Visibility GlobalKind String TypeExpr Expr
   deriving (Show, Eq)
 
 -- 1ソースファイル分のプログラム: 先頭の import の列（importを書いたソースからの相対パス）と、
@@ -162,7 +162,16 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- TArray の要素型は配列以外の型のみ（ネストした配列は扱わない）。
 -- TUnit はユニット型 `()`（値は `()` のみ。実行時は bool と同じく32bitスロットに常に0を格納する）
 -- TSlice T はスライス `&[T]`（先頭ポインタと長さの組。`[T]` 単独の型は持たない）
-data Type = TyInt Signedness Width | TUsize | TBool | TUnit | TPtr Type | TArray Type Int | TSlice Type deriving (Show, Eq)
+-- 配列の長さの表現 n でパラメータ化している。ソース上の型（TypeExpr）は長さを定数式のまま持ち、
+-- compile 側が const を評価した後で長さを数に解決した型（Type）にする（traverse で長さを評価する）
+data TypeOf n = TyInt Signedness Width | TUsize | TBool | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n)
+  deriving (Show, Eq, Functor, Foldable, Traversable)
+
+-- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラルで使う）
+type Type = TypeOf Int
+
+-- ソース上の型（配列の長さが定数式。let・fn・extern・const/static の型注釈）
+type TypeExpr = TypeOf Expr
 
 -- 整数型の (符号の有無, レジスタ幅) への分解（usize は u64 と同じ表現）。整数型でなければ Nothing
 intRepr :: Type -> Maybe (Signedness, Width)
@@ -384,7 +393,7 @@ parseFnDecl vis tokens = do
   Right (FnDecl vis name params retTy body, rest'')
 
 -- fn のシグネチャ: IDENT '(' params ')' ('->' type)?（fn 定義と extern の宣言で共用する）
-parseFnSignature :: [Token] -> Either String (String, [(String, Type)], Type, [Token])
+parseFnSignature :: [Token] -> Either String (String, [(String, TypeExpr)], TypeExpr, [Token])
 parseFnSignature tokens = do
   (name, rest) <- expectIdent tokens
   rest' <- expectToken TLParen rest
@@ -410,14 +419,14 @@ parseBlockBody tokens = do
     _ -> Left "expected closing brace"
 
 -- 仮引数リスト: (IDENT ':' type (',' IDENT ':' type)*)?（'(' は呼び出し側で消費済み、終端の ')' はここで消費する）
-parseParamList :: [Token] -> ParseResult [(String, Type)]
+parseParamList :: [Token] -> ParseResult [(String, TypeExpr)]
 parseParamList (TRParen : rest) = Right ([], rest)
 parseParamList tokens = do
   (param, rest) <- parseParam tokens
   parseParamListRest [param] rest
 
 -- IDENT ':' type（型注釈は必須。シグネチャを宣言だけで確定させ、関数本体や呼び出し箇所を見ずに済むようにする）
-parseParam :: [Token] -> ParseResult (String, Type)
+parseParam :: [Token] -> ParseResult (String, TypeExpr)
 parseParam tokens = do
   (name, rest) <- expectIdent tokens
   case rest of
@@ -426,7 +435,7 @@ parseParam tokens = do
       Right ((name, ty), rest'')
     _ -> Left ("expected ':' and type after parameter name: " ++ name)
 
-parseParamListRest :: [(String, Type)] -> [Token] -> ParseResult [(String, Type)]
+parseParamListRest :: [(String, TypeExpr)] -> [Token] -> ParseResult [(String, TypeExpr)]
 parseParamListRest acc (TComma : rest) = do
   (param, rest') <- parseParam rest
   parseParamListRest (acc ++ [param]) rest'
@@ -511,8 +520,8 @@ parseLetStmt tokens = do
       rest3 <- expectToken TSemicolon rest''
       Right (SLetInferred name expr, rest3)
 
--- 型名 -> Type の変換（ベース型のみ。'&'接頭辞は parseTypeAnnotation 側で処理する）
-parseType :: String -> Either String Type
+-- 型名 -> 型の変換（ベース型のみ。'&'接頭辞は parseTypeAnnotation 側で処理する）
+parseType :: String -> Either String (TypeOf n)
 parseType "i32" = Right (TyInt Signed W32)
 parseType "i64" = Right (TyInt Signed W64)
 parseType "u32" = Right (TyInt Unsigned W32)
@@ -521,8 +530,8 @@ parseType "usize" = Right TUsize
 parseType "bool" = Right TBool
 parseType ty = Left ("unsupported type: " ++ ty)
 
--- type ::= '&' '[' type ']' | '&' type | '[' type ';' INT ']' | '(' ')' | IDENT（IDENTは parseType でベース型に変換する）
-parseTypeAnnotation :: [Token] -> ParseResult Type
+-- type ::= '&' '[' type ']' | '&' type | '[' type ';' expr ']' | '(' ')' | IDENT（IDENTは parseType でベース型に変換する）
+parseTypeAnnotation :: [Token] -> ParseResult TypeExpr
 parseTypeAnnotation (TLParen : TRParen : rest) = Right (TUnit, rest)
 -- &[T] はスライス、&[T; N] は配列へのポインタ
 parseTypeAnnotation (TAmp : TLBracket : rest) = do
@@ -552,19 +561,28 @@ parseTypeAnnotation tokens = do
   ty <- parseType tyName
   Right (ty, rest)
 
--- 配列型の要素型より後ろ（';' INT ']'）を読む
-parseArrayTypeRest :: Type -> [Token] -> ParseResult Type
+-- 配列型の要素型より後ろ（';' expr ']'）を読む。長さは定数式のまま持ち、compile 側で評価する
+parseArrayTypeRest :: TypeExpr -> [Token] -> ParseResult TypeExpr
 parseArrayTypeRest elemTy tokens = do
   case elemTy of
     TArray _ _ -> Left "nested arrays are not supported"
     TSlice _ -> Left "array of slices is not supported"
     _ -> Right ()
   rest <- expectToken TSemicolon tokens
+  (len, rest') <- parseArrayLen rest
+  Right (TArray elemTy len, rest')
+
+-- 配列の長さ（型の `[T; N]` と式の `[e; N]` の N）: expr ']'。
+-- リテラルの 0 はここで検出し、式の値の検査は compile 側で行う
+parseArrayLen :: [Token] -> ParseResult Expr
+parseArrayLen tokens = do
+  (len, rest) <- parseExpr tokens
+  case len of
+    Lit n | n < 1 -> Left "array length must be at least 1"
+    _ -> Right ()
   case rest of
-    (TInt n : TRBracket : rest')
-      | n >= 1 -> Right (TArray elemTy n, rest')
-      | otherwise -> Left "array length must be at least 1"
-    _ -> Left "expected array length (integer literal) followed by ']'"
+    (TRBracket : rest') -> Right (len, rest')
+    _ -> Left "expected ']' after array length"
 
 -- assign-stmt ::= IDENT '=' expr ';'
 parseAssignStmt :: String -> [Token] -> ParseResult Stmt
@@ -742,9 +760,10 @@ parseCast tokens = do
 
 parseCastRest :: Expr -> [Token] -> ParseResult Expr
 parseCastRest expr (TAs : rest) = do
-  (ty, rest') <- parseTypeAnnotation rest
-  case intRepr ty of
-    Just _ -> parseCastRest (Cast expr ty) rest'
+  (tyExpr, rest') <- parseTypeAnnotation rest
+  -- キャスト先は整数型だけなので、長さ（配列）を含まない解決済みの型にできる
+  case traverse (const Nothing) tyExpr >>= \ty -> ty <$ intRepr ty of
+    Just ty -> parseCastRest (Cast expr ty) rest'
     Nothing -> Left "invalid cast target: only integer types (i32/i64/u32/u64/usize) are allowed"
 parseCastRest expr rest = Right (expr, rest)
 
@@ -789,7 +808,7 @@ parsePostfixRest _ (TDot : _) = Left "expected method call after '.'"
 parsePostfixRest expr rest = Right (expr, rest)
 
 -- primary ::= INT | INT ('i64' | 'i32' | 'u64' | 'u32' | 'usize') | 'true' | 'false' | '(' ')' | IDENT | IDENT '(' (expr (',' expr)*)? ')'
---           | '(' expr ')' | '[' expr (',' expr)* ']' | '[' expr ';' INT ']' | expr-with-block
+--           | '(' expr ')' | '[' expr (',' expr)* ']' | '[' expr ';' expr ']' | expr-with-block
 parsePrimary :: [Token] -> ParseResult Expr
 parsePrimary (TInt n : rest) = Right (Lit n, rest)
 parsePrimary (TIntSuffixed n ty : rest) = Right (LitTyped n ty, rest)
@@ -813,11 +832,10 @@ parsePrimary (TLBracket : TRBracket : _) = Left "empty array literal is not supp
 parsePrimary (TLBracket : rest) = do
   (first, rest') <- parseExpr rest
   case rest' of
-    -- '[' expr ';' INT ']'（繰り返し回数は無型の整数リテラルのみ）
-    (TSemicolon : TInt n : TRBracket : rest'')
-      | n >= 1 -> Right (ArrayRepeat first n, rest'')
-      | otherwise -> Left "array length must be at least 1"
-    (TSemicolon : _) -> Left "expected array length (integer literal) followed by ']'"
+    -- '[' expr ';' expr ']'（繰り返し回数は usize の定数式。compile 側で評価する）
+    (TSemicolon : rest'') -> do
+      (len, rest3) <- parseArrayLen rest''
+      Right (ArrayRepeat first len, rest3)
     _ -> parseArrayElemsRest [first] rest'
 parsePrimary [] = Left "unexpected end of input"
 parsePrimary (t : _) = Left ("unexpected token: " ++ show t)

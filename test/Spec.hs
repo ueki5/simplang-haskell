@@ -9,7 +9,7 @@ import Data.List (isInfixOf, isPrefixOf)
 import Data.Map qualified as Map
 import Data.Text.Lazy qualified as TL
 import Driver (BuildOpts (BuildOpts), CodegenInput (CodegenInput), Mode (..), Module (Module), build)
-import Parser (Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), Token (..), Type (..), Visibility (..), Width (..), parse, tokenize)
+import Parser (Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
@@ -1496,12 +1496,12 @@ main = hspec $ do
     let parseSource src = tokenize src >>= fmap splitMain . parse
     it "配列型の型注釈と配列リテラル" $
       parseSource "fn main() -> i64 {\nlet a: [i32; 3] = [1, 2, 3];\n0\n}"
-        `shouldBe` Right ([], [SLet "a" (TArray (TyInt Signed W32) 3) (ArrayLit [Lit 1, Lit 2, Lit 3])], Lit 0)
+        `shouldBe` Right ([], [SLet "a" (TArray (TyInt Signed W32) (Lit 3)) (ArrayLit [Lit 1, Lit 2, Lit 3])], Lit 0)
     it "繰り返し配列リテラル" $
-      parseSource "fn main() -> i64 {\nlet a = [0; 5];\n0\n}" `shouldBe` Right ([], [SLetInferred "a" (ArrayRepeat (Lit 0) 5)], Lit 0)
+      parseSource "fn main() -> i64 {\nlet a = [0; 5];\n0\n}" `shouldBe` Right ([], [SLetInferred "a" (ArrayRepeat (Lit 0) (Lit 5))], Lit 0)
     it "ポインタ型の配列" $
       parseSource "fn main() -> i64 {\nlet a: [&bool; 2] = [&x, &y];\n0\n}"
-        `shouldBe` Right ([], [SLet "a" (TArray (TPtr TBool) 2) (ArrayLit [AddrOf (Var "x"), AddrOf (Var "y")])], Lit 0)
+        `shouldBe` Right ([], [SLet "a" (TArray (TPtr TBool) (Lit 2)) (ArrayLit [AddrOf (Var "x"), AddrOf (Var "y")])], Lit 0)
     it "添字アクセス（末尾式のa[0]は代入文と区別される）" $
       parseSource "fn main() {\na[0]\n}" `shouldBe` Right ([], [], Index (Var "a") (Lit 0))
     it "要素への代入文" $
@@ -1701,10 +1701,10 @@ main = hspec $ do
     let parseSource src = tokenize src >>= fmap splitMain . parse
     it "配列へのポインタ型" $
       parseSource "fn main() -> i64 {\nlet p: &[i32; 3] = &a;\n0\n}"
-        `shouldBe` Right ([], [SLet "p" (TPtr (TArray (TyInt Signed W32) 3)) (AddrOf (Var "a"))], Lit 0)
+        `shouldBe` Right ([], [SLet "p" (TPtr (TArray (TyInt Signed W32) (Lit 3))) (AddrOf (Var "a"))], Lit 0)
     it "配列へのポインタを要素とする配列型" $
       parseSource "fn main() -> i64 {\nlet ps: [&[bool; 2]; 3] = [&a; 3];\n0\n}"
-        `shouldBe` Right ([], [SLet "ps" (TArray (TPtr (TArray TBool 2)) 3) (ArrayRepeat (AddrOf (Var "a")) 3)], Lit 0)
+        `shouldBe` Right ([], [SLet "ps" (TArray (TPtr (TArray TBool (Lit 2))) (Lit 3)) (ArrayRepeat (AddrOf (Var "a")) (Lit 3))], Lit 0)
     it "(*p)[i] = v;" $
       parseSource "fn main() -> i64 {\n(*p)[i] = 1;\n0\n}"
         `shouldBe` Right ([], [SAssignPlace (Index (Deref (Var "p")) (Var "i")) (Lit 1)], Lit 0)
@@ -1822,7 +1822,7 @@ main = hspec $ do
           ( [],
             [ SLet "u" TUnit UnitLit,
               SLet "p" (TPtr TUnit) (AddrOf (Var "u")),
-              SLet "a" (TArray TUnit 2) (ArrayLit [UnitLit, UnitLit])
+              SLet "a" (TArray TUnit (Lit 2)) (ArrayLit [UnitLit, UnitLit])
             ],
             Var "u"
           )
@@ -2274,7 +2274,7 @@ main = hspec $ do
         `shouldBe` Right (2, 2)
     it "staticの配列をパースする" $
       progGlobals <$> parseProgram "static T: [i32; 2] = [0; 2];"
-        `shouldBe` Right [GlobalDecl Private GStatic "T" (TArray (TyInt Signed W32) 2) (ArrayRepeat (Lit 0) 2)]
+        `shouldBe` Right [GlobalDecl Private GStatic "T" (TArray (TyInt Signed W32) (Lit 2)) (ArrayRepeat (Lit 0) (Lit 2))]
     it "型注釈の無いconstはエラー" $
       parseProgram "const N = 5;" `shouldBe` Left "expected ':' and type after const name: N"
     it "型注釈の無いstaticはエラー" $
@@ -2902,10 +2902,10 @@ main = hspec $ do
         `shouldBe` Right ([FnDecl Private "f" [("s", TSlice (TyInt Unsigned W32))] (TSlice (TyInt Unsigned W32)) ([], Var "s")], [], UnitLit)
     it "配列へのポインタのスライス &[&[T; N]]" $
       parseSource "fn main() -> i64 {\nlet s: &[&[bool; 2]] = &a;\n0\n}"
-        `shouldBe` Right ([], [SLet "s" (TSlice (TPtr (TArray TBool 2))) (AddrOf (Var "a"))], Lit 0)
+        `shouldBe` Right ([], [SLet "s" (TSlice (TPtr (TArray TBool (Lit 2)))) (AddrOf (Var "a"))], Lit 0)
     it "配列へのポインタ型 &[T; N] は従来どおり" $
       parseSource "fn main() -> i64 {\nlet p: &[i32; 3] = &a;\n0\n}"
-        `shouldBe` Right ([], [SLet "p" (TPtr (TArray (TyInt Signed W32) 3)) (AddrOf (Var "a"))], Lit 0)
+        `shouldBe` Right ([], [SLet "p" (TPtr (TArray (TyInt Signed W32) (Lit 3))) (AddrOf (Var "a"))], Lit 0)
     it "メソッド呼び出し e.len()" $
       parseSource "fn main() {\na.len()\n}" `shouldBe` Right ([], [], MethodCall (Var "a") "len" [])
     it "メソッド呼び出しは添字と同じ優先順位（&・*より強い）" $ do
@@ -3367,6 +3367,137 @@ main = hspec $ do
       compileSourceAndRun "fn bump(p: &i64) {\nif *p < 10 { *p = *p + 1; }\n}\nfn count(p: &i64) {\nwhile *p < 5 { *p = *p + 1; }\n}\nfn main() -> i64 {\nlet x = 0;\ncount(&x);\nbump(&x);\nx\n}"
         `shouldReturn` "6"
 
+  describe "配列の長さの const（parse）" $ do
+    let parseSource src = splitMain <$> (tokenize src >>= parse)
+        parseProgram src = tokenize src >>= parse
+    it "配列型の長さに const を書ける" $
+      parseSource "fn main() {\nlet a: [i64; N] = [0; N];\n}"
+        `shouldBe` Right ([], [SLet "a" (TArray (TyInt Signed W64) (Var "N")) (ArrayRepeat (Lit 0) (Var "N"))], UnitLit)
+    it "長さに式を書ける" $
+      parseSource "fn main() {\nlet a: [i64; N + 1] = [0; 2 * N];\n}"
+        `shouldBe` Right ([], [SLet "a" (TArray (TyInt Signed W64) (Add (Var "N") (Lit 1))) (ArrayRepeat (Lit 0) (Mul (Lit 2) (Var "N")))], UnitLit)
+    it "配列へのポインタの仮引数の長さに const を書ける" $
+      map (\(FnDecl _ _ params _ _) -> params) . progFns <$> parseProgram "fn f(p: &[bool; N]) {}"
+        `shouldBe` Right [[("p", TPtr (TArray TBool (Var "N")))]]
+    it "staticの型と初期値の長さに const を書ける" $
+      progGlobals <$> parseProgram "static T: [i32; N] = [0; N];"
+        `shouldBe` Right [GlobalDecl Private GStatic "T" (TArray (TyInt Signed W32) (Var "N")) (ArrayRepeat (Lit 0) (Var "N"))]
+    it "リテラルの長さ0はパース時のエラー" $
+      parseSource "fn main() {\nlet a = [1; 0];\n}" `shouldBe` Left "array length must be at least 1"
+    it "長さの後に]が無いとエラー" $
+      parseSource "fn main() {\nlet a: [i64; 3 = [0; 3];\n}" `shouldBe` Left "expected ']' after array length"
+    it "繰り返し配列リテラルの長さの後に]が無いとエラー" $
+      parseSource "fn main() {\nlet a = [0; N;\n}" `shouldBe` Left "expected ']' after array length"
+
+  describe "配列の長さの const（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule Map.empty Map.empty)
+    it "constの長さは同じ値のリテラルの長さと同じ命令列になる" $
+      compileSource "const N: usize = 3;\nfn main() -> i64 {\nlet a: [i64; N] = [7; N];\na[1] + a.len() as i64\n}"
+        `shouldBe` compileSource "fn main() -> i64 {\nlet a: [i64; 3] = [7; 3];\na[1] + a.len() as i64\n}"
+    it "長さの定数式をコンパイル時に評価する" $
+      compileSource "const N: usize = 4;\nfn main() -> i64 {\nlet a: [i32; 2 * N - 1] = [1; (N as i64 + 3) as usize];\na.len() as i64\n}"
+        `shouldBe` compileSource "fn main() -> i64 {\nlet a: [i32; 7] = [1; 7];\na.len() as i64\n}"
+    it "型注釈の無いletの[e; N]の長さも評価する" $
+      compileSource "const N: usize = 2;\nfn main() -> i64 {\nlet a = [5; N];\na.len() as i64\n}"
+        `shouldBe` compileSource "fn main() -> i64 {\nlet a = [5; 2];\na.len() as i64\n}"
+    it "ブロックの中のletの長さもconstで書ける" $
+      compileSource "const N: usize = 2;\nfn main() -> i64 {\n{ let a: [i64; N] = [1; N]; a[0] }\n}"
+        `shouldBe` compileSource "fn main() -> i64 {\n{ let a: [i64; 2] = [1; 2]; a[0] }\n}"
+    it "シグネチャの長さをconstで書ける" $
+      compileSource "const N: usize = 2;\nfn f(p: &[i64; N]) -> i64 { p[1] }\nfn main() -> i64 {\nlet a: [i64; 2] = [1, 2];\nf(&a)\n}"
+        `shouldBe` compileSource "fn f(p: &[i64; 2]) -> i64 { p[1] }\nfn main() -> i64 {\nlet a: [i64; 2] = [1, 2];\nf(&a)\n}"
+    it "[i64; N]と[i64; 4]は同じ型" $
+      compileSource "const N: usize = 4;\nfn main() -> i64 {\nlet a: [i64; N] = [0; 4];\nlet p: &[i64; 4] = &a;\np[3]\n}" `shouldSatisfy` isRight
+    it "staticの型と初期値の長さをconstで書ける" $
+      compileStatics "const N: usize = 3;\nstatic T: [i32; N + 1] = [9; N + 1];\nfn main() {}"
+        `shouldBe` Right [(sym "T", W32, replicate 4 (SInt 9))]
+    it "externの宣言の長さをconstで書ける" $
+      compileSource "const N: usize = 2;\nextern \"C\" { fn g(p: &[i64; N]) -> i64; }\nfn main() -> i64 {\nlet a: [i64; 2] = [1, 2];\ng(&a)\n}" `shouldSatisfy` isRight
+
+  describe "配列の長さの const（意味論エラー）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+    it "長さの型がusizeでないとエラー" $
+      compileSource "const K: i64 = 3;\nfn main() -> i64 {\nlet a: [i64; K] = [0; 3];\n0\n}" `shouldBe` Left "type mismatch: expected usize, found i64"
+    it "ローカル変数は長さに使えない" $
+      compileSource "fn main() -> i64 {\nlet n: usize = 3;\nlet a: [i64; n] = [0; 3];\n0\n}" `shouldBe` Left "array length must be a constant expression"
+    it "仮引数は長さに使えない" $
+      compileSource "fn f(n: usize) -> i64 {\nlet a = [0; n];\n0\n}\nfn main() -> i64 { f(1) }" `shouldBe` Left "array length must be a constant expression"
+    it "staticは長さに使えない" $
+      compileSource "static S: usize = 3;\nfn main() -> i64 {\nlet a: [i64; S] = [0; 3];\n0\n}" `shouldBe` Left "array length must be a constant expression"
+    it "staticの型の長さにもstaticは使えない" $
+      compileSource "static S: usize = 3;\nstatic T: [i64; S] = [0; 3];\nfn main() {}" `shouldBe` Left "array length must be a constant expression"
+    it "fnの呼び出しは長さに使えない" $
+      compileSource "fn n() -> usize { 3 }\nfn main() -> i64 {\nlet a: [i64; n()] = [0; 3];\n0\n}" `shouldBe` Left "array length must be a constant expression"
+    it "未宣言の名前はエラー" $
+      compileSource "fn main() -> i64 {\nlet a: [i64; X] = [0; 3];\n0\n}" `shouldBe` Left "undeclared variable: X"
+    it "シグネチャの長さの未宣言の名前もエラー" $
+      compileSource "fn f(p: &[i64; X]) {}\nfn main() {}" `shouldBe` Left "undeclared variable: X"
+    it "長さの値が0だとエラー" $
+      compileSource "const N: usize = 4;\nfn main() -> i64 {\nlet a: [i64; N - 4] = [0; 1];\n0\n}" `shouldBe` Left "array length must be at least 1"
+    it "長さの定数式のゼロ除算はエラー" $
+      compileSource "const N: usize = 4;\nfn main() -> i64 {\nlet a: [i64; N / 0] = [0; 1];\n0\n}" `shouldBe` Left "division by zero in constant expression: array length"
+    it "型の長さと[e; N]の長さが違うとエラー" $
+      compileSource "const N: usize = 2;\nfn main() -> i64 {\nlet a: [i64; 3] = [0; N];\n0\n}" `shouldBe` Left "array length mismatch: expected 3, found 2"
+    it "staticの型の長さと[e; N]の長さが違うとエラー" $
+      compileSource "const N: usize = 2;\nstatic T: [i64; N] = [1; N + 1];\nfn main() {}" `shouldBe` Left "array length mismatch: expected 2, found 3"
+    it "constの型に配列は使えない（長さがconstでも）" $
+      compileSource "const N: usize = 2;\nconst A: [i64; N] = 0;\nfn main() {}" `shouldBe` Left "invalid type for constant: A"
+
+  describe "compile + codegen + gcc（配列の長さの const の結合テスト）" $ do
+    it "step041の例（const の長さの let・static・シグネチャ）" $
+      compileSourceAndRun
+        "const N: usize = 4;\nstatic BUF: [i64; N + 1] = [0; N + 1];\nfn sum(p: &[i64; N]) -> i64 {\nlet t = 0;\nlet i = 0usize;\nwhile i < N { t = t + p[i]; i = i + 1; }\nt\n}\nfn main() -> i64 {\nlet a: [i64; N] = [1; N];\nBUF[N] = 100;\nsum(&a) + BUF[N] + BUF.len() as i64\n}"
+        `shouldReturn` "109"
+    it "定数式の長さの配列の要素を読み書きする" $
+      compileSourceAndRun "const N: usize = 3;\nfn main() -> i64 {\nlet a = [2; 2 * N];\na[5] = 10;\na[0] + a[5] + a.len() as i64\n}"
+        `shouldReturn` "18"
+    it "constの長さの配列の範囲外アクセスは実行時エラー" $
+      compileSourceAndRunExit "const N: usize = 2;\nfn main() -> i64 {\nlet a: [i64; N] = [1; N];\nlet i = N;\na[i]\n}"
+        `shouldReturn` (ExitFailure 1, "index out of bounds")
+
+  describe "配列の長さの const（Driver）" $ do
+    it "fn本体の長さにはimportしたconstを使える"
+      $ withSources
+        [ ("main.sl", "import \"util.sl\";\nfn main() -> i64 {\nlet a: [i64; SIZE] = [5; SIZE];\ntotal(&a)\n}"),
+          ("util.sl", "pub const SIZE: usize = 3;\npub fn total(p: &[i64; SIZE]) -> i64 { p[0] + p[1] + p[2] }")
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "15\n"
+    it "import先のシグネチャの長さはimport先のconstで解決する"
+      $ withSources
+        [ ("main.sl", "import \"util.sl\";\nfn main() -> i64 {\nlet a: [i64; 2] = [3, 4];\ntotal(&a)\n}"),
+          ("util.sl", "const N: usize = 2;\npub fn total(p: &[i64; N]) -> i64 { p[0] * p[1] }")
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "12\n"
+    it "シグネチャの長さにimportしたconstは使えない"
+      $ withSources
+        [ ("main.sl", "import \"util.sl\";\nfn f(p: &[i64; SIZE]) -> i64 { p[0] }\nfn main() -> i64 { 0 }"),
+          ("util.sl", "pub const SIZE: usize = 3;")
+        ]
+      $ \dir -> do
+        result <- build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing)
+        result `shouldBe` Left (dir </> "main.sl: undeclared variable: SIZE")
+    it "staticの型の長さにimportしたconstは使えない"
+      $ withSources
+        [ ("main.sl", "import \"util.sl\";\nstatic T: [i64; SIZE] = [0; 3];\nfn main() -> i64 { 0 }"),
+          ("util.sl", "pub const SIZE: usize = 3;")
+        ]
+      $ \dir -> do
+        result <- build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing)
+        result `shouldBe` Left (dir </> "main.sl: undeclared variable: SIZE")
+    it "import先のシグネチャの長さの評価エラーはそのソース名を前置する"
+      $ withSources
+        [ ("main.sl", "import \"util.sl\";\nfn main() -> i64 { 0 }"),
+          ("util.sl", "pub fn f(p: &[i64; M]) {}")
+        ]
+      $ \dir -> do
+        result <- build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing)
+        result `shouldBe` Left (dir </> "util.sl: undeclared variable: M")
+
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"
@@ -3400,7 +3531,7 @@ splitMain (Program _ _ prog _) =
 parseMain :: [Token] -> Either String ([FnDecl], [Stmt], Expr)
 parseMain toks = splitMain <$> parse ([TFn, TIdent "main", TLParen, TRParen, TLBrace] ++ toks ++ [TRBrace])
 
-compileAndRun :: Type -> Expr -> IO String
+compileAndRun :: TypeOf Expr -> Expr -> IO String
 compileAndRun retTy expr =
   withSystemTempDirectory "hs006" $ \tmpDir -> do
     let asmPath = tmpDir </> "out.s"

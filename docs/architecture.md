@@ -21,7 +21,7 @@
 
 | ファイル | 責務 |
 |---|---|
-| `src/Parser.hs` | トークン・AST・型（`Type`/`Width`/`Signedness`）の定義、`tokenize`、`parse` |
+| `src/Parser.hs` | トークン・AST・型（`TypeOf`（`Type`/`TypeExpr`）/`Width`/`Signedness`）の定義、`tokenize`、`parse` |
 | `src/Compiler.hs` | 中間命令 `Instr` の定義、シグネチャ表・グローバルの表の構築（定数式の評価を含む）、名前マングリング（`mangle`・`moduleName`）、型検査とIR生成（`compile`）、スタックVM（`run`） |
 | `src/CodeGen.hs` | `Instr` → x86-64 アセンブリ（`codegen`） |
 | `src/Driver.hs` | 入力の種類の判定、import の解決、各段階の実行と gcc 呼び出し、中間ファイルの管理（`build`） |
@@ -35,23 +35,27 @@
 ```haskell
 -- AST（src/Parser.hs）
 data Program    = Program { progImports :: [FilePath], progGlobals :: [GlobalDecl], progFns :: [FnDecl], progExterns :: [ExternFn] }
-data FnDecl     = FnDecl Visibility String [(String, Type)] Type Body   -- 公開範囲, 名前, 仮引数, 戻り値型, 本体
-data ExternFn   = ExternFn Visibility String [(String, Type)] Type      -- extern "C" の宣言：公開範囲, 名前, 仮引数, 戻り値型（本体なし）
+data FnDecl     = FnDecl Visibility String [(String, TypeExpr)] TypeExpr Body   -- 公開範囲, 名前, 仮引数, 戻り値型, 本体
+data ExternFn   = ExternFn Visibility String [(String, TypeExpr)] TypeExpr      -- extern "C" の宣言：公開範囲, 名前, 仮引数, 戻り値型（本体なし）
 type Body       = ([Stmt], Expr)                                        -- 文の列 + 末尾式（fn 本体・ブロック・if/while の本体）
 -- Expr の with-block 式：Block Body（ブロック式）、If [(Expr, Body)] (Maybe Body)（if 式）、While Expr Body（while 式）
 -- Stmt の SExprWithBlock Expr は、with-block 式を ';' 無しで文の位置に置いたもの（値は () でなければならない）
-data GlobalDecl = GlobalDecl Visibility GlobalKind String Type Expr     -- 公開範囲, const/static, 名前, 型, 初期値
+-- 型注釈は TypeExpr（SLet String TypeExpr Expr など）。繰り返し配列リテラルは ArrayRepeat Expr Expr（長さが定数式）
+-- キャストの型（Cast Expr Type）は整数型だけなので、解決済みの Type で持つ
+data GlobalDecl = GlobalDecl Visibility GlobalKind String TypeExpr Expr -- 公開範囲, const/static, 名前, 型, 初期値
 data GlobalKind = GConst | GStatic
 data Visibility = Private | Public                                      -- pub の有無
 
 -- 型
 data Width      = W32 | W64                 -- 整数のビット幅 = codegen のレジスタ幅
 data Signedness = Signed | Unsigned
-data Type = TyInt Signedness Width          -- i32 / i64 / u32 / u64
+data TypeOf n = TyInt Signedness Width      -- i32 / i64 / u32 / u64
           | TUsize | TBool | TUnit
-          | TPtr Type                       -- &T（再帰的）
-          | TArray Type Int                 -- [T; N]
-          | TSlice Type                     -- &[T]（スライス。[T] 単独の型は持たない）
+          | TPtr (TypeOf n)                 -- &T（再帰的）
+          | TArray (TypeOf n) n             -- [T; N]（長さの表現 n でパラメータ化。Functor/Foldable/Traversable を導出）
+          | TSlice (TypeOf n)               -- &[T]（スライス。[T] 単独の型は持たない）
+type Type     = TypeOf Int                  -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラル）
+type TypeExpr = TypeOf Expr                 -- ソース上の型（長さが定数式。AST の型注釈）
 
 -- コンパイラ（src/Compiler.hs）
 data Loc     = LLocal Int | LStatic String | LConst Int   -- %rbp 相対オフセット / static のシンボル名 / const の値
@@ -71,6 +75,8 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - 左再帰を除去した反復ループで左結合を実現する：`parseExpr` → `parseEquality` → `parseComparison` → `parseAdditive` → `parseMultiplicative` → `parseCast` → `parseFactor`（前置の単項演算子）→ `parsePostfixRest`（添字・メソッド呼び出し `e.name(args)`）→ `parsePrimary`
 - `parseCast` は `as` の後の型が整数型でなければパース時にエラーにする
 - 型（`parseTypeAnnotation`）：`&` の直後が `[` なら要素型を読み、`]` が続けばスライス `TSlice`、`;` が続けば配列へのポインタ。`&` のない `[T]`、`&&[T]`、スライス・配列の要素にスライスを置く形はパース時にエラーにする
+- 配列の長さ（型の `[T; N]` と式の `[e; N]`）は `parseArrayLen` が式として読み、`TypeExpr`・`ArrayRepeat` に式のまま入れる（評価はコンパイラが行う。→ 5.10）。リテラルの 0 だけはパース時にエラーにする
+- `parseCast` は読んだ `TypeExpr` を `traverse (const Nothing)` で長さを含まない `Type` に変換する
 - ブロック（`parseBlockBody`）：`{` の直後から `stmt* expr? }` を読んで `Body` を返す。fn 本体・ブロック式・if の各分岐と else・while の本体で共用する
 - with-block 式（`parseExprWithBlock`）：`{`・`if`・`while` で始まる式（`Block`・`If`・`While`）を読む。`parsePrimary` と文の判別の両方から使う
 - 文の判別（`parseStmts`）：キーワード、または `IDENT =`（先読み2トークン）で判別する。戻り値は (文の列, 末尾式として読んだ with-block 式, 残りのトークン列)。`{`・`if`・`while` なら with-block 式を読み、直後が `}` ならそれを末尾式として返し（外側の `parseBlockBody` は読み直さない。読み直すと入れ子の深さに対して指数時間になる）、それ以外は `SExprWithBlock`。どれでもなければ式を試し読みし、次が `=` なら場所式への代入 `SAssignPlace`、`;` なら式文 `SExpr`、それ以外なら文の列の終わり（末尾式）として元のトークン列で戻り、`parseBlockBody` が読み直す
@@ -83,9 +89,9 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 
 ### 5.1 二パス構成
 
-1. `buildFnSigs modName`：全 fn の宣言から `FnSigs` を作る。シンボル名は `mangle modName name`（main は `main` のまま。→ 6「シンボル名」）。重複定義・`main` の引数なし（`validateFnShapes`）と、シグネチャ中の配列型の禁止・`main` の戻り値のスライスの禁止を検査する。本体は見ないので宣言順に依存しない。`extern "C"` の宣言（`progExterns`）も同じ表に入れる（`validateExterns`：fn・他の宣言との重複、`main` の禁止、型の制限。`fsSymbol` は宣言した名前そのまま、`fsExtern = True`）
-2. `buildGlobals modName`：全 const/static の宣言から `Globals` と static の初期値を作る（→ 5.9）。初期値は元の名前で評価し、static の場所（`LStatic`）・初期値（`StaticData`）・アドレスの定数（`SAddr`）の名前を最後にシンボル名へ置き換える
-3. `compile modName importedSigs importedGlobals prog`：自ソースと import 先の fn シグネチャ（`main` を除く）・グローバルをマージし（fn・const・static は同じ名前空間で、同名はエラー）、各 fn の本体を `compileFnDecl` でコンパイルする。結果の `CompiledModule` の fn の名前（`cmFns`）と、`.globl` にする pub の fn・static の名前（`cmPublic`）はシンボル名。名前解決・エラーメッセージには元の名前を使う
+1. `buildGlobals modName`：全 const/static の宣言から `Globals` と static の初期値を作る（→ 5.9）。初期値は元の名前で評価し、static の場所（`LStatic`）・初期値（`StaticData`）・アドレスの定数（`SAddr`）の名前を最後にシンボル名へ置き換える
+2. `buildFnSigs modName ownGlobals`：全 fn の宣言から `FnSigs` を作る。仮引数・戻り値の型の配列の長さは、同じソースのグローバル（1 の結果）で解決する（→ 5.10）。シンボル名は `mangle modName name`（main は `main` のまま。→ 6「シンボル名」）。重複定義・`main` の引数なし（`validateFnShapes`）と、シグネチャ中の配列型の禁止・`main` の戻り値のスライスの禁止を検査する。本体は見ないので宣言順に依存しない。`extern "C"` の宣言（`progExterns`）も同じ表に入れる（`validateExterns`：fn・他の宣言との重複、`main` の禁止、型の制限。`fsSymbol` は宣言した名前そのまま、`fsExtern = True`）
+3. `compile modName importedSigs importedGlobals prog`：自ソースと import 先の fn シグネチャ（`main` を除く）・グローバルをマージし（fn・const・static は同じ名前空間で、同名はエラー）、各 fn の本体を `compileFnDecl` でコンパイルする。仮引数・戻り値の型は AST ではなく `FnSigs`（解決済み）から取る。結果の `CompiledModule` の fn の名前（`cmFns`）と、`.globl` にする pub の fn・static の名前（`cmPublic`）はシンボル名。名前解決・エラーメッセージには元の名前を使う
 
 main の有無は `compile` では検査しない（main の無いソースもある。リンクする全ソースでちょうど1つあるかはドライバが検査する）。
 
@@ -167,6 +173,21 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 評価は、評価済みの const だけを含む Env で `compileExprTyped` にかけて命令列にし、VM（`run`、→ 8）で実行する。型検査・ラップアラウンドは通常の式と同じになる。結果は型の正規形（i32 は符号拡張、u32 はゼロ拡張）に揃える
 - static の配列は要素ごとに評価する（`[e; N]` は e を1回評価して N 個並べる）
 - ポインタ型の要素は `evalAddrConst` がアドレスの定数として評価する。受け付けるのは同じソースの static の `&X`（`SAddr X 0`）と `&T[i]`（`SAddr T (i × 要素の格納幅)`。i は `evalConstExpr` で usize として評価し、範囲を検査する）。アドレスはロード時まで決まらないので VM は使わない
+- const の型はスカラーだけなので長さを含まない（`traverse (const Nothing)` で変換できなければ `invalid type for constant`）。static の型と `[e; N]` の長さは、const を評価した後に同じソースの const（と、長さに書けば「定数でない」とするための static）だけの Env で解決する
+
+### 5.10 配列の長さの解決
+
+- AST の型は長さが定数式の `TypeExpr` で、コンパイラは使う前に `resolveType env = traverse (evalArrayLen env)` で `Type` にする。`[e; N]` の長さも `evalArrayLen` で評価する
+- `evalArrayLen env e`：`isConstExprShape`（定数式の形か）を検査し、式中の名前を `lookupVar` で引く。`LConst` でなければ（ローカル・static）`array length must be a constant expression`。参照した const だけを集めて `evalConstExpr` で usize として評価し、0 なら `array length must be at least 1`
+- 評価に使う Env によって、参照できる const が決まる
+
+| 箇所 | Env |
+|---|---|
+| let の型注釈（`compileStmtsFrom`・`blockEnv`）、fn 本体の `[e; N]`（`compileArrayInit`・`inferMaybeType`） | その位置の Env（import した const を含む） |
+| fn の仮引数・戻り値（`buildFnSigs`）、extern 宣言（`validateExterns`） | 同じソースのグローバルだけ |
+| static の型と初期値の `[e; N]`（`buildGlobals`・`evalStatic`） | 同じソースの const と static だけ |
+
+- const の型は長さを含まないので、「const を評価する → シグネチャ・static の型を解決する」の順で循環なく決まる。`compile` とドライバの `importedSigs` は `buildGlobals` を `buildFnSigs` より先に呼ぶ
 
 ## 6. コード生成
 
@@ -193,7 +214,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 入力の種類を拡張子で判定し、`-p`/`-i`/`-S`/`-c` との組み合わせを検証する（`classifyInputs`）
 - ソースの読み込み（`loadModule`）：読み込んでパースし、`Module`（表示用のパス `modPath`・正規化したパス `modCanonical`・AST `modProgram`）を返す。`-p` はこれを `showPretty` で整形して書き出す（import の解決・型検査は行わない）
 - import の解決（`resolveImports`）：import を書いたソースのディレクトリからの相対パス。同一ファイルの判定は `canonicalizePath`
-- 1ソースのコンパイル（`compileIR`）：ソースのモジュール名（`moduleNameOf`）を求め、**直接** import したソースのシグネチャとグローバル（`buildGlobals` で const を評価したもの）のうち、pub の定義（`publicNames`）だけを集めて `compile` に渡す（`importedSigs`。import 先のシグネチャ・グローバルは import 先のモジュール名で作るので、呼ぶ側も定義した側と同じシンボル名を使う。評価はソース全体で行うので、pub の const が非公開の const を参照してもよい。import 先どうしの pub の同名もここで検査する）。結果は codegen の入力のレコード `CodegenInput`（`public` 公開シンボル・`statics` static の初期値・`fns` main 以外の fn・`mainPart` main）で、`genAsm` がアセンブリに、`showPretty` が `.sli` の中身（pretty-simple の `pShowNoColor` で整形したもの。`.slp` と共通）にする
+- 1ソースのコンパイル（`compileIR`）：ソースのモジュール名（`moduleNameOf`）を求め、**直接** import したソースのシグネチャとグローバル（`buildGlobals` で const を評価したもの）のうち、pub の定義（`publicNames`）だけを集めて `compile` に渡す（`importedSigs`。import 先のシグネチャ・グローバルは import 先のモジュール名で作るので、呼ぶ側も定義した側と同じシンボル名を使う。評価はソース全体で行うので、pub の const が非公開の const を参照してもよい。import 先のシグネチャの配列の長さは import 先自身の const で解決する。import 先どうしの pub の同名もここで検査する）。結果は codegen の入力のレコード `CodegenInput`（`public` 公開シンボル・`statics` static の初期値・`fns` main 以外の fn・`mainPart` main）で、`genAsm` がアセンブリに、`showPretty` が `.sli` の中身（pretty-simple の `pShowNoColor` で整形したもの。`.slp` と共通）にする
 - リンクまでの一括処理：入力から import を再帰的にたどって全ソースを集め（`collectSources`、循環可）、main がちょうど1つであることを検査する（`checkLinkUnits`）。fn・static のシンボル名はモジュール名（basename）を含み、basename の一意性は中間ファイル名の検査（`checkIntermediates`）が保証するので、シンボルの重複は検査しない
 - 中間ファイル：`OUTDIR/basename.s` / `.o`、一括処理のソースでは `OUTDIR/basename.slp`・`.sli` も（`.slp` は `collectSources` で読み込んだ `Module` を `toParsed` で書き出し、`.sli` は `toAsm` の引数で作るかを決める。`-c` ではどちらも作らない）。名前の衝突を事前に検査し（`checkIntermediates`）、`-d` が無ければ成功・失敗を問わず `finally` で削除する
 - gcc：`gcc -c X.s -g -o X.o`（アセンブル）、`gcc OBJS... -o OUTPUT`（リンク）を `readProcessWithExitCode` で呼ぶ
