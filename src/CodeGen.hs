@@ -1,7 +1,7 @@
 module CodeGen (codegen) where
 
 import Compiler (Instr (..), StaticData, StaticInit (..), slotCount)
-import Data.List (intercalate, mapAccumL)
+import Data.List (elemIndex, intercalate, mapAccumL, nub)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe)
@@ -30,19 +30,35 @@ codegen public statics fns mainPart =
       ++ runtimeErrors
       ++ dataSection public statics
       ++ rodataSection
+      ++ strLitSection strLits
+      ++ ["    .section .note.GNU-stack,\"\",@progbits"]
   where
+    -- ファイルに現れる文字列リテラル（出現順。同じ内容は1つにまとめる）と、そのラベル
+    strLits = nub [bytes | instrs <- map (\(_, _, is) -> is) fns ++ maybe [] (pure . snd) mainPart, PushStr bytes <- instrs]
+    strLabel bytes = strLitLabel (fromMaybe 0 (elemIndex bytes strLits))
     genFn (name, retTy, instrs) =
       globl public name
         ++ (name ++ ":")
         : prologueBody (frameSize instrs)
-        ++ genBody instrs
+        ++ genBody strLabel instrs
         ++ epilogueRet retTy
     genMain (finalType, mainInstrs) =
       "    .globl main"
         : "main:"
         : prologueBody (frameSize mainInstrs)
-        ++ genBody mainInstrs
+        ++ genBody strLabel mainInstrs
         ++ epilogue finalType
+
+-- 文字列リテラルのラベル（.L 付きのファイルローカルなラベル）
+strLitLabel :: Int -> String
+strLitLabel i = ".LstrLit" ++ show i
+
+-- 文字列リテラルを .rodata に置く（UTF-8 のバイト列の後に NUL を1バイト付ける。.byte で書き、.s を ASCII に保つ）
+strLitSection :: [[Int]] -> [String]
+strLitSection [] = []
+strLitSection strs =
+  "    .section .rodata"
+    : concat [[strLitLabel i ++ ":", "    .byte " ++ intercalate ", " (map show (bytes ++ [0]))] | (i, bytes) <- zip [0 :: Int ..] strs]
 
 -- ローカル変数・仮引数のスピル用に確保するスタックフレームのサイズ（バイト、16バイト境界に切り上げ）。
 -- Load/Store/StoreArg が保持する %rbp 相対オフセットの絶対値の最大が最低限必要な確保量になる。
@@ -93,6 +109,18 @@ epilogue TUnit =
 epilogue (TArray _ _) = error "epilogue: array type cannot be the type of the final expression"
 -- main の戻り値にスライスは使えない（buildFnSigs でエラーになる）
 epilogue (TSlice _) = error "epilogue: slice type cannot be the return type of main"
+-- &str は printf("%.*s\n", 長さ, 先頭ポインタ) で表示する（操作スタックの最上段が長さ、その下が先頭ポインタ）
+epilogue TStr =
+  [ "    popq  %rsi",
+    "    popq  %rdx",
+    "    andq  $-16, %rsp",
+    "    leaq  .LfmtStr(%rip), %rdi",
+    "    xorl  %eax, %eax",
+    "    call  printf",
+    "    xorl  %eax, %eax",
+    "    leave",
+    "    ret"
+  ]
 epilogue TBool =
   [ "    popq  %rax",
     "    andq  $-16, %rsp",
@@ -181,6 +209,8 @@ rodataSection =
     "    .string \"%u\\n\"",
     ".LfmtU64:",
     "    .string \"%lu\\n\"",
+    ".LfmtStr:",
+    "    .string \"%.*s\\n\"",
     ".LfmtPtr:",
     "    .string \"%p\\n\"",
     ".LstrTrue:",
@@ -190,8 +220,7 @@ rodataSection =
     ".Lerrmsg:",
     "    .string \"division by zero\"",
     ".Lidxerrmsg:",
-    "    .string \"index out of bounds\"",
-    "    .section .note.GNU-stack,\"\",@progbits"
+    "    .string \"index out of bounds\""
   ]
 
 fmtLabel :: Signedness -> Width -> String
@@ -209,10 +238,17 @@ fmtLabel Signed W8 = ".Lfmt32"
 -- ブロック式により if/while/break/continue/return が式の途中（操作スタックが空でない位置）にも現れるため、
 -- 深さはラベルごとに labelDepths で求めておき、ラベルの位置で置き直す。
 -- 無条件ジャンプの後ろ（次のラベルまで）は到達不能なので深さは不明（Nothing）とし、そこの ICall のパディングはどちらでもよい
-genBody :: [Instr] -> [String]
-genBody instrs = concat (snd (mapAccumL genAt (Just 0) instrs))
+-- strLabel は文字列リテラルのバイト列からラベルを引く関数（PushStr 用）
+genBody :: ([Int] -> String) -> [Instr] -> [String]
+genBody strLabel instrs = concat (snd (mapAccumL genAt (Just 0) instrs))
   where
     depths = labelDepths instrs
+    genAt depth (PushStr bytes) =
+      ( (+ 1) <$> depth,
+        [ "    leaq  " ++ strLabel bytes ++ "(%rip), %rax",
+          "    pushq %rax"
+        ]
+      )
     genAt _ instr@(Label lbl) = (Map.lookup lbl depths, genInstr instr)
     genAt _ instr@(Jmp _) = (Nothing, genInstr instr)
     genAt depth (JmpDrop lbl) =
@@ -246,6 +282,7 @@ labelDepths = go (Just 0) Map.empty
 -- 各命令の操作スタックへの正味の増減（8バイトスロット単位）
 stackDelta :: Instr -> Int
 stackDelta (Push _) = 1
+stackDelta (PushStr _) = 1
 stackDelta (Load _ _) = 1
 stackDelta (IAdd _) = -1
 stackDelta (ISub _) = -1
@@ -367,6 +404,8 @@ noArith8 :: String -> [String]
 noArith8 op = error (op ++ " W8: u8 arithmetic must be computed in 32bit (opWidth)")
 
 genInstr :: Instr -> [String]
+genInstr (PushStr _) =
+  error "PushStr requires the string literal labels; must be generated via genBody, not genInstr"
 genInstr (Push n) =
   [ "    movabsq $" ++ show n ++ ", %rax",
     "    pushq %rax"

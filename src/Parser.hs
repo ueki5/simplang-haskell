@@ -79,6 +79,8 @@ data Expr
   | Call String [Expr]
   | AddrOf Expr
   | Deref Expr
+  | -- 文字列リテラル `"..."`（エスケープを処理した後の Unicode の文字列。型は &str で、compile 側が UTF-8 に符号化する）
+    StrLit String
   | -- 配列リテラル `[e1, e2, ...]`（letの初期化式でのみ使える）
     ArrayLit [Expr]
   | -- 繰り返し配列リテラル `[e; N]`（letの初期化式でのみ使える。N は usize の定数式で、compile 側で評価する）
@@ -166,7 +168,8 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- TSlice T はスライス `&[T]`（先頭ポインタと長さの組。`[T]` 単独の型は持たない）
 -- 配列の長さの表現 n でパラメータ化している。ソース上の型（TypeExpr）は長さを定数式のまま持ち、
 -- compile 側が const を評価した後で長さを数に解決した型（Type）にする（traverse で長さを評価する）
-data TypeOf n = TyInt Signedness Width | TUsize | TBool | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n)
+-- TStr は &str（UTF-8 のバイト列への参照。先頭ポインタとバイト長の組で、&[u8] と同じ表現の別の型。str 単独の型は持たない）
+data TypeOf n = TyInt Signedness Width | TUsize | TBool | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr
   deriving (Show, Eq, Functor, Foldable, Traversable)
 
 -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラルで使う）
@@ -222,10 +225,9 @@ tokenize (c : cs)
             "pub" -> (TPub :) <$> tokenize rest
             "extern" -> (TExtern :) <$> tokenize rest
             _ -> (TIdent ident :) <$> tokenize rest
-  | c == '"' =
-      case break (\ch -> ch == '"' || ch == '\n') cs of
-        (str, '"' : rest) -> (TString str :) <$> tokenize rest
-        _ -> Left "unterminated string literal"
+  | c == '"' = do
+      (str, rest) <- stringLiteral cs
+      (TString str :) <$> tokenize rest
   | c == '+' = (TPlus :) <$> tokenize cs
   | c == '-' = (TMinus :) <$> tokenize cs
   | c == '*' = (TStar :) <$> tokenize cs
@@ -283,6 +285,35 @@ escapeSequence ('x' : h1 : h2 : rest)
 escapeSequence ('x' : _) = Left "invalid \\x escape"
 escapeSequence (c : _) = Left ("unknown escape sequence: \\" ++ [c])
 escapeSequence [] = Left "invalid byte literal"
+
+-- 文字列リテラルの開きの " より後ろ（閉じる " まで）を読み、エスケープを処理した文字列と残りを返す。
+-- \x は \x7F まで（&str は正しい UTF-8 でなければならないため）。\u{…} で Unicode のコードポイントを書ける。改行は書けない
+stringLiteral :: String -> Either String (String, String)
+stringLiteral = go []
+  where
+    go acc ('"' : rest) = Right (reverse acc, rest)
+    go _ ('\n' : _) = Left "unterminated string literal"
+    go _ [] = Left "unterminated string literal"
+    go _ ['\\'] = Left "unterminated string literal"
+    go acc ('\\' : 'u' : rest) = do
+      (c, rest') <- unicodeEscape rest
+      go (c : acc) rest'
+    go acc ('\\' : rest) = do
+      (v, rest') <- escapeSequence rest
+      if v > 0x7F then Left "out of range hex escape" else go (toEnum v : acc) rest'
+    go acc (c : rest) = go (c : acc) rest
+
+-- \u の後ろの {HHHHHH}（1〜6桁の16進）を読む。サロゲートと U+10FFFF を超える値は不可
+unicodeEscape :: String -> Either String (Char, String)
+unicodeEscape ('{' : rest)
+  | (digits, '}' : rest') <- span isHexDigit rest,
+    not (null digits),
+    length digits <= 6,
+    let v = foldl (\acc d -> acc * 16 + digitToInt d) 0 digits,
+    v <= 0x10FFFF,
+    v < 0xD800 || v > 0xDFFF =
+      Right (toEnum v, rest')
+unicodeEscape _ = Left "invalid unicode escape"
 
 -- 字句の文字の判定は ASCII に限る（識別子はシンボル名にそのまま出るため。全角空白などは unexpected character にする）
 isAsciiAlpha :: Char -> Bool
@@ -583,13 +614,16 @@ parseType "i64" = Right (TyInt Signed W64)
 parseType "u32" = Right (TyInt Unsigned W32)
 parseType "u64" = Right (TyInt Unsigned W64)
 parseType "u8" = Right (TyInt Unsigned W8)
+parseType "str" = Left "str type must be used behind a reference: &str"
 parseType "usize" = Right TUsize
 parseType "bool" = Right TBool
 parseType ty = Left ("unsupported type: " ++ ty)
 
--- type ::= '&' '[' type ']' | '&' type | '[' type ';' expr ']' | '(' ')' | IDENT（IDENTは parseType でベース型に変換する）
+-- type ::= '&' 'str' | '&' '[' type ']' | '&' type | '[' type ';' expr ']' | '(' ')' | IDENT（IDENTは parseType でベース型に変換する）
 parseTypeAnnotation :: [Token] -> ParseResult TypeExpr
 parseTypeAnnotation (TLParen : TRParen : rest) = Right (TUnit, rest)
+-- &str（str は予約語にせず、& の直後にあるときだけ型名とみなす）
+parseTypeAnnotation (TAmp : TIdent "str" : rest) = Right (TStr, rest)
 -- &[T] はスライス、&[T; N] は配列へのポインタ
 parseTypeAnnotation (TAmp : TLBracket : rest) = do
   (elemTy, rest') <- parseTypeAnnotation rest
@@ -598,6 +632,7 @@ parseTypeAnnotation (TAmp : TLBracket : rest) = do
       case elemTy of
         TArray _ _ -> Left "nested arrays are not supported"
         TSlice _ -> Left "slice of slices is not supported"
+        TStr -> Left "slice of str is not supported"
         _ -> Right ()
       Right (TSlice elemTy, rest'')
     _ -> do
@@ -607,6 +642,7 @@ parseTypeAnnotation (TAmp : rest) = do
   (inner, rest') <- parseTypeAnnotation rest
   case inner of
     TSlice _ -> Left "pointer to slice is not supported"
+    TStr -> Left "pointer to str is not supported"
     _ -> Right (TPtr inner, rest')
 parseTypeAnnotation (TLBracket : rest) = do
   (elemTy, rest') <- parseTypeAnnotation rest
@@ -624,6 +660,7 @@ parseArrayTypeRest elemTy tokens = do
   case elemTy of
     TArray _ _ -> Left "nested arrays are not supported"
     TSlice _ -> Left "array of slices is not supported"
+    TStr -> Left "array of str is not supported"
     _ -> Right ()
   rest <- expectToken TSemicolon tokens
   (len, rest') <- parseArrayLen rest
@@ -865,7 +902,7 @@ parsePostfixRest _ (TDot : _) = Left "expected method call after '.'"
 parsePostfixRest expr rest = Right (expr, rest)
 
 -- primary ::= INT | INT ('i64' | 'i32' | 'u64' | 'u32' | 'usize') | 'true' | 'false' | '(' ')' | IDENT | IDENT '(' (expr (',' expr)*)? ')'
---           | '(' expr ')' | '[' expr (',' expr)* ']' | '[' expr ';' expr ']' | expr-with-block
+--           | '(' expr ')' | '[' expr (',' expr)* ']' | '[' expr ';' expr ']' | STRING | expr-with-block
 parsePrimary :: [Token] -> ParseResult Expr
 parsePrimary (TInt n : rest) = Right (Lit n, rest)
 parsePrimary (TIntSuffixed n ty : rest) = Right (LitTyped n ty, rest)
@@ -876,6 +913,7 @@ parsePrimary (TIdent name : TLParen : rest) = do
   (args, rest') <- parseArgList rest
   Right (Call name args, rest')
 parsePrimary (TIdent name : rest) = Right (Var name, rest)
+parsePrimary (TString str : rest) = Right (StrLit str, rest)
 parsePrimary (TLParen : rest) = do
   (expr, rest') <- parseExpr rest
   case rest' of

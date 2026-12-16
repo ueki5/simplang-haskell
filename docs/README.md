@@ -60,3 +60,4 @@
 | [step041](step041.md) | 配列の長さへの const の使用（`[i64; N]`、`[0; N]`） |
 | [step042](step042.md) | ソースの文字コードの UTF-8 への固定と、ASCII の識別子 |
 | [step043](step043.md) | u8 型 |
+| [step044](step044.md) | 文字列リテラルと &str |

@@ -3699,6 +3699,156 @@ main = (setUtf8Encoding >>) . hspec $ do
         _ <- readProcess "gcc" [dir </> "main.o", dir </> "dbl.o", dir </> "ret.o", "-o", dir </> "prog"] ""
         readProcess (dir </> "prog") [] "" `shouldReturn` "405\n"
 
+  describe "文字列リテラル・&str（tokenize/parse）" $ do
+    it "文字列リテラルのエスケープ" $
+      tokenize "\"a\\n\\r\\t\\\\\\\"\\'\\0\\x41\\x7f\\u{3042}\\u{1F600}\""
+        `shouldBe` Right [TString "a\n\r\t\\\"'\0A\DEL\12354\128512"]
+    it "ASCII以外の文字はそのまま" $
+      tokenize "\"こんにちは\"" `shouldBe` Right [TString "こんにちは"]
+    it "importのパスもエスケープを処理する" $
+      tokenize "import \"a\\x41.sl\";" `shouldBe` Right [TImport, TString "aA.sl", TSemicolon]
+    it "\\x80以上はエラー" $
+      tokenize "\"\\x80\"" `shouldBe` Left "out of range hex escape"
+    it "サロゲートの\\u{…}はエラー" $
+      tokenize "\"\\u{D800}\"" `shouldBe` Left "invalid unicode escape"
+    it "U+10FFFFを超える\\u{…}はエラー" $
+      tokenize "\"\\u{110000}\"" `shouldBe` Left "invalid unicode escape"
+    it "空・7桁以上・括弧の無い\\uはエラー" $
+      map tokenize ["\"\\u{}\"", "\"\\u{0000041}\"", "\"\\u41\"", "\"\\u{41\""]
+        `shouldBe` replicate 4 (Left "invalid unicode escape")
+    it "未知のエスケープはエラー" $
+      tokenize "\"\\q\"" `shouldBe` Left "unknown escape sequence: \\q"
+    it "末尾の\\で閉じていない文字列リテラルはエラー" $
+      tokenize "\"a\\" `shouldBe` Left "unterminated string literal"
+    it "&strの型注釈と文字列リテラルをパースする" $
+      splitMain <$> (tokenize "fn main() {\nlet s: &str = \"a\";\n}" >>= parse)
+        `shouldBe` Right ([], [SLet "s" TStr (StrLit "a")], UnitLit)
+    it "strは予約語ではない（変数名に使える）" $
+      splitMain <$> (tokenize "fn main() {\nlet str = 1;\n}" >>= parse)
+        `shouldBe` Right ([], [SLetInferred "str" (Lit 1)], UnitLit)
+    it "str単独の型はエラー" $
+      (tokenize "fn f(s: str) {}\nfn main() {}" >>= parse) `shouldBe` Left "str type must be used behind a reference: &str"
+    it "&&strはエラー" $
+      (tokenize "fn f(s: &&str) {}\nfn main() {}" >>= parse) `shouldBe` Left "pointer to str is not supported"
+    it "[&str; N]はエラー" $
+      (tokenize "fn main() {\nlet a: [&str; 2] = [\"a\", \"b\"];\n}" >>= parse) `shouldBe` Left "array of str is not supported"
+    it "&[&str]はエラー" $
+      (tokenize "fn f(s: &[&str]) {}\nfn main() {}" >>= parse) `shouldBe` Left "slice of str is not supported"
+
+  describe "文字列リテラル・&str（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        usize = TUsize
+    it "文字列リテラルはUTF-8のバイト列の先頭アドレスとバイト長" $
+      compileSource "fn main() -> &str { \"aあ\" }"
+        `shouldBe` Right ([], TStr, [PushStr [97, 227, 129, 130], Push 4, Label ".Lfn_end0"])
+    it "&strの変数は2スロット" $
+      compileSource "fn main() -> &str {\nlet s = \"ab\";\ns\n}"
+        `shouldBe` Right ([], TStr, [PushStr [97, 98], Push 2, Store W64 (-8), Store W64 (-16), Load W64 (-16), Load W64 (-8), Label ".Lfn_end0"])
+    it "変数のlen()は長さのスロットだけを読む" $
+      compileSource "fn main() -> usize {\nlet s = \"ab\";\ns.len()\n}"
+        `shouldBe` Right ([], usize, [PushStr [97, 98], Push 2, Store W64 (-8), Store W64 (-16), Load W64 (-8), Label ".Lfn_end0"])
+    it "変数のas_ptr()は先頭のスロットだけを読む" $
+      compileSource "fn main() -> &u8 {\nlet s = \"ab\";\ns.as_ptr()\n}"
+        `shouldBe` Right ([], TPtr (TyInt Unsigned W8), [PushStr [97, 98], Push 2, Store W64 (-8), Store W64 (-16), Load W64 (-16), Label ".Lfn_end0"])
+    it "リテラルのlen()とas_ptr()は評価して不要なスロットを捨てる" $
+      compileSource "fn main() -> usize {\nlet p = \"a\".as_ptr();\n\"bc\".len()\n}"
+        `shouldBe` Right ([], usize, [PushStr [97], Push 1, IPop, Store W64 (-8), PushStr [98, 99], Push 2, INip, Label ".Lfn_end0"])
+    it "&strの引数は2スロットで渡す" $
+      compileSource "fn f(s: &str) -> usize { s.len() }\nfn main() -> usize { f(\"ab\") }"
+        `shouldBe` Right
+          ( [(sym "f", usize, [StoreArg 0 W64 (-16), StoreArg 1 W64 (-8), Load W64 (-8), Label ".Lfn_end0"])],
+            usize,
+            [PushStr [97, 98], Push 2, ICall (sym "f") 2 1, Label ".Lfn_end1"]
+          )
+
+  describe "文字列リテラル・&str（意味論エラー）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+    it "添字アクセスはエラー" $
+      compileSource "fn main() -> u8 {\nlet s = \"abc\";\ns[0]\n}" `shouldBe` Left "cannot index into a value of type &str"
+    it "添字への代入はエラー" $
+      compileSource "fn main() {\nlet s = \"abc\";\ns[0] = 1u8;\n}" `shouldBe` Left "cannot index into a value of type &str"
+    it "文字列の比較はエラー" $
+      compileSource "fn main() -> bool { \"a\" == \"b\" }" `shouldBe` Left "cannot compare strings"
+    it "&strへのポインタはエラー" $
+      compileSource "fn main() {\nlet s = \"abc\";\nlet p = &s;\n}" `shouldBe` Left "pointer to str is not supported"
+    it "型注釈の無いletの&strの配列はエラー" $
+      compileSource "fn main() {\nlet a = [\"a\", \"b\"];\n}" `shouldBe` Left "array of str is not supported"
+    it "型注釈の無いletのスライスの配列はエラー（step044で修正）" $
+      compileSource "fn main() {\nlet x = [1, 2];\nlet s: &[i64] = &x;\nlet a = [s, s];\n}" `shouldBe` Left "array of slices is not supported"
+    it "staticの&strはエラー" $
+      compileSource "static S: &str = \"a\";\nfn main() {}" `shouldBe` Left "invalid type for static: S"
+    it "constの&strはエラー" $
+      compileSource "const S: &str = \"a\";\nfn main() {}" `shouldBe` Left "invalid type for constant: S"
+    it "externの仮引数の&strはエラー" $
+      compileSource "extern \"C\" { fn f(s: &str); }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: &str (f)"
+    it "整数の期待型に文字列リテラルはエラー" $
+      compileSource "fn main() -> i64 { \"abc\" }" `shouldBe` Left "type mismatch: expected i64, found &str"
+    it "as_ptr()の結果は&u8" $
+      compileSource "fn main() -> usize { \"a\".as_ptr() }" `shouldBe` Left "type mismatch: expected usize, found &u8"
+    it "as_ptr()の引数の個数の誤り" $
+      compileSource "fn main() {\nlet p = \"a\".as_ptr(1);\n}" `shouldBe` Left "wrong number of arguments for as_ptr: expected 0, found 1"
+    it "配列にas_ptr()は無い" $
+      compileSource "fn main() {\nlet x = [1];\nlet p = x.as_ptr();\n}" `shouldBe` Left "no method named as_ptr for type [i64; 1]"
+
+  describe "文字列リテラル・&str（codegen）" $ do
+    it "PushStrは.rodataのリテラルのアドレスをleaqで求める" $
+      codegenMain [] TStr [PushStr [97, 98], Push 2] `shouldContain` "leaq  .LstrLit0(%rip), %rax"
+    it "リテラルは.rodataにNUL付きで.byteで置く" $
+      codegenMain [] TStr [PushStr [97, 98], Push 2] `shouldContain` ".LstrLit0:\n    .byte 97, 98, 0\n"
+    it "同じ内容のリテラルは1つにまとめ、fnとmainで通し番号を振る" $ do
+      let asm = codegen [] [] [("f", TStr, [PushStr [97], Push 1])] (Just (TStr, [PushStr [98], Push 1, IPop, IPop, PushStr [97], Push 1]))
+      asm `shouldContain` ".LstrLit0:\n    .byte 97, 0\n.LstrLit1:\n    .byte 98, 0\n"
+      asm `shouldNotContain` ".LstrLit2"
+    it "mainの&strの戻り値は%.*sで表示する" $
+      codegenMain [] TStr [PushStr [97], Push 1] `shouldContain` ".LfmtStr(%rip)"
+    it "リテラルが無ければ.rodataのリテラルの節を出さない" $
+      codegenMain [] (TyInt Signed W64) [Push 1] `shouldNotContain` ".LstrLit"
+    it "スタックを実行不可にする注記は末尾に1回だけ置く" $ do
+      let asm = codegenMain [] TStr [PushStr [97], Push 1]
+      length (filter (== "    .section .note.GNU-stack,\"\",@progbits") (lines asm)) `shouldBe` 1
+      last (lines asm) `shouldBe` "    .section .note.GNU-stack,\"\",@progbits"
+
+  describe "compile + codegen + gcc（文字列リテラル・&str の結合テスト）" $ do
+    it "step044の例（putsにas_ptr()を渡し、mainで&strを表示する）"
+      $ withSources
+        [ ( "main.sl",
+            "extern \"C\" {\nfn puts(s: &u8) -> i32;\n}\nfn greet(name: &str) -> &str {\nif name.len() == 0 { \"nobody\" } else { name }\n}\n"
+              ++ "fn main() -> &str {\nlet s = \"こんにちは\";\nputs(s.as_ptr());\nlet n = s.len();\ngreet(\"\")\n}"
+          )
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "こんにちは\nnobody\n"
+    it "len()はUTF-8のバイト数" $
+      compileSourceAndRun "fn main() -> usize { \"こんにちは\".len() * 100 + \"a\\u{3042}\\x41\\n\".len() }" `shouldReturn` "1506"
+    it "エスケープを含む文字列の表示" $
+      compileSourceAndRun "fn main() -> &str { \"tab\\there \\\"q\\\" back\\\\slash\" }" `shouldReturn` "tab\there \"q\" back\\slash"
+    it "&strの変数への再代入とブロックの値" $
+      compileSourceAndRun "fn main() -> &str {\nlet s = \"abc\";\ns = \"xyz\";\nlet t: &str = { let u = s; u };\nt\n}" `shouldReturn` "xyz"
+    it "7個目以降の&strの引数（レジスタとスタックにまたがる）" $
+      compileSourceAndRun "fn f(a: i64, b: i64, c: i64, d: i64, e: i64, s: &str, t: &str) -> usize { s.len() * 10 + t.len() }\nfn main() -> usize { f(1, 2, 3, 4, 5, \"abc\", \"de\") }"
+        `shouldReturn` "32"
+    it "空の文字列" $
+      compileSourceAndRun "fn main() -> usize { \"\".len() }" `shouldReturn` "0"
+    it "リテラルはNUL終端で、Cの関数で長さを数えられる"
+      $ withSources
+        [ ("main.sl", "extern \"C\" {\nfn cnt(s: &u8) -> i32;\n}\nfn main() -> i32 { cnt(\"こんにちは\".as_ptr()) * 100 + cnt(\"ab\".as_ptr()) }"),
+          ("cnt.c", "int cnt(const char *s) { int n = 0; while (s[n]) n++; return n; }\n")
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "main.o") ObjOnly Nothing) `shouldReturn` Right ()
+        _ <- readProcess "gcc" ["-c", dir </> "cnt.c", "-o", dir </> "cnt.o"] ""
+        _ <- readProcess "gcc" [dir </> "main.o", dir </> "cnt.o", "-o", dir </> "prog"] ""
+        readProcess (dir </> "prog") [] "" `shouldReturn` "1502\n"
+    it "importしたソースのfnが返す&str（リテラルのラベルはファイルごと）"
+      $ withSources
+        [ ("main.sl", "import \"lib.sl\";\nfn main() -> &str {\nlet a = \"main\";\nif a.len() + name().len() == 7 { name() } else { a }\n}"),
+          ("lib.sl", "pub fn name() -> &str { \"lib\" }")
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "lib\n"
+
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"
