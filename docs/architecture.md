@@ -149,6 +149,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 要素アドレスは `indexAddr` が `基底 + 添字（期待型 usize）+ IBoundsCheck N + Push size; IMul W64; IAdd W64` で計算する。添字がリテラルならコンパイル時にも範囲を検査する
 - `arrayBase` は長さを `BaseLen`（`StaticLen N` / `DynLen`）で返す。スライスの基底は (先頭ポインタ, 長さ) の2スロットを積み、`indexAddr` は `IBoundsCheckDyn`（積まれた長さと添字を比べ、添字だけを積み直す）で検査する
 - 配列どうしの `==`・`!=`（`compileArrayCompare`）は、要素ごとに両辺の要素を読んで `ICmpNe` し、`IAdd W64` で足し合わせ、最後に `Push 0; ICmpEq`（`!=` は `ICmpNe`）で bool にする（分岐なしの展開）。両辺の準備と要素の読み出しは `arrayOperand` が作る：配列変数は要素へ直接（ローカルは `Load`、static は `LoadGlobalAddr` からの `LoadInd`）、`*e` は e を1回評価して先頭アドレスを cursor の下の一時スロットへ退避し、配列リテラルは cursor の下の一時領域へ格納する。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
+- 配列のコピー（`compileArrayCopy`）は、コピー元の型を検査し（配列リテラル以外は `inferMaybeType` で求めてコピー先と比べる）、コピー元の準備（`arrayOperand`）、コピー先の準備（`arrayDest`）の順に命令を並べ、要素ごとに「コピー元の要素を読む → コピー先の要素へ書く」を展開する。`arrayDest` はローカルの配列変数なら要素へ直接 `Store`、static なら `LoadGlobalAddr` からの `StoreInd`、`*p` なら p を1回評価して先頭アドレスをコピー元の一時領域の下の一時スロットへ退避し、そこからの `StoreInd` を作る。let の初期化（`compileLetInit`）は、右辺が配列リテラルなら `compileArrayInit`、それ以外なら `compileArrayCopy` を使う。配列全体への代入（`SAssign`、`SAssignPlace` の `*p`）は常に `compileArrayCopy` で、右辺の配列リテラルは一時領域へ格納してから写す。`SAssignPlace` の `*p` は、右辺を先に評価するため `addressOf` を使わない
 - 比較の被演算子の型（`operandType`）は、片方が配列リテラルなら他方の型に合わせる（両方なら要素の型を単一化し、決まらなければ i64）。`inferMaybeType` の `Eq`・`Neq` も同じ判定を使う
 - `e.len()`（`MethodCall`）は、受け手が配列なら `Push N`、配列へのポインタなら式を評価して捨ててから `Push N`、スライスの変数なら長さのスロットを `Load`、それ以外のスライスの式なら評価して `INip`（2段目の先頭ポインタを捨てる）。受け手の型の検査は `methodRecvType`
 

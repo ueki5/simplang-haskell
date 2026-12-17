@@ -1621,10 +1621,10 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "fn main() -> usize {\nlet i: usize = 1;\n-i\n}" `shouldBe` Left "cannot apply unary minus to unsigned type usize"
     it "配列を値として使うとエラー" $ do
       compileSource "fn main() -> i64 {\nlet a = [1, 2];\na;\n0\n}" `shouldBe` Left "array cannot be used as a value: a"
-    it "配列変数で配列を初期化するとエラー" $
-      compileSource "fn main() -> i64 {\nlet a = [1, 2];\nlet b = a;\n0\n}" `shouldBe` Left "array must be initialized with an array literal"
-    it "配列全体への代入はエラー" $
-      compileSource "fn main() -> i64 {\nlet a = [1, 2];\na = [3, 4];\n0\n}" `shouldBe` Left "cannot assign to array a; assign to elements instead"
+    it "配列を配列でない値で初期化するとエラー" $
+      compileSource "fn main() -> i64 {\nlet a: [i64; 2] = 1;\n0\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found integer literal"
+    it "配列全体へ配列でない値を代入するとエラー" $
+      compileSource "fn main() -> i64 {\nlet a = [1, 2];\na = 3;\n0\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found integer literal"
     it "配列リテラルをlet初期化以外で使うとエラー" $
       compileSource "fn main() -> i64 {\n[1, 2][0]\n}" `shouldBe` Left "cannot index into a value of type [i64; 2]"
     it "配列でない値への添字はエラー" $
@@ -1755,9 +1755,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "fn f(p: &[i64; 2]) -> &[i64; 2] { p }\nfn main() -> i64 {\n0\n}" `shouldBe` Right ()
     it "*p（配列）を値として使うとエラー" $ do
       compileSource "fn main() -> i64 {\nlet a = [1, 2];\nlet p = &a;\n*p;\n0\n}" `shouldBe` Left "array cannot be used as a value: dereferenced array pointer"
-      compileSource "fn main() -> i64 {\nlet a = [1, 2];\nlet p = &a;\nlet b = *p;\n0\n}" `shouldBe` Left "array must be initialized with an array literal"
-    it "*p（配列）への代入はエラー" $
-      compileSource "fn main() -> i64 {\nlet a = [1, 2];\nlet p = &a;\n*p = [3, 4];\n0\n}" `shouldBe` Left "cannot assign to array; assign to elements instead"
+    it "*p（配列）へ配列でない値を代入するとエラー" $
+      compileSource "fn main() -> i64 {\nlet a = [1, 2];\nlet p = &a;\n*p = 3;\n0\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found integer literal"
     it "場所式でない左辺への代入はエラー" $
       compileSource "fn main() -> i64 {\n5 = 1;\n0\n}" `shouldBe` Left "invalid left-hand side of assignment"
     it "長さが異なる配列へのポインタは渡せない" $
@@ -2367,8 +2366,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "static T: [i64; 3] = [1, 2];\nfn main() {}" `shouldBe` Left "array length mismatch: expected 3, found 2"
     it "staticの配列を配列リテラル以外で初期化するとエラー" $
       compileSource "static T: [i64; 3] = 1;\nfn main() {}" `shouldBe` Left "array must be initialized with an array literal"
-    it "staticの配列全体への代入はエラー" $
-      compileSource "static T: [i64; 1] = [1];\nfn main() { T = 2; }" `shouldBe` Left "cannot assign to array T; assign to elements instead"
+    it "staticの配列全体へ配列でない値を代入するとエラー" $
+      compileSource "static T: [i64; 1] = [1];\nfn main() { T = 2; }" `shouldBe` Left "type mismatch: expected [i64; 1], found integer literal"
     it "staticの配列のリテラル添字はコンパイル時に範囲検査する" $
       compileSource "static T: [i64; 2] = [1, 2];\nfn main() -> i64 { T[2] }" `shouldBe` Left "index out of bounds: the length is 2 but the index is 2"
     it "const同士の重複はエラー" $
@@ -3975,6 +3974,90 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRun
         "fn main() -> i64 {\nlet a = [1, 2];\nif [1, 2] == *{ let t = [9, 9]; &a } { 1 } else { 0 }\n}"
         `shouldReturn` "1"
+
+  describe "配列のコピー（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        mainInstrs src = (\(_, _, instrs) -> instrs) <$> compileSource src
+        runMain src = mainInstrs src >>= run . filter (not . isLabel)
+        isLabel (Label _) = True
+        isLabel _ = False
+    it "let b = a; はローカルの要素ごとにLoadしてStoreする" $
+      mainInstrs "fn main() -> i64 {\nlet a = [1, 2];\nlet b = a;\nb[1]\n}"
+        `shouldBe` Right
+          [ Push 1,
+            Store W64 (-16),
+            Push 2,
+            Store W64 (-8),
+            Load W64 (-16),
+            Store W64 (-32),
+            Load W64 (-8),
+            Store W64 (-24),
+            LoadAddr (-32),
+            Push 1,
+            IBoundsCheck 2,
+            Push 8,
+            IMul W64,
+            IAdd W64,
+            LoadInd W64,
+            Label ".Lfn_end0"
+          ]
+    it "型注釈付きのletでコピーできる" $
+      runMain "fn main() -> i64 {\nlet a = [3, 4];\nlet b: [i64; 2] = a;\nb[0] + b[1]\n}" `shouldBe` Right 7
+    it "コピーした後に元を書き換えても写しは変わらない" $
+      runMain "fn main() -> i64 {\nlet a = [1, 2];\nlet b = a;\na[0] = 10;\nb[0]\n}" `shouldBe` Right 1
+    it "配列全体への代入" $
+      runMain "fn main() -> i64 {\nlet a = [1, 2];\nlet b = [5, 6];\na = b;\na[0] * 10 + a[1]\n}" `shouldBe` Right 56
+    it "配列リテラルの代入（要素の型は代入先に合わせる）" $
+      runMain "fn main() -> i32 {\nlet a: [i32; 2] = [1, 2];\na = [3, 4];\na[0] * 10 + a[1]\n}" `shouldBe` Right 34
+    it "右辺のリテラルが代入先を読んでも入れ替えになる" $
+      runMain "fn main() -> i64 {\nlet a = [1, 2, 3];\na = [a[2], a[1], a[0]];\na[0] * 100 + a[1] * 10 + a[2]\n}" `shouldBe` Right 321
+    it "自己代入" $
+      runMain "fn main() -> i64 {\nlet a = [1, 2];\na = a;\na[0] * 10 + a[1]\n}" `shouldBe` Right 12
+    it "u8・boolの要素" $ do
+      runMain "fn main() -> u8 {\nlet a: [u8; 2] = [1, 255];\nlet b = a;\nb[1]\n}" `shouldBe` Right 255
+      runMain "fn main() -> bool {\nlet a = [false, true];\nlet b = [true, false];\nb = a;\nb[1]\n}" `shouldBe` Right 1
+
+  describe "配列のコピー（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+    it "長さが違う配列のコピー" $ do
+      compileSource "fn main() {\nlet a = [1, 2];\nlet b: [i64; 3] = a;\n}" `shouldBe` Left "type mismatch: expected [i64; 3], found [i64; 2]"
+      compileSource "fn main() {\nlet a = [1, 2];\nlet b = [1, 2, 3];\nb = a;\n}" `shouldBe` Left "type mismatch: expected [i64; 3], found [i64; 2]"
+    it "要素型が違う配列のコピー" $ do
+      compileSource "fn main() {\nlet a = [1, 2];\nlet b: [i32; 2] = a;\n}" `shouldBe` Left "type mismatch: expected [i32; 2], found [i64; 2]"
+      compileSource "fn main() {\nlet a = [1, 2];\nlet p = &a;\nlet b = [1i32, 2];\nb = *p;\n}" `shouldBe` Left "type mismatch: expected [i32; 2], found [i64; 2]"
+    it "*pへ型の違う配列を代入" $
+      compileSource "fn main() {\nlet a = [1, 2];\nlet p = &a;\nlet b = [1, 2, 3];\n*p = b;\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found [i64; 3]"
+    it "配列でない値からのコピー" $
+      compileSource "fn main() {\nlet x = 1;\nlet a: [i64; 2] = x;\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found i64"
+    it "代入する配列リテラルの長さが違う" $
+      compileSource "fn main() {\nlet a = [1, 2];\na = [1, 2, 3];\n}" `shouldBe` Left "array length mismatch: expected 2, found 3"
+    it "代入する配列リテラルの要素型が違う" $
+      compileSource "fn main() {\nlet a: [i32; 2] = [1, 2];\na = [1i64, 2];\n}" `shouldBe` Left "type mismatch: expected i32, found i64"
+    it "配列を返すブロックからはコピーできない" $ do
+      compileSource "fn main() {\nlet a = [1, 2];\nlet b = { a };\n}" `shouldBe` Left "array cannot be used as a value: a"
+      compileSource "fn main() {\nlet a = [1, 2];\nlet b = [3, 4];\nb = { a };\n}" `shouldBe` Left "array cannot be used as a value: a"
+    it "配列の式文は従来どおりエラー" $
+      compileSource "fn main() {\nlet a = [1, 2];\na;\n}" `shouldBe` Left "array cannot be used as a value: a"
+    it "staticの初期値は従来どおり配列リテラルだけ" $
+      compileSource "static T: [i64; 2] = [1, 2];\nstatic U: [i64; 2] = T;\nfn main() {}" `shouldBe` Left "array must be initialized with an array literal"
+
+  describe "compile + codegen + gcc（配列のコピーの結合テスト）" $ do
+    it "ローカル・static・*pの間のコピー" $
+      compileSourceAndRun
+        "static T: [i64; 3] = [1, 2, 3];\nfn fill(p: &[i64; 3], q: &[i64; 3]) {\n*p = *q;\n}\nfn main() -> i64 {\nlet a = T;\nlet b: [i64; 3] = a;\na[0] = 10;\nb = [b[2], b[1], b[0]];\nlet c = [0; 3];\nfill(&c, &b);\nT = c;\na[0] + b[0] + c[2] + T[1]\n}"
+        `shouldReturn` "16"
+    it "let b = *p; と *p = リテラル" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet a = [1, 2];\nlet p = &a;\nlet b = *p;\n*p = [p[1], p[0]];\na[0] * 1000 + a[1] * 100 + b[0] * 10 + b[1]\n}"
+        `shouldReturn` "2112"
+    it "代入では右辺を先に評価し、*f()のfは1回だけ呼ばれる" $
+      compileSourceAndRun
+        "static A: [i64; 2] = [0, 0];\nstatic B: [i64; 2] = [0, 0];\nstatic LOG: i64 = 0;\nfn dst() -> &[i64; 2] {\nLOG = LOG * 10 + 1;\n&A\n}\nfn src() -> &[i64; 2] {\nLOG = LOG * 10 + 2;\n&B\n}\nfn main() -> i64 {\nB = [3, 4];\n*dst() = *src();\nLOG * 100 + A[0] * 10 + A[1]\n}"
+        `shouldReturn` "2134"
+    it "u8・u32・bool・ポインタの配列" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet r = 0;\nlet c: [u8; 3] = [1, 2, 255];\nlet d = c;\nif d == [1, 2, 255] { r = r + 1; }\nlet u: [u32; 2] = [4294967295, 0];\nlet v = [0u32; 2];\nv = u;\nif v == [4294967295, 0] { r = r + 10; }\nlet f = [true, false];\nlet g = f;\nif g == [true, false] { r = r + 100; }\nlet x = 1;\nlet y = 2;\nlet ps = [&x, &y];\nlet qs = ps;\n*qs[1] = 5;\nif y == 5 { r = r + 1000; }\nr\n}"
+        `shouldReturn` "1111"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String

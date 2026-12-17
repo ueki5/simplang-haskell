@@ -418,20 +418,18 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
     step (env, cursor, acc) (SAssign name expr) = do
       -- 変数の定義をチェック（外側スコープの変数への書き込みも許可）
       (loc, ty) <- lift (maybe (Left ("undeclared variable: " ++ name)) Right (lookupVar name env))
-      -- 配列全体への代入は不可（要素ごとに代入する）
-      case ty of
-        TArray _ _ -> failC ("cannot assign to array " ++ name ++ "; assign to elements instead")
-        _ -> pure ()
-      -- ストア先は場所によって切り替える（const はメモリを持たないため代入できない）
-      storeInstrs <- lift $ case loc of
-        LLocal off -> Right (storeLocal ty off)
-        LStatic sym -> Right [StoreGlobal (storageWidth ty) sym]
-        LConst _ -> Left ("cannot assign to constant: " ++ name)
+      -- コピー先・ストア先は場所によって切り替える（const はメモリを持たないため代入できない）
+      (dest, storeInstrs) <- case loc of
+        LLocal off -> pure (DestLocal off, storeLocal ty off)
+        LStatic sym -> pure (DestStatic sym, [StoreGlobal (storageWidth ty) sym])
+        LConst _ -> failC ("cannot assign to constant: " ++ name)
       lift (checkNoLocalStore fnSigs env name expr)
-      -- 式の表現から命令を抽出（既存の変数の型を期待型として渡す）
-      instrs <- compileExprTyped (at env cursor) ty expr
-      -- 変数とアドレスのマップはそのまま, 命令＋追加命令＋変数のストア
-      pure (env, cursor, acc ++ instrs ++ storeInstrs)
+      instrs <- case ty of
+        -- 配列全体への代入は要素ごとのコピー（右辺が先。docs/step046.md 1.1）
+        TArray _ _ -> compileArrayCopy (at env cursor) ty dest expr
+        -- 式の表現から命令を抽出（既存の変数の型を期待型として渡す）＋変数のストア
+        _ -> (++ storeInstrs) <$> compileExprTyped (at env cursor) ty expr
+      pure (env, cursor, acc ++ instrs)
     -- a[i] = ... / p[i] = ... / *p = ...（場所式のアドレスを計算し、その型を期待型として値をコンパイルしてから間接ストアする）
     step (env, cursor, acc) (SAssignPlace lhs expr) = do
       case lhs of
@@ -440,12 +438,22 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
           _ -> pure ()
         Deref _ -> pure ()
         _ -> failC "invalid left-hand side of assignment"
-      (ty, addrInstrs) <- addressOf (at env cursor) lhs
-      case ty of
-        TArray _ _ -> failC "cannot assign to array; assign to elements instead"
-        _ -> pure ()
-      instrs <- compileExprTyped (at env cursor) ty expr
-      pure (env, cursor, acc ++ addrInstrs ++ instrs ++ [StoreInd (storageWidth ty)])
+      -- 左辺が *p（p: &[T; N]）なら要素ごとのコピー。右辺を先に評価するため、addressOf で左辺を先に評価しない
+      arrayTarget <- case lhs of
+        Deref p -> do
+          pty <- lift (inferMaybeType fnSigs env p)
+          pure $ case pty of
+            Just (TPtr arrTy@(TArray _ _)) -> Just (arrTy, p)
+            _ -> Nothing
+        _ -> pure Nothing
+      case arrayTarget of
+        Just (arrTy, p) -> do
+          instrs <- compileArrayCopy (at env cursor) arrTy (DestDeref p) expr
+          pure (env, cursor, acc ++ instrs)
+        Nothing -> do
+          (ty, addrInstrs) <- addressOf (at env cursor) lhs
+          instrs <- compileExprTyped (at env cursor) ty expr
+          pure (env, cursor, acc ++ addrInstrs ++ instrs ++ [StoreInd (storageWidth ty)])
     -- { ... } / if ... / while ...（文の位置の with-block 式。値は () でなければならず、値を積まずにコンパイルする）
     step (env, cursor, acc) (SExprWithBlock e) = do
       instrs <- compileUnitExpr (at env cursor) e
@@ -499,7 +507,9 @@ compileUnitExpr ctx e = (++ [IPop]) <$> compileExprTyped ctx TUnit e
 compileLetInit :: Ctx -> Type -> Int -> Expr -> CompileM [Instr]
 compileLetInit _ (TArray (TSlice _) _) _ _ = failC "array of slices is not supported"
 compileLetInit _ (TArray TStr _) _ _ = failC "array of str is not supported"
-compileLetInit ctx (TArray elemTy len) off expr = compileArrayInit ctx elemTy len off expr
+compileLetInit ctx ty@(TArray elemTy len) off expr
+  | isArrayLiteral expr = compileArrayInit ctx elemTy len off expr
+  | otherwise = compileArrayCopy ctx ty (DestLocal off) expr
 compileLetInit ctx ty off expr = do
   instrs <- compileExprTyped ctx ty expr
   pure (instrs ++ storeLocal ty off)
@@ -1433,7 +1443,52 @@ arrayOperand ctx ty e = case e of
     cursor = ctxCursor ctx
     w = storageWidth ty
     size = widthBytes w
-    offsetBy i = if i == 0 then [] else [Push (i * size), IAdd W64]
+    offsetBy i = addOffset (i * size)
+
+-- 積まれたアドレスにバイト数 n を足す命令列（0 なら何もしない）
+addOffset :: Int -> [Instr]
+addOffset 0 = []
+addOffset n = [Push n, IAdd W64]
+
+-- 配列のコピー先（ローカルの配列変数・static の配列変数・*p）
+data ArrayDest = DestLocal Int | DestStatic String | DestDeref Expr
+
+-- 配列のコピー（let の初期化・配列全体への代入）。コピー元の型を検査し、右辺（コピー元）の準備、
+-- 左辺（コピー先）の準備の順に命令を並べ、要素ごとに読み出して書き込む命令列を展開する（docs/step046.md）。
+-- コピー元の準備は arrayOperand が担い、代入の右辺の配列リテラルは一時領域へ格納してから写す
+compileArrayCopy :: Ctx -> Type -> ArrayDest -> Expr -> CompileM [Instr]
+compileArrayCopy ctx ty dest src = do
+  -- 配列リテラルは格納するとき（compileArrayInit）にコピー先の型で検査する
+  unless (isArrayLiteral src) $ do
+    srcTy <- lift (inferMaybeType (ctxSigs ctx) (ctxEnv ctx) src)
+    case srcTy of
+      Just t | t == ty -> pure ()
+      Just t -> failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName t)
+      Nothing -> failC ("type mismatch: expected " ++ typeName ty ++ ", found integer literal")
+  (setupSrc, readSrc, cursorSrc) <- arrayOperand ctx ty src
+  -- コピー先の一時スロットは、コピー元の一時領域の下に取る
+  (setupDst, writeDst) <- arrayDest ctx {ctxCursor = cursorSrc} ty dest
+  pure (setupSrc ++ setupDst ++ concat [writeDst i (readSrc i) | i <- [0 .. arrayLen - 1]])
+  where
+    arrayLen = case ty of
+      TArray _ n -> n
+      _ -> 0
+
+-- 配列のコピー先の (準備の命令列, 要素 i へ値（要素を積む命令列）を書き込む命令列を作る関数) を返す。
+--   ローカルの配列変数 → 要素へ直接 Store
+--   static の配列変数  → LoadGlobalAddr からのオフセットへ StoreInd
+--   *p                 → p を1回だけ評価して先頭アドレスを一時スロットへ退避し、要素ごとにそこから StoreInd
+arrayDest :: Ctx -> Type -> ArrayDest -> CompileM ([Instr], Int -> [Instr] -> [Instr])
+arrayDest ctx ty dest = case dest of
+  DestLocal off -> pure ([], \i v -> v ++ [Store w (off + i * size)])
+  DestStatic sym -> pure ([], \i v -> LoadGlobalAddr sym : addOffset (i * size) ++ v ++ [StoreInd w])
+  DestDeref p -> do
+    let slot = ctxCursor ctx - 8
+    instrs <- compileExprTyped ctx {ctxCursor = slot} (TPtr ty) p
+    pure (instrs ++ [Store W64 slot], \i v -> Load W64 slot : addOffset (i * size) ++ v ++ [StoreInd w])
+  where
+    w = storageWidth ty
+    size = widthBytes w
 
 -- 添字アクセスの基底の長さ。配列（へのポインタ）は型の要素数、スライスは操作スタック上の長さのスロット
 data BaseLen = StaticLen Int | DynLen
