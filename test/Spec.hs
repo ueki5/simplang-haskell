@@ -1621,7 +1621,6 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "fn main() -> usize {\nlet i: usize = 1;\n-i\n}" `shouldBe` Left "cannot apply unary minus to unsigned type usize"
     it "配列を値として使うとエラー" $ do
       compileSource "fn main() -> i64 {\nlet a = [1, 2];\na;\n0\n}" `shouldBe` Left "array cannot be used as a value: a"
-      compileSource "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 2];\na == b\n}" `shouldBe` Left "array cannot be used as a value: a"
     it "配列変数で配列を初期化するとエラー" $
       compileSource "fn main() -> i64 {\nlet a = [1, 2];\nlet b = a;\n0\n}" `shouldBe` Left "array must be initialized with an array literal"
     it "配列全体への代入はエラー" $
@@ -3848,6 +3847,134 @@ main = (setUtf8Encoding >>) . hspec $ do
       $ \dir -> do
         build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
         readProcess (dir </> "prog") [] "" `shouldReturn` "lib\n"
+
+  describe "配列の比較（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        mainInstrs src = (\(_, _, instrs) -> instrs) <$> compileSource src
+        runMain src = mainInstrs src >>= run . filter (not . isLabel)
+        isLabel (Label _) = True
+        isLabel _ = False
+    it "ローカルの配列どうしは要素ごとにICmpNeしてIAddで足し、0と比べる" $
+      mainInstrs "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 3];\na == b\n}"
+        `shouldBe` Right
+          [ Push 1,
+            Store W64 (-16),
+            Push 2,
+            Store W64 (-8),
+            Push 1,
+            Store W64 (-32),
+            Push 3,
+            Store W64 (-24),
+            Load W64 (-16),
+            Load W64 (-32),
+            ICmpNe,
+            Load W64 (-8),
+            Load W64 (-24),
+            ICmpNe,
+            IAdd W64,
+            Push 0,
+            ICmpEq,
+            Label ".Lfn_end0"
+          ]
+    it "!= は最後にICmpNeで0と比べる" $
+      fmap (drop 15) (mainInstrs "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 3];\na != b\n}")
+        `shouldBe` Right [Push 0, ICmpNe, Label ".Lfn_end0"]
+    it "*eは1回だけ評価し、先頭アドレスを一時スロットに置く" $
+      mainInstrs "fn main() -> bool {\nlet a: [i32; 2] = [1, 2];\nlet p = &a;\n*p == a\n}"
+        `shouldBe` Right
+          [ Push 1,
+            Store W32 (-8),
+            Push 2,
+            Store W32 (-4),
+            LoadAddr (-8),
+            Store W64 (-16),
+            Load W64 (-16),
+            Store W64 (-24),
+            Load W64 (-24),
+            LoadInd W32,
+            Load W32 (-8),
+            ICmpNe,
+            Load W64 (-24),
+            Push 4,
+            IAdd W64,
+            LoadInd W32,
+            Load W32 (-4),
+            ICmpNe,
+            IAdd W64,
+            Push 0,
+            ICmpEq,
+            Label ".Lfn_end0"
+          ]
+    it "配列リテラルはcursorの下の一時領域に格納し、右辺はその下に置く" $
+      mainInstrs "fn main() -> bool {\n[1u8, 2] == [1, 2]\n}"
+        `shouldBe` Right
+          [ Push 1,
+            Store W8 (-2),
+            Push 2,
+            Store W8 (-1),
+            Push 1,
+            Store W8 (-4),
+            Push 2,
+            Store W8 (-3),
+            Load W8 (-2),
+            Load W8 (-4),
+            ICmpNe,
+            Load W8 (-1),
+            Load W8 (-3),
+            ICmpNe,
+            IAdd W64,
+            Push 0,
+            ICmpEq,
+            Label ".Lfn_end0"
+          ]
+    it "VMで実行した結果" $ do
+      runMain "fn main() -> bool {\nlet a = [1, 2, 3];\nlet b = [1, 2, 3];\na == b\n}" `shouldBe` Right 1
+      runMain "fn main() -> bool {\nlet a = [1, 2, 3];\nlet b = [1, 0, 3];\na == b\n}" `shouldBe` Right 0
+      runMain "fn main() -> bool {\nlet a = [1, 2, 3];\nlet b = [9, 2, 9];\na != b\n}" `shouldBe` Right 1
+      runMain "fn main() -> bool {\nlet a = [7; 3];\nlet p = &a;\n*p == [7, 7, 7]\n}" `shouldBe` Right 1
+      runMain "fn main() -> bool {\nlet b: [u32; 2] = [4294967295, 1];\nb == [4294967295, 1]\n}" `shouldBe` Right 1
+    it "配列リテラルの要素の型は他方に合わせる（型注釈の無いletの推論でも）" $ do
+      runMain "fn main() -> bool {\nlet b: [i32; 2] = [5, 6];\nlet x = b == [5, 6];\nx\n}" `shouldBe` Right 1
+      runMain "fn main() -> bool {\n[5, 6] != [5i32, 7]\n}" `shouldBe` Right 1
+
+  describe "配列の比較（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+    it "長さが違う配列どうし" $
+      compileSource "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 2, 3];\na == b\n}" `shouldBe` Left "type mismatch: [i64; 2] and [i64; 3]"
+    it "要素型が違う配列どうし" $
+      compileSource "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1i32, 2];\na == b\n}" `shouldBe` Left "type mismatch: [i64; 2] and [i32; 2]"
+    it "配列とリテラルの長さが違う" $
+      compileSource "fn main() -> bool {\nlet a = [1, 2];\na == [1, 2, 3]\n}" `shouldBe` Left "array length mismatch: expected 2, found 3"
+    it "配列とリテラルの要素型が違う" $
+      compileSource "fn main() -> bool {\nlet a: [i32; 2] = [1, 2];\na == [1i64, 2]\n}" `shouldBe` Left "type mismatch: expected i32, found i64"
+    it "配列と配列でない値" $ do
+      compileSource "fn main() -> bool {\nlet a = [1, 2];\nlet x = 1;\na == x\n}" `shouldBe` Left "type mismatch: [i64; 2] and i64"
+      compileSource "fn main() -> bool {\nlet x = 1;\nx == [1, 2]\n}" `shouldBe` Left "type mismatch: i64 and [i64; 2]"
+    it "大小比較はエラー" $ do
+      compileSource "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 2];\na < b\n}" `shouldBe` Left "arrays can only be compared with == and !="
+      compileSource "fn main() -> bool {\nlet a = [1, 2];\na >= [1, 2]\n}" `shouldBe` Left "arrays can only be compared with == and !="
+    it "配列を返すブロックはオペランドにできない" $
+      compileSource "fn main() -> bool {\nlet a = [1, 2];\na == { a }\n}" `shouldBe` Left "array cannot be used as a value: a"
+    it "&[T; N]どうしはアドレスの比較のまま（型が違えばエラー）" $
+      compileSource "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 2, 3];\n&a == &b\n}" `shouldBe` Left "type mismatch: &[i64; 2] and &[i64; 3]"
+
+  describe "compile + codegen + gcc（配列の比較の結合テスト）" $ do
+    it "ローカル・static・*p・リテラルの比較" $
+      compileSourceAndRun
+        "static T: [i64; 3] = [1, 2, 3];\nfn same(p: &[i64; 3], q: &[i64; 3]) -> bool { *p == *q }\nfn main() -> i64 {\nlet a = [1, 2, 3];\nlet r = 0;\nif a == T { r = r + 1; }\nif same(&a, &T) { r = r + 10; }\nif a != [1, 2, 4] { r = r + 100; }\nif T == [0; 3] { r = r + 1000; }\nr\n}"
+        `shouldReturn` "111"
+    it "*f()のfは1回だけ呼ばれる" $
+      compileSourceAndRun
+        "static T: [i64; 3] = [1, 2, 3];\nstatic COUNT: i64 = 0;\nfn get() -> &[i64; 3] {\nCOUNT = COUNT + 1;\n&T\n}\nfn main() -> i64 {\nlet a = [1, 2, 3];\nlet eq = *get() == a;\nif eq { COUNT } else { 0 - COUNT }\n}"
+        `shouldReturn` "1"
+    it "u8・bool・u32・ポインタの配列" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet r = 0;\nlet c: [u8; 3] = [1, 2, 255];\nif c == [1, 2, 255] { r = r + 1; }\nlet f = [true, false];\nif f != [true, true] { r = r + 10; }\nlet u: [u32; 2] = [4294967295, 0];\nif u == [4294967295, 0] { r = r + 100; }\nlet x = 1;\nlet y = 2;\nlet ps = [&x, &y];\nif ps == [&x, &y] { r = r + 1000; }\nif ps != [&y, &x] { r = r + 10000; }\nr\n}"
+        `shouldReturn` "11111"
+    it "右辺の評価（ブロックの変数）は左辺の一時領域を壊さない" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet a = [1, 2];\nif [1, 2] == *{ let t = [9, 9]; &a } { 1 } else { 0 }\n}"
+        `shouldReturn` "1"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String

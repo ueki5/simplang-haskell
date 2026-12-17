@@ -671,8 +671,9 @@ inferMaybeType fnSigs env expr = do
     go (Div a b) = combine a b
     -- Eq/Neq は被演算子同士の型を単一化するが、ノード自体の型は常に TBool
     -- （算術演算と異なり、被演算子の型と結果の型が一致しない）
-    go (Eq a b) = combine a b >> Right (Just TBool)
-    go (Neq a b) = combine a b >> Right (Just TBool)
+    -- 配列リテラルとの比較では、リテラルの要素の型を他方に合わせるため operandType で検査する
+    go (Eq a b) = operandType fnSigs env a b >> Right (Just TBool)
+    go (Neq a b) = operandType fnSigs env a b >> Right (Just TBool)
     go (Lt a b) = combine a b >> Right (Just TBool)
     go (Le a b) = combine a b >> Right (Just TBool)
     go (Gt a b) = combine a b >> Right (Just TBool)
@@ -781,12 +782,46 @@ checkNotSlicePointee _ = Right ()
 inferType :: FnSigs -> Env -> Expr -> Either String Type
 inferType fnSigs env expr = maybe (TyInt Signed W64) id <$> inferMaybeType fnSigs env expr
 
--- Eq/Neq の被演算子同士の共通の型を決定する（外側の expected とは独立に推論する）
+-- 比較演算の被演算子同士の共通の型を決定する（外側の expected とは独立に推論する）。
+-- 片方が配列リテラルなら、リテラルの要素の型は他方の型に合わせる（無型の配列リテラルを [i64; N] と推論しないため）。
+-- 両方が配列リテラルなら要素の型を単一化し、長さは左辺のものとする（右辺の長さは格納するときに検査する）
 operandType :: FnSigs -> Env -> Expr -> Expr -> Either String Type
-operandType fnSigs env a b = do
-  ta <- inferMaybeType fnSigs env a
-  tb <- inferMaybeType fnSigs env b
-  maybe (TyInt Signed W64) id <$> unifyMaybeType ta tb
+operandType fnSigs env a b = case (isArrayLiteral a, isArrayLiteral b) of
+  (True, False) -> do
+    tb <- inferType fnSigs env b
+    case tb of
+      TArray _ _ -> Right tb
+      _ -> inferType fnSigs env a >>= \ta -> mismatch ta tb
+  (False, True) -> do
+    ta <- inferType fnSigs env a
+    case ta of
+      TArray _ _ -> Right ta
+      _ -> inferType fnSigs env b >>= \tb -> mismatch ta tb
+  (True, True) -> do
+    ea <- literalElemType a
+    eb <- literalElemType b
+    elemTy <- unifyMaybeType ea eb
+    n <- literalLen a
+    Right (TArray (maybe (TyInt Signed W64) id elemTy) n)
+  (False, False) -> do
+    ta <- inferMaybeType fnSigs env a
+    tb <- inferMaybeType fnSigs env b
+    maybe (TyInt Signed W64) id <$> unifyMaybeType ta tb
+  where
+    mismatch ta tb = Left ("type mismatch: " ++ typeName ta ++ " and " ++ typeName tb)
+    -- 配列リテラルの要素の型（要素が無型リテラルだけなら Nothing）
+    literalElemType (ArrayLit es) = foldM (\acc e -> inferMaybeType fnSigs env e >>= unifyMaybeType acc) Nothing es
+    literalElemType (ArrayRepeat e _) = inferMaybeType fnSigs env e
+    literalElemType _ = Right Nothing
+    literalLen (ArrayLit es) = Right (length es)
+    literalLen (ArrayRepeat _ lenExpr) = evalArrayLen env lenExpr
+    literalLen _ = Right 0
+
+-- 配列リテラル（[e, ...] / [e; N]）か
+isArrayLiteral :: Expr -> Bool
+isArrayLiteral (ArrayLit _) = True
+isArrayLiteral (ArrayRepeat _ _) = True
+isArrayLiteral _ = False
 
 -- lvalue（&の対象・代入の左辺になれる式）の参照先の型を返す（addressOf の型だけを求める版。型推論で使う）。
 -- 添字の範囲など、命令列を作るときの検査は addressOf 側で行う
@@ -1346,10 +1381,59 @@ compileCompare ctx expected l r allowBool cmp
         -- Rust のスライスの比較は要素どうしの比較になるため、先頭ポインタの比較と混同しないよう禁止する
         TSlice _ -> failC "cannot compare slices"
         TStr -> failC "cannot compare strings"
+        -- 配列は要素ごとに比べる（== と != だけ。Rust の辞書式の大小比較は扱わない）
+        TArray _ _
+          | not allowBool -> failC "arrays can only be compared with == and !="
+          | otherwise -> compileArrayCompare ctx opTy l r (cmp opTy)
         _ -> do
           li <- compileExprTyped ctx opTy l
           ri <- compileExprTyped ctx opTy r
           pure (li ++ ri ++ [cmp opTy])
+
+-- 配列どうしの比較（== / !=）。左辺・右辺の準備（*e の評価・配列リテラルの格納）の後に、要素ごとに
+-- 両辺の要素を読んで ICmpNe し、IAdd で足し合わせる（異なる要素の個数になる）。最後に 0 と比べる（finalCmp）。
+-- 要素の読み出しに副作用は無いので、短絡しない展開でも結果は同じ（docs/step045.md 1.1）
+compileArrayCompare :: Ctx -> Type -> Expr -> Expr -> Instr -> CompileM [Instr]
+compileArrayCompare ctx arrTy l r finalCmp = do
+  (setupL, readL, cursorL) <- arrayOperand ctx arrTy l
+  -- 右辺は左辺の一時領域の下でコンパイルし、左辺の一時領域を壊さない
+  (setupR, readR, _) <- arrayOperand ctx {ctxCursor = cursorL} arrTy r
+  let compareAt i = readL i ++ readR i ++ [ICmpNe] ++ [IAdd W64 | i > 0]
+  pure (setupL ++ setupR ++ concatMap compareAt [0 .. arrayLen - 1] ++ [Push 0, finalCmp])
+  where
+    arrayLen = case arrTy of
+      TArray _ n -> n
+      _ -> 0
+
+-- 配列の比較のオペランドの (準備の命令列, 要素 i を積む命令列, 後に使う cursor) を返す。
+--   a  （配列型の変数）  → 準備なし。ローカルは要素へ直接 Load、static は LoadGlobalAddr からの LoadInd
+--   *e （e: &[T; N]）     → e を1回だけ評価して先頭アドレスを一時スロットへ退避し、要素ごとにそこから LoadInd
+--   [..]（配列リテラル）  → cursor の下の一時領域へ格納し、ローカルの配列変数と同じく読む
+-- それ以外（ブロック・if など）は compileExprTyped に渡し、従来のエラーにする
+arrayOperand :: Ctx -> Type -> Expr -> CompileM ([Instr], Int -> [Instr], Int)
+arrayOperand ctx ty e = case e of
+  Var name
+    | Just (LLocal off, varTy) <- lookupVar name (ctxEnv ctx),
+      varTy == ty ->
+        pure ([], \i -> [Load w (off + i * size)], cursor)
+    | Just (LStatic sym, varTy) <- lookupVar name (ctxEnv ctx),
+      varTy == ty ->
+        pure ([], \i -> LoadGlobalAddr sym : offsetBy i ++ [LoadInd w], cursor)
+  Deref p -> do
+    let slot = cursor - 8
+    instrs <- compileExprTyped ctx {ctxCursor = slot} (TPtr ty) p
+    pure (instrs ++ [Store W64 slot], \i -> Load W64 slot : offsetBy i ++ [LoadInd w], slot)
+  _
+    | isArrayLiteral e -> do
+        let off = cursor - stackBytes ty
+        instrs <- compileLetInit ctx {ctxCursor = off} ty off e
+        pure (instrs, \i -> [Load w (off + i * size)], off)
+  _ -> compileExprTyped ctx ty e >> failC ("array cannot be used as a value: " ++ show e)
+  where
+    cursor = ctxCursor ctx
+    w = storageWidth ty
+    size = widthBytes w
+    offsetBy i = if i == 0 then [] else [Push (i * size), IAdd W64]
 
 -- 添字アクセスの基底の長さ。配列（へのポインタ）は型の要素数、スライスは操作スタック上の長さのスロット
 data BaseLen = StaticLen Int | DynLen
