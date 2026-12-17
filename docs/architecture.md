@@ -148,6 +148,8 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 添字の基底は `arrayBase` が解決する：配列変数なら `LoadAddr`（static の配列なら `LoadGlobalAddr`）、`&[T; N]` 型の式（`p[i]` の自動参照外し、`(*p)[i]`）ならその値を先頭アドレスとする。`N` は型から得られる
 - 要素アドレスは `indexAddr` が `基底 + 添字（期待型 usize）+ IBoundsCheck N + Push size; IMul W64; IAdd W64` で計算する。添字がリテラルならコンパイル時にも範囲を検査する
 - `arrayBase` は長さを `BaseLen`（`StaticLen N` / `DynLen`）で返す。スライスの基底は (先頭ポインタ, 長さ) の2スロットを積み、`indexAddr` は `IBoundsCheckDyn`（積まれた長さと添字を比べ、添字だけを積み直す）で検査する
+- 配列どうしの `==`・`!=`（`compileArrayCompare`）は、要素ごとに両辺の要素を読んで `ICmpNe` し、`IAdd W64` で足し合わせ、最後に `Push 0; ICmpEq`（`!=` は `ICmpNe`）で bool にする（分岐なしの展開）。両辺の準備と要素の読み出しは `arrayOperand` が作る：配列変数は要素へ直接（ローカルは `Load`、static は `LoadGlobalAddr` からの `LoadInd`）、`*e` は e を1回評価して先頭アドレスを cursor の下の一時スロットへ退避し、配列リテラルは cursor の下の一時領域へ格納する。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
+- 比較の被演算子の型（`operandType`）は、片方が配列リテラルなら他方の型に合わせる（両方なら要素の型を単一化し、決まらなければ i64）。`inferMaybeType` の `Eq`・`Neq` も同じ判定を使う
 - `e.len()`（`MethodCall`）は、受け手が配列なら `Push N`、配列へのポインタなら式を評価して捨ててから `Push N`、スライスの変数なら長さのスロットを `Load`、それ以外のスライスの式なら評価して `INip`（2段目の先頭ポインタを捨てる）。受け手の型の検査は `methodRecvType`
 
 ### 5.7 複数スロットの値とスライス
