@@ -62,3 +62,4 @@
 | [step043](step043.md) | u8 型 |
 | [step044](step044.md) | 文字列リテラルと &str |
 | [step045](step045.md) | 配列の比較（`==`・`!=`） |
+| [step046](step046.md) | 配列のコピー（`let b = a;`・`a = b;`・`*p = *q;`） |
