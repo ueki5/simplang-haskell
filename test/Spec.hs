@@ -3952,8 +3952,8 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "大小比較はエラー" $ do
       compileSource "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 2];\na < b\n}" `shouldBe` Left "arrays can only be compared with == and !="
       compileSource "fn main() -> bool {\nlet a = [1, 2];\na >= [1, 2]\n}" `shouldBe` Left "arrays can only be compared with == and !="
-    it "配列を返すブロックはオペランドにできない" $
-      compileSource "fn main() -> bool {\nlet a = [1, 2];\na == { a }\n}" `shouldBe` Left "array cannot be used as a value: a"
+    it "ブロックの中の配列リテラルの要素の型は他方に合わせない（step048 のスコープ外）" $
+      compileSource "fn main() -> bool {\nlet b: [i32; 2] = [5, 6];\nb == { [5, 6] }\n}" `shouldBe` Left "type mismatch: [i32; 2] and [i64; 2]"
     it "&[T; N]どうしはアドレスの比較のまま（型が違えばエラー）" $
       compileSource "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 2, 3];\n&a == &b\n}" `shouldBe` Left "type mismatch: &[i64; 2] and &[i64; 3]"
 
@@ -4033,9 +4033,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "fn main() {\nlet a = [1, 2];\na = [1, 2, 3];\n}" `shouldBe` Left "array length mismatch: expected 2, found 3"
     it "代入する配列リテラルの要素型が違う" $
       compileSource "fn main() {\nlet a: [i32; 2] = [1, 2];\na = [1i64, 2];\n}" `shouldBe` Left "type mismatch: expected i32, found i64"
-    it "配列を返すブロックからはコピーできない" $ do
-      compileSource "fn main() {\nlet a = [1, 2];\nlet b = { a };\n}" `shouldBe` Left "array cannot be used as a value: a"
-      compileSource "fn main() {\nlet a = [1, 2];\nlet b = [3, 4];\nb = { a };\n}" `shouldBe` Left "array cannot be used as a value: a"
+    it "配列を返すブロックの末尾式の型が違う" $
+      compileSource "fn main() {\nlet a = [1, 2];\nlet b = [3, 4, 5];\nb = { a };\n}" `shouldBe` Left "type mismatch: expected [i64; 3], found [i64; 2]"
     it "配列の式文は従来どおりエラー" $
       compileSource "fn main() {\nlet a = [1, 2];\na;\n}" `shouldBe` Left "array cannot be used as a value: a"
     it "staticの初期値は従来どおり配列リテラルだけ" $
@@ -4126,6 +4125,69 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRun
         "fn main() -> i64 {\nlet c: [u8; 2] = [0, 0];\nc[1] = 255;\nlet u: [u32; 1] = [0];\nu[0] = 4294967295;\nlet b = [false];\nb[0] = true;\nlet x: i32 = 0;\nlet p = &x;\n*p = 0 - 3;\nif b[0] { (c[1] as i64) + (u[0] as i64) + (x as i64) } else { 0 }\n}"
         `shouldReturn` "4294967547"
+
+  describe "配列を返すブロック・if（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        mainInstrs src = (\(_, _, instrs) -> instrs) <$> compileSource src
+        runMain src = mainInstrs src >>= run . filter (not . isLabel)
+        isLabel (Label _) = True
+        isLabel _ = False
+    it "letの初期化ではブロックの末尾式を変数の領域へ直接書き込む（ブロックの変数はその下）" $
+      mainInstrs "fn main() {\nlet b: [i64; 2] = { let x = 1; [x, 2] };\n}"
+        `shouldBe` Right [Push 1, Store W64 (-24), Load W64 (-24), Store W64 (-16), Push 2, Store W64 (-8), Push 0, Label ".Lfn_end0"]
+    it "配列変数を末尾式にするブロック" $
+      runMain "fn main() -> i64 {\nlet a = [1, 2];\nlet b = { a };\nb[0] * 10 + b[1]\n}" `shouldBe` Right 12
+    it "末尾式の配列リテラルの要素の型はコピー先に合わせる" $
+      runMain "fn main() -> i32 {\nlet b: [i32; 2] = { let x: i32 = 5; [x, x + 1] };\nb[1]\n}" `shouldBe` Right 6
+    it "ネストしたブロック" $
+      runMain "fn main() -> i64 {\nlet a = [1, 2];\nlet b = { let t = 3; { [a[1], t] } };\nb[0] * 10 + b[1]\n}" `shouldBe` Right 23
+    it "代入ではブロックの値を作り終えてから写す（入れ替えになる）" $
+      runMain "fn main() -> i64 {\nlet a = [1, 2];\na = { [a[1], a[0]] };\na[0] * 10 + a[1]\n}" `shouldBe` Right 21
+    it "ブロックの中で代入先を書き換えても、ブロックの値で上書きされる" $
+      runMain "fn main() -> i64 {\nlet a = [1, 2];\nlet b = [7, 8];\na = { a[0] = 5; b };\na[0] * 10 + a[1]\n}" `shouldBe` Right 78
+    it "ブロックを比較のオペランドにする" $
+      runMain "fn main() -> bool {\nlet a = [1, 2];\na == { let b = [1, 2]; b }\n}" `shouldBe` Right 1
+
+  describe "配列を返すブロック・if（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+    it "末尾式の型が違う" $
+      compileSource "fn main() {\nlet a = [1, 2];\nlet b: [i64; 3] = { a };\n}" `shouldBe` Left "type mismatch: expected [i64; 3], found [i64; 2]"
+    it "分岐の配列リテラルの長さ・要素型が違う" $ do
+      compileSource "fn main() {\nlet a = [1, 2];\nlet c = true;\nlet b: [i64; 2] = if c { a } else { [1, 2, 3] };\n}" `shouldBe` Left "array length mismatch: expected 2, found 3"
+      compileSource "fn main() {\nlet c = true;\nlet b: [i32; 2] = if c { [1i64, 2] } else { [1, 2] };\n}" `shouldBe` Left "type mismatch: expected i32, found i64"
+    it "分岐の末尾式が配列でない" $
+      compileSource "fn main() {\nlet a = [1, 2];\nlet c = true;\na = if c { a } else { 5 };\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found integer literal"
+    it "elseの無いifはコピー元にできない" $ do
+      compileSource "fn main() {\nlet a = [1, 2];\nlet c = true;\nlet b: [i64; 2] = if c { a };\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found ()"
+      compileSource "fn main() {\nlet a = [1, 2];\nlet c = true;\nlet b = if c { a };\n}" `shouldBe` Left "type mismatch: [i64; 2] and ()"
+    it "型注釈の無いletで分岐の配列リテラルの要素型は単一化しない（スコープ外）" $
+      compileSource "fn main() {\nlet c = true;\nlet b = if c { [1i32, 2] } else { [3, 4] };\n}" `shouldBe` Left "type mismatch: [i32; 2] and [i64; 2]"
+
+  describe "compile + codegen + gcc（配列を返すブロック・ifの結合テスト）" $ do
+    it "分岐で配列を選び、代入・比較にも使う" $
+      compileSourceAndRun
+        "static T: [i64; 3] = [1, 2, 3];\nfn main() -> i64 {\nlet c = true;\nlet a = if c { T } else { [0; 3] };\nlet b: [i32; 2] = {\nlet x: i32 = 5;\n[x, x + 1]\n};\na = if a[0] == 1 { [a[2], a[1], a[0]] } else { a };\nlet same = a == { [3, 2, 1] };\nif same { a[0] * 10 + (b[1] as i64) } else { 0 }\n}"
+        `shouldReturn` "36"
+    it "else ifの各分岐とネストしたif" $
+      compileSourceAndRun
+        "fn pick(n: i64) -> i64 {\nlet a = if n == 0 { [1, 1] } else if n == 1 { if true { [2, 2] } else { [0, 0] } } else { let t = [n, n]; t };\na[0] + a[1]\n}\nfn main() -> i64 {\npick(0) * 100 + pick(1) * 10 + pick(4)\n}"
+        `shouldReturn` "248"
+    it "*p への代入と、static への代入" $
+      compileSourceAndRun
+        "static S: [i64; 2] = [0, 0];\nfn set(p: &[i64; 2], c: bool) {\n*p = if c { [1, 2] } else { *p };\n}\nfn main() -> i64 {\nlet a = [9, 9];\nset(&a, true);\nlet b = [7, 7];\nset(&b, false);\nS = { let t = [a[1], b[0]]; t };\na[0] * 1000 + a[1] * 100 + b[0] * 10 + S[1] - S[0]\n}"
+        `shouldReturn` "1275"
+    it "*p への代入の p はブロックの外側で評価する" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet a = [0, 0];\nlet b = [0, 0];\nlet p = &a;\n*p = { let p = &b; [5, 6] };\na[0] * 10 + a[1] + b[0] + b[1]\n}"
+        `shouldReturn` "56"
+    it "ブロックの中からbreak・returnで抜ける" $
+      compileSourceAndRun
+        "fn f(n: i64) -> i64 {\nlet a = { if n < 0 { return 0 - 1; } [n, n] };\na[0] + a[1]\n}\nfn main() -> i64 {\nlet i = 0;\nlet s = 0;\nwhile true {\nlet b = { if i == 3 { break; } [i, 1] };\ns = s + b[0] + b[1];\ni = i + 1;\n}\ns * 100 + f(2) * 10 + f(0 - 5)\n}"
+        `shouldReturn` "639"
+    it "u8・bool・ポインタの配列" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet c = true;\nlet r = 0;\nlet u: [u8; 2] = if c { [255, 1] } else { [0, 0] };\nif u == [255, 1] { r = r + 1; }\nlet f = { [true, false] };\nif f[0] { r = r + 10; }\nlet x = 1;\nlet y = 2;\nlet ps = if c { [&x, &y] } else { [&y, &x] };\nif *ps[1] == 2 { r = r + 100; }\nr\n}"
+        `shouldReturn` "111"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
