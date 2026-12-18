@@ -3952,8 +3952,8 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "大小比較はエラー" $ do
       compileSource "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 2];\na < b\n}" `shouldBe` Left "arrays can only be compared with == and !="
       compileSource "fn main() -> bool {\nlet a = [1, 2];\na >= [1, 2]\n}" `shouldBe` Left "arrays can only be compared with == and !="
-    it "ブロックの中の配列リテラルの要素の型は他方に合わせない（step048 のスコープ外）" $
-      compileSource "fn main() -> bool {\nlet b: [i32; 2] = [5, 6];\nb == { [5, 6] }\n}" `shouldBe` Left "type mismatch: [i32; 2] and [i64; 2]"
+    it "ブロックの中の配列リテラルの長さが違う" $
+      compileSource "fn main() -> bool {\nlet b: [i32; 2] = [5, 6];\nb == { [5, 6, 7] }\n}" `shouldBe` Left "type mismatch: [i32; 2] and [i64; 3]"
     it "&[T; N]どうしはアドレスの比較のまま（型が違えばエラー）" $
       compileSource "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 2, 3];\n&a == &b\n}" `shouldBe` Left "type mismatch: &[i64; 2] and &[i64; 3]"
 
@@ -4160,8 +4160,8 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "elseの無いifはコピー元にできない" $ do
       compileSource "fn main() {\nlet a = [1, 2];\nlet c = true;\nlet b: [i64; 2] = if c { a };\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found ()"
       compileSource "fn main() {\nlet a = [1, 2];\nlet c = true;\nlet b = if c { a };\n}" `shouldBe` Left "type mismatch: [i64; 2] and ()"
-    it "型注釈の無いletで分岐の配列リテラルの要素型は単一化しない（スコープ外）" $
-      compileSource "fn main() {\nlet c = true;\nlet b = if c { [1i32, 2] } else { [3, 4] };\n}" `shouldBe` Left "type mismatch: [i32; 2] and [i64; 2]"
+    it "型注釈の無いletで分岐の配列の長さが違う" $
+      compileSource "fn main() {\nlet c = true;\nlet b = if c { [1i32, 2] } else { [3, 4, 5] };\n}" `shouldBe` Left "type mismatch: [i32; 2] and [i64; 3]"
 
   describe "compile + codegen + gcc（配列を返すブロック・ifの結合テスト）" $ do
     it "分岐で配列を選び、代入・比較にも使う" $
@@ -4188,6 +4188,47 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRun
         "fn main() -> i64 {\nlet c = true;\nlet r = 0;\nlet u: [u8; 2] = if c { [255, 1] } else { [0, 0] };\nif u == [255, 1] { r = r + 1; }\nlet f = { [true, false] };\nif f[0] { r = r + 10; }\nlet x = 1;\nlet y = 2;\nlet ps = if c { [&x, &y] } else { [&y, &x] };\nif *ps[1] == 2 { r = r + 100; }\nr\n}"
         `shouldReturn` "111"
+
+  describe "型の決まらない配列リテラルの型推論（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        mainInstrs src = (\(_, _, instrs) -> instrs) <$> compileSource src
+        stores = filter isStore
+        isStore (Store _ _) = True
+        isStore _ = False
+    it "分岐の配列リテラルの要素は、他の分岐の型（i32）で格納する" $
+      stores <$> mainInstrs "fn main() {\nlet c = true;\nlet x = if c { [1i32, 2] } else { [3, 4] };\n}"
+        `shouldBe` Right [Store W32 (-4), Store W32 (-12), Store W32 (-8), Store W32 (-12), Store W32 (-8)]
+    it "分岐の配列変数の型に合わせる" $
+      stores <$> mainInstrs "fn main() {\nlet c = true;\nlet b: [u8; 2] = [1, 2];\nlet x = if c { [7, 8] } else { b };\n}"
+        `shouldBe` Right [Store W32 (-4), Store W8 (-6), Store W8 (-5), Store W8 (-8), Store W8 (-7), Store W8 (-8), Store W8 (-7)]
+
+  describe "型の決まらない配列リテラルの型推論（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+    it "分岐から推論した型が変数の型になる" $ do
+      compileSource "fn main() {\nlet c = true;\nlet x = if c { [1i32, 2] } else { [3, 4] };\nlet y: [i64; 2] = x;\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found [i32; 2]"
+      compileSource "fn main() {\nlet c = true;\nlet x = if c { [3, 4] } else { [1i32, 2] };\nlet y: [i64; 2] = x;\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found [i32; 2]"
+    it "要素の型が最後まで決まらなければ [i64; N]" $
+      compileSource "fn main() {\nlet c = true;\nlet x = if c { [1, 2] } else { [0; 2] };\nlet y: [i32; 2] = x;\n}" `shouldBe` Left "type mismatch: expected [i32; 2], found [i64; 2]"
+    it "ブロックの末尾式・ネストしたif" $
+      compileSource "fn main() {\nlet c = true;\nlet b: [u32; 2] = [1, 2];\nlet x = { if c { { [5, 6] } } else if c { [7, 8] } else { b } };\nlet y: [i64; 2] = x;\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found [u32; 2]"
+    it "推論した型で要素の範囲を検査する" $
+      compileSource "fn main() {\nlet c = true;\nlet x = if c { [1u8, 2] } else { [300, 4] };\n}" `shouldBe` Left "literal out of range for u8: 300"
+    it "分岐の要素の型が違う" $
+      compileSource "fn main() {\nlet c = true;\nlet x = if c { [1i32, 2] } else { [true, false] };\n}" `shouldBe` Left "type mismatch: [i32; 2] and [bool; 2]"
+    it "比較のブロック・ifの中のリテラルを他方に合わせる" $ do
+      compileSource "fn main() -> bool {\nlet b: [i32; 2] = [5, 6];\nb == { [5, 6] }\n}" `shouldBe` Right ()
+      compileSource "fn main() -> bool {\nlet c = true;\nlet b: [i32; 2] = [5, 6];\n(if c { [5, 6] } else { b }) != b\n}" `shouldBe` Right ()
+      compileSource "fn main() -> bool {\nlet b: [i32; 2] = [5, 6];\nb == { [5i64, 6] }\n}" `shouldBe` Left "type mismatch: [i32; 2] and [i64; 2]"
+
+  describe "compile + codegen + gcc（型の決まらない配列リテラルの型推論の結合テスト）" $ do
+    it "分岐・比較で型の決まらない配列リテラルを他方に合わせる" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet c = true;\nlet b: [i32; 2] = [5, 6];\nlet x = if c { [1i32, 2] } else { [3, 4] };\nlet y = if c { [7, 8] } else { b };\nlet z = if c { [1, 2] } else { [3, 4] };\nif b == { [5, 6] } {\n(x[1] + y[0]) as i64 + z[0]\n} else { 0 }\n}"
+        `shouldReturn` "10"
+    it "u8・u32の要素は他の分岐の型で格納・比較する" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet c = false;\nlet u: [u8; 2] = [1, 2];\nlet a = if c { u } else { [255, 254] };\nlet w: [u32; 1] = [0];\nlet d = if c { w } else { [4294967295] };\nlet r = 0;\nif a == { [255, 254] } { r = r + 1; }\nif d == (if c { [0] } else { [4294967295] }) { r = r + 10; }\nr + (a[0] as i64) + (d[0] as i64)\n}"
+        `shouldReturn` "4294967561"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
