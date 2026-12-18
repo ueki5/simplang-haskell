@@ -136,7 +136,8 @@ main の有無は `compile` では検査しない（main の無いソースも�
 
 - 場所式（`&` の対象・代入の左辺）は `addressOf` が一本化して扱う。認めるのは `Var`、`Deref`、`Index` の3種類で、それ以外は `not an lvalue` エラー
 - `&x` は `LoadAddr off`（static なら `LoadGlobalAddr name`）、`&*p` は `p` の値そのもの、`&a[i]` は要素アドレス
-- 読み出しは `LoadInd`、場所式への書き込みは `StoreInd`
+- 読み出しは `LoadInd`、場所式への書き込みは `StoreInd`。`StoreInd` はアドレス（先頭）、値の順に pop する
+- 場所式への代入（`SAssignPlace`）は、右辺の値 → 場所式のアドレス → `StoreInd` の順に命令を並べる（右辺を先に評価する。Rust と同じ）。右辺の期待型にするため、`addressOf` は先に呼んで左辺の型を得る（コンパイル時の検査は左辺が先）
 - `checkNoLocalRef`：fn の return 式・末尾式が直接 `&ローカル変数` / `&ローカル配列[i]` ならエラー（`&static` は可。ブロックは末尾式をたどり、ブロック内の変数も `blockEnv` でローカルとして見る）。main は対象外
 - `checkNoLocalStore`：static への代入（`SAssign`、`SAssignPlace (Index (Var static) _)`）で、右辺が直接ローカルを指すならエラー。main も対象
 - どちらも、式が直接ローカルを指すかの判定は `isLocalRef` で共用する。中間変数を経由する形は検出しない

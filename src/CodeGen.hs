@@ -669,18 +669,18 @@ genInstr INip =
     "    pushq %rax"
   ]
 genInstr (StoreInd W64) =
-  [ "    popq  %rax",
-    "    popq  %rcx",
+  [ "    popq  %rcx",
+    "    popq  %rax",
     "    movq  %rax, (%rcx)"
   ]
 genInstr (StoreInd W8) =
-  [ "    popq  %rax",
-    "    popq  %rcx",
+  [ "    popq  %rcx",
+    "    popq  %rax",
     "    movb  %al, (%rcx)"
   ]
 genInstr (StoreInd W32) =
-  [ "    popq  %rax",
-    "    popq  %rcx",
+  [ "    popq  %rcx",
+    "    popq  %rax",
     "    movl  %eax, (%rcx)"
   ]
 -- 7個目以降の引数は呼び出し元のフレーム上（戻り番地と退避した%rbpの上、16(%rbp)から8バイト間隔）にある
