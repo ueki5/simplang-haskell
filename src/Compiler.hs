@@ -506,13 +506,11 @@ compileUnitExpr ctx (While cond body) = compileWhile ctx cond body
 compileUnitExpr ctx e = (++ [IPop]) <$> compileExprTyped ctx TUnit e
 
 -- let の初期化式をコンパイルし、オフセット off の変数へストアする命令列を返す。
--- 配列型は要素ごとのストア（compileArrayInit）、それ以外は式を評価して1回ストアする
+-- 配列型は compileArrayInto で変数の領域へ直接書き込み、それ以外は式を評価して1回ストアする
 compileLetInit :: Ctx -> Type -> Int -> Expr -> CompileM [Instr]
 compileLetInit _ (TArray (TSlice _) _) _ _ = failC "array of slices is not supported"
 compileLetInit _ (TArray TStr _) _ _ = failC "array of str is not supported"
-compileLetInit ctx ty@(TArray elemTy len) off expr
-  | isArrayLiteral expr = compileArrayInit ctx elemTy len off expr
-  | otherwise = compileArrayCopy ctx ty (DestLocal off) expr
+compileLetInit ctx ty@(TArray _ _) off expr = compileArrayInto ctx ty off expr
 compileLetInit ctx ty off expr = do
   instrs <- compileExprTyped ctx ty expr
   pure (instrs ++ storeLocal ty off)
@@ -1421,8 +1419,9 @@ compileArrayCompare ctx arrTy l r finalCmp = do
 -- 配列の比較のオペランドの (準備の命令列, 要素 i を積む命令列, 後に使う cursor) を返す。
 --   a  （配列型の変数）  → 準備なし。ローカルは要素へ直接 Load、static は LoadGlobalAddr からの LoadInd
 --   *e （e: &[T; N]）     → e を1回だけ評価して先頭アドレスを一時スロットへ退避し、要素ごとにそこから LoadInd
---   [..]（配列リテラル）  → cursor の下の一時領域へ格納し、ローカルの配列変数と同じく読む
--- それ以外（ブロック・if など）は compileExprTyped に渡し、従来のエラーにする
+--   [..]（配列リテラル）・配列を返すブロック・if
+--                         → cursor の下の一時領域へ書き込み（compileArrayInto）、ローカルの配列変数と同じく読む
+-- それ以外（関数呼び出しなど）は compileExprTyped に渡し、従来のエラーにする
 arrayOperand :: Ctx -> Type -> Expr -> CompileM ([Instr], Int -> [Instr], Int)
 arrayOperand ctx ty e = case e of
   Var name
@@ -1437,9 +1436,9 @@ arrayOperand ctx ty e = case e of
     instrs <- compileExprTyped ctx {ctxCursor = slot} (TPtr ty) p
     pure (instrs ++ [Store W64 slot], \i -> Load W64 slot : offsetBy i ++ [LoadInd w], slot)
   _
-    | isArrayLiteral e -> do
+    | isArrayLiteral e || isBlockOrIf e -> do
         let off = cursor - stackBytes ty
-        instrs <- compileLetInit ctx {ctxCursor = off} ty off e
+        instrs <- compileArrayInto ctx {ctxCursor = off} ty off e
         pure (instrs, \i -> [Load w (off + i * size)], off)
   _ -> compileExprTyped ctx ty e >> failC ("array cannot be used as a value: " ++ show e)
   where
@@ -1447,6 +1446,29 @@ arrayOperand ctx ty e = case e of
     w = storageWidth ty
     size = widthBytes w
     offsetBy i = addOffset (i * size)
+
+-- 配列の式の値を、書き込み先 off の領域へ書き込む命令列を作る（docs/step048.md 1.1）。
+-- 書き込み先は、ソース上の名前から読み書きされない領域（宣言中の let の変数・名前の無い一時領域）に限る。
+-- ctx の cursor は off 以下でなければならない（ブロックの変数を書き込み先の下に置くため）。
+--   配列リテラル         → 要素ごとに off からのオフセットへ格納（compileArrayInit）
+--   ブロック { stmts; e } → 新しいスコープで stmts をコンパイルし、末尾式 e を off へ書き込む
+--   if                   → 各分岐の本体をブロックとして off へ書き込む（else が無ければ () なので型エラー）
+--   それ以外             → 配列のコピー（compileArrayCopy）で off へ写す
+compileArrayInto :: Ctx -> Type -> Int -> Expr -> CompileM [Instr]
+compileArrayInto ctx ty off e = case (e, ty) of
+  (Block (stmts, tailExpr), _) -> do
+    (env', cursor', instrs) <- compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
+    tailInstrs <- compileArrayInto ctx {ctxEnv = env', ctxCursor = cursor'} ty off tailExpr
+    pure (instrs ++ tailInstrs)
+  (If branches maybeElse, _) -> compileIf ctx (compileArrayInto ctx ty off . Block) branches maybeElse
+  (_, TArray elemTy len) | isArrayLiteral e -> compileArrayInit ctx elemTy len off e
+  _ -> compileArrayCopy ctx ty (DestLocal off) e
+
+-- ブロックか if か（配列を返しうる with-block 式）
+isBlockOrIf :: Expr -> Bool
+isBlockOrIf (Block _) = True
+isBlockOrIf (If _ _) = True
+isBlockOrIf _ = False
 
 -- 積まれたアドレスにバイト数 n を足す命令列（0 なら何もしない）
 addOffset :: Int -> [Instr]
@@ -1461,8 +1483,9 @@ data ArrayDest = DestLocal Int | DestStatic String | DestDeref Expr
 -- コピー元の準備は arrayOperand が担い、代入の右辺の配列リテラルは一時領域へ格納してから写す
 compileArrayCopy :: Ctx -> Type -> ArrayDest -> Expr -> CompileM [Instr]
 compileArrayCopy ctx ty dest src = do
-  -- 配列リテラルは格納するとき（compileArrayInit）にコピー先の型で検査する
-  unless (isArrayLiteral src) $ do
+  -- 配列リテラルは格納するとき（compileArrayInit）に、ブロック・if は末尾式ごとに（compileArrayInto）、
+  -- コピー先の型で検査する（ブロックの中のリテラルを [i64; N] と推論しないため。docs/step048.md 1.3）
+  unless (isArrayLiteral src || isBlockOrIf src) $ do
     srcTy <- lift (inferMaybeType (ctxSigs ctx) (ctxEnv ctx) src)
     case srcTy of
       Just t | t == ty -> pure ()
