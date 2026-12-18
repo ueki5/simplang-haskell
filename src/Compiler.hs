@@ -587,13 +587,26 @@ compileFnDecl fnSigs globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
   let params = zip (map fst paramDecls) paramTys
       (assigned, paramEnv, paramCursor) = allocParams params
       env0 = [paramEnv, globals]
-      -- 引数の位置はスロットの通し番号（スライスは先頭ポインタと長さで2つ使う）
-      spillInstrs = zipWith (\i (w, off) -> StoreArg i w off) [0 ..] [(storageWidth ty, o) | (_, off, ty) <- assigned, o <- slotOffsets ty off]
+      -- 配列の仮引数は、渡された先頭アドレスを置く一時スロットを仮引数の領域の下に1つずつ取る（docs/step050.md 1.3）
+      arraySlots = Map.fromList (zip [n | (n, _, TArray _ _) <- assigned] [paramCursor - 8, paramCursor - 16 ..])
+      -- 引数の位置はスロットの通し番号（スライスは先頭ポインタと長さで2つ使う。配列は先頭アドレスの1つ）
+      spillTargets = concat [maybe [(storageWidth ty, o) | o <- slotOffsets ty off] (\slot -> [(W64, slot)]) (Map.lookup n arraySlots) | (n, off, ty) <- assigned]
+      spillInstrs = zipWith (\i (w, off) -> StoreArg i w off) [0 ..] spillTargets
+      -- すべての引数をスピルした後に、配列の仮引数を渡されたアドレスの先から仮引数の領域へ写す
+      -- （写す命令列は引数レジスタを壊しうるため）
+      copyInstrs =
+        concat
+          [ concat [Load W64 slot : addOffset (i * size) ++ [LoadInd w, Store w (off + i * size)] | i <- [0 .. len - 1]]
+          | (n, off, TArray elemTy len) <- assigned,
+            Just slot <- [Map.lookup n arraySlots],
+            let w = storageWidth elemTy
+                size = widthBytes w
+          ]
       ctx0 = Ctx fnSigs env0 paramCursor Nothing (Just (name, retTy, endLabel))
   (env1, cursor1, stmtInstrs) <- compileStmtsFrom ctx0 stmts
   lift (checkNoLocalRef fnSigs name env1 tailExpr)
   tailInstrs <- compileExprTyped ctx0 {ctxEnv = env1, ctxCursor = cursor1} retTy tailExpr
-  pure (name, retTy, spillInstrs ++ stmtInstrs ++ tailInstrs ++ [Label endLabel])
+  pure (name, retTy, spillInstrs ++ copyInstrs ++ stmtInstrs ++ tailInstrs ++ [Label endLabel])
 
 -- 関数から返す式（return式・末尾式）が、直接その関数のローカル変数（仮引数を含む）を指すポインタで
 -- あればエラーとする（関数から戻るとスタックフレームが破棄され、ダングリングポインタになるため）。
@@ -981,11 +994,13 @@ buildFnSigs modName globals fnDecls externs = do
           Right (name, (paramTys, retTy'))
       )
       fnDecls
-  -- 配列はローカル変数専用のため、仮引数・戻り値の型には使えない
+  -- 配列の値返しは扱わない（仮引数の配列は値渡し。docs/step050.md）。
+  -- 要素がスライス・&str の配列は、let と同じく作れない
   mapM_
-    ( \(name, (paramTys, retTy)) ->
-        when (any isArrayType (retTy : paramTys)) $
+    ( \(name, (paramTys, retTy)) -> do
+        when (isArrayType retTy) $
           Left ("array type is not allowed in function signature (pass &[T; N] instead): " ++ name)
+        mapM_ checkArrayElem paramTys
     )
     sigs
   -- main の戻り値は表示して終了するが、スライスの表示形式は無い
@@ -999,6 +1014,9 @@ buildFnSigs modName globals fnDecls externs = do
     symbol name = mangle modName name
     isArrayType (TArray _ _) = True
     isArrayType _ = False
+    checkArrayElem (TArray (TSlice _) _) = Left "array of slices is not supported"
+    checkArrayElem (TArray TStr _) = Left "array of str is not supported"
+    checkArrayElem _ = Right ()
 
 -- 1ソース分の const/static の定義からグローバルの表と static の初期値を作る。
 -- 型を検査し、初期値（定数式）をコンパイル時に評価する。定数式から参照できるのは同じソースの const だけで
@@ -1324,9 +1342,19 @@ compileExprTyped ctx expected (Call name args) =
                 ++ show (length args)
             )
       | otherwise -> do
-          argInstrs <- zipWithM (compileExprTyped ctx) paramTys args
+          -- 実引数は左から順にコンパイルする。配列の実引数は cursor の下の一時領域に写しを作ってその先頭アドレスを積み、
+          -- 後の実引数はその下を cursor にする（後の実引数の評価が写しを壊さないように。docs/step050.md 1.1）
+          let compileArg (cursor, acc) (ty, arg) = case ty of
+                TArray _ _ -> do
+                  let off = cursor - stackBytes ty
+                  instrs <- compileArrayInto ctx {ctxCursor = off} ty off arg
+                  pure (off, acc ++ instrs ++ [LoadAddr off])
+                _ -> do
+                  instrs <- compileExprTyped ctx {ctxCursor = cursor} ty arg
+                  pure (cursor, acc ++ instrs)
+          (_, argInstrs) <- foldM compileArg (ctxCursor ctx, []) (zip paramTys args)
           pure
-            ( concat argInstrs
+            ( argInstrs
                 ++ [ICall sym (sum (map slotCount paramTys)) (slotCount retTy)]
                 ++ (if isExtern then externRetFixup retTy else [])
             )

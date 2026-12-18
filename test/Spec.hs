@@ -1629,8 +1629,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "fn main() -> i64 {\n[1, 2][0]\n}" `shouldBe` Left "cannot index into a value of type [i64; 2]"
     it "配列でない値への添字はエラー" $
       compileSource "fn main() {\nlet x = 1;\nx[0]\n}" `shouldBe` Left "cannot index into a value of type i64"
-    it "関数の仮引数・戻り値に配列型は使えない（注釈）" $
-      compileSource "fn f(a: [i32; 2]) -> i32 { 0 }\nfn main() {\n0\n}" `shouldBe` Left "array type is not allowed in function signature (pass &[T; N] instead): f"
+    it "関数の戻り値に配列型は使えない（注釈）" $
+      compileSource "fn f() -> [i32; 2] { [1, 2] }\nfn main() {}" `shouldBe` Left "array type is not allowed in function signature (pass &[T; N] instead): f"
 
   describe "配列（VM・codegen）" $ do
     it "IBoundsCheckは範囲内なら添字を残す" $
@@ -4229,6 +4229,110 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRun
         "fn main() -> i64 {\nlet c = false;\nlet u: [u8; 2] = [1, 2];\nlet a = if c { u } else { [255, 254] };\nlet w: [u32; 1] = [0];\nlet d = if c { w } else { [4294967295] };\nlet r = 0;\nif a == { [255, 254] } { r = r + 1; }\nif d == (if c { [0] } else { [4294967295] }) { r = r + 10; }\nr + (a[0] as i64) + (d[0] as i64)\n}"
         `shouldReturn` "4294967561"
+
+  describe "配列の値渡し（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        fnInstrs src = (\(fns, _, _) -> [instrs | (_, _, instrs) <- fns]) <$> compileSource src
+        mainInstrs src = (\(_, _, instrs) -> instrs) <$> compileSource src
+    it "呼ばれる側は先頭アドレスを一時スロットへスピルし、仮引数の領域へ写す" $
+      fnInstrs "fn f(a: [i64; 2]) -> i64 { a[1] }\nfn main() {}"
+        `shouldBe` Right
+          [ [ StoreArg 0 W64 (-24),
+              Load W64 (-24),
+              LoadInd W64,
+              Store W64 (-16),
+              Load W64 (-24),
+              Push 8,
+              IAdd W64,
+              LoadInd W64,
+              Store W64 (-8),
+              LoadAddr (-16),
+              Push 1,
+              IBoundsCheck 2,
+              Push 8,
+              IMul W64,
+              IAdd W64,
+              LoadInd W64,
+              Label ".Lfn_end0"
+            ]
+          ]
+    it "すべての引数をスピルしてから配列を写す" $
+      fnInstrs "fn g(n: i64, a: [i32; 2], m: i64) -> i64 { n }\nfn main() {}"
+        `shouldBe` Right
+          [ [ StoreArg 0 W64 (-8),
+              StoreArg 1 W64 (-32),
+              StoreArg 2 W64 (-24),
+              Load W64 (-32),
+              LoadInd W32,
+              Store W32 (-16),
+              Load W64 (-32),
+              Push 4,
+              IAdd W64,
+              LoadInd W32,
+              Store W32 (-12),
+              Load W64 (-8),
+              Label ".Lfn_end0"
+            ]
+          ]
+    it "呼び出し側は一時領域に写しを作り、その先頭アドレスを渡す" $
+      mainInstrs "fn f(a: [i64; 2]) -> i64 { a[1] }\nfn main() -> i64 {\nlet x = [1, 2];\nf(x)\n}"
+        `shouldBe` Right
+          [ Push 1,
+            Store W64 (-16),
+            Push 2,
+            Store W64 (-8),
+            Load W64 (-16),
+            Store W64 (-32),
+            Load W64 (-8),
+            Store W64 (-24),
+            LoadAddr (-32),
+            ICall (sym "f") 1 1,
+            Label ".Lfn_end1"
+          ]
+    it "後の実引数の一時領域は前の写しの下に取る" $
+      mainInstrs "fn f(a: [i64; 1], b: [i64; 1]) {}\nfn main() {\nf([1], [2]);\n}"
+        `shouldBe` Right [Push 1, Store W64 (-8), LoadAddr (-8), Push 2, Store W64 (-16), LoadAddr (-16), ICall (sym "f") 2 1, IPop, Push 0, Label ".Lfn_end1"]
+
+  describe "配列の値渡し（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+    it "実引数の配列の型が違う" $ do
+      compileSource "fn f(a: [i64; 3]) {}\nfn main() {\nlet b = [1, 2];\nf(b);\n}" `shouldBe` Left "type mismatch: expected [i64; 3], found [i64; 2]"
+      compileSource "fn f(a: [i64; 2]) {}\nfn main() {\nlet b = [1i32, 2];\nf(b);\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found [i32; 2]"
+    it "実引数の配列リテラルの長さ・要素の型が違う" $ do
+      compileSource "fn f(a: [i64; 3]) {}\nfn main() {\nf([1, 2]);\n}" `shouldBe` Left "array length mismatch: expected 3, found 2"
+      compileSource "fn f(a: [i32; 2]) {}\nfn main() {\nf([1i64, 2]);\n}" `shouldBe` Left "type mismatch: expected i32, found i64"
+    it "配列の仮引数に配列でない値を渡す" $ do
+      compileSource "fn f(a: [i64; 2]) {}\nfn main() {\nf(1);\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found integer literal"
+      compileSource "fn f(a: [i64; 2]) {}\nfn main() {\nlet b = [1, 2];\nf(&b);\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found &[i64; 2]"
+    it "要素がスライス・&strの配列の仮引数" $ do
+      compileSource "fn f(a: [&[i64]; 2]) {}\nfn main() {}" `shouldBe` Left "array of slices is not supported"
+      compileSource "fn f(a: [&str; 2]) {}\nfn main() {}" `shouldBe` Left "array of str is not supported"
+    it "extern \"C\" の関数には従来どおり配列型を書けない" $
+      compileSource "extern \"C\" { fn h(a: [i64; 2]); }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: [i64; 2] (h)"
+    it "配列の仮引数を指すポインタを返すとエラー" $
+      compileSource "fn f(a: [i64; 2]) -> &i64 { &a[0] }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: a"
+
+  describe "compile + codegen + gcc（配列の値渡しの結合テスト）" $ do
+    it "仮引数を書き換えても呼び出し側は変わらない・ブロックやifを渡す" $
+      compileSourceAndRun
+        "static T: [i64; 3] = [1, 2, 3];\nfn sum(a: [i64; 3]) -> i64 {\na[0] = a[0] * 100;\na[0] + a[1] + a[2]\n}\nfn main() -> i64 {\nlet x = [4, 5, 6];\nlet s = sum(x);\nlet t = sum(if s > 0 { T } else { [0; 3] });\ns + t + x[0]\n}"
+        `shouldReturn` "520"
+    it "後の実引数で元を書き換えても、呼び出し時点の値が渡る" $
+      compileSourceAndRun
+        "fn f(a: [i64; 2], n: i64) -> i64 { a[0] * 10 + n }\nfn main() -> i64 {\nlet a = [1, 2];\nf(a, { a[0] = 9; a[0] })\n}"
+        `shouldReturn` "19"
+    it "4個目（%rcx）と7個目以降（スタック渡し）の配列の引数" $
+      compileSourceAndRun
+        "fn f(p: i64, q: i64, r: i64, a: [i64; 2], s: i64, t: i64, b: [i32; 3], u: i64) -> i64 {\np + q + r + a[0] * 10 + a[1] * 100 + s + t + (b[0] + b[1] + b[2]) as i64 * 1000 + u\n}\nfn main() -> i64 {\nf(1, 2, 3, [4, 5], 6, 7, [1, 2, 3], 8)\n}"
+        `shouldReturn` "6567"
+    it "*p・static・リテラルを渡す、仮引数の &a と len()、再帰" $
+      compileSourceAndRun
+        "static T: [i64; 4] = [1, 2, 3, 4];\nfn total(p: &[i64; 4]) -> i64 { p[0] + p[1] + p[2] + p[3] }\nfn rev(a: [i64; 4], k: usize) -> i64 {\nif k == 0 { total(&a) * 100 + a.len() as i64 } else {\nlet t = a[0];\na[0] = a[3];\na[3] = t;\nrev(a, k - 1) + a[0]\n}\n}\nfn main() -> i64 {\nlet q = &T;\nrev(*q, 1) * 10 + rev([0; 4], 0) + T[0]\n}"
+        `shouldReturn` "10085"
+    it "u8・bool・ポインタの配列" $
+      compileSourceAndRun
+        "fn f(c: [u8; 2], b: [bool; 2], ps: [&i64; 2]) -> i64 {\nif b[1] { (c[0] as i64) + *ps[1] } else { 0 }\n}\nfn main() -> i64 {\nlet x = 1;\nlet y = 20;\nf([255, 0], [false, true], [&x, &y])\n}"
+        `shouldReturn` "275"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
