@@ -74,7 +74,8 @@ data Instr
   | -- 操作スタック先頭の配列添字を（popせずに）検査し、符号なしで要素数（Int）以上なら
     -- 範囲外エラー（.Lindex_error）へジャンプする
     IBoundsCheck Int
-  | -- 値、アドレスの順にpopし、指定幅でアドレスの先へストアする（配列要素への代入 用）
+  | -- アドレス（先頭）、値の順にpopし、指定幅でアドレスの先へストアする（場所式への代入 用。
+    -- 右辺を先に評価するため、値を積んでからアドレスを積む。docs/step047.md）
     StoreInd Width
   | -- 関数呼び出し: 操作スタックに積まれた引数（左から順、1つ目のIntは引数のスロット数の合計）を
     -- 引数の位置へ割り当ててcallし、戻り値（2つ目のIntはそのスロット数）を%rax（2スロットなら続けて%rdx）からpushして戻す
@@ -430,7 +431,7 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
         -- 式の表現から命令を抽出（既存の変数の型を期待型として渡す）＋変数のストア
         _ -> (++ storeInstrs) <$> compileExprTyped (at env cursor) ty expr
       pure (env, cursor, acc ++ instrs)
-    -- a[i] = ... / p[i] = ... / *p = ...（場所式のアドレスを計算し、その型を期待型として値をコンパイルしてから間接ストアする）
+    -- a[i] = ... / p[i] = ... / *p = ...（場所式の型を期待型として値をコンパイルし、値 → 場所式のアドレスの順に積んで間接ストアする）
     step (env, cursor, acc) (SAssignPlace lhs expr) = do
       case lhs of
         Index base _ -> case base of
@@ -451,9 +452,11 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
           instrs <- compileArrayCopy (at env cursor) arrTy (DestDeref p) expr
           pure (env, cursor, acc ++ instrs)
         Nothing -> do
+          -- 左辺の型を期待型にするため addressOf を先に呼ぶが、命令列は右辺 → 左辺のアドレスの順に並べる
+          -- （Rust と同じく右辺を先に評価する。docs/step047.md）
           (ty, addrInstrs) <- addressOf (at env cursor) lhs
           instrs <- compileExprTyped (at env cursor) ty expr
-          pure (env, cursor, acc ++ addrInstrs ++ instrs ++ [StoreInd (storageWidth ty)])
+          pure (env, cursor, acc ++ instrs ++ addrInstrs ++ [StoreInd (storageWidth ty)])
     -- { ... } / if ... / while ...（文の位置の with-block 式。値は () でなければならず、値を積まずにコンパイルする）
     step (env, cursor, acc) (SExprWithBlock e) = do
       instrs <- compileUnitExpr (at env cursor) e
@@ -1476,16 +1479,16 @@ compileArrayCopy ctx ty dest src = do
 
 -- 配列のコピー先の (準備の命令列, 要素 i へ値（要素を積む命令列）を書き込む命令列を作る関数) を返す。
 --   ローカルの配列変数 → 要素へ直接 Store
---   static の配列変数  → LoadGlobalAddr からのオフセットへ StoreInd
---   *p                 → p を1回だけ評価して先頭アドレスを一時スロットへ退避し、要素ごとにそこから StoreInd
+--   static の配列変数  → 値を積んでから LoadGlobalAddr からのオフセットを積み、StoreInd
+--   *p                 → p を1回だけ評価して先頭アドレスを一時スロットへ退避し、要素ごとに値を積んでからそこからのアドレスを積み、StoreInd
 arrayDest :: Ctx -> Type -> ArrayDest -> CompileM ([Instr], Int -> [Instr] -> [Instr])
 arrayDest ctx ty dest = case dest of
   DestLocal off -> pure ([], \i v -> v ++ [Store w (off + i * size)])
-  DestStatic sym -> pure ([], \i v -> LoadGlobalAddr sym : addOffset (i * size) ++ v ++ [StoreInd w])
+  DestStatic sym -> pure ([], \i v -> v ++ LoadGlobalAddr sym : addOffset (i * size) ++ [StoreInd w])
   DestDeref p -> do
     let slot = ctxCursor ctx - 8
     instrs <- compileExprTyped ctx {ctxCursor = slot} (TPtr ty) p
-    pure (instrs ++ [Store W64 slot], \i v -> Load W64 slot : addOffset (i * size) ++ v ++ [StoreInd w])
+    pure (instrs ++ [Store W64 slot], \i v -> v ++ Load W64 slot : addOffset (i * size) ++ [StoreInd w])
   where
     w = storageWidth ty
     size = widthBytes w
@@ -1626,7 +1629,7 @@ run instrs = go instrs [] Map.empty
     go (IBoundsCheck n : rest) stack@(i : _) vars
       | toU64 i >= fromIntegral n = Left "index out of bounds"
       | otherwise = go rest stack vars
-    go (StoreInd w : rest) (v : addr : stack) vars = go rest stack (Map.insert addr (trunc w v) vars)
+    go (StoreInd w : rest) (addr : v : stack) vars = go rest stack (Map.insert addr (trunc w v) vars)
     go (IPop : rest) (_ : stack) vars = go rest stack vars
     -- ラベルは何もしない（main を含む関数の命令列は末尾に関数末尾ラベルを持つ）
     go (Label _ : rest) stack vars = go rest stack vars

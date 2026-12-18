@@ -1566,7 +1566,7 @@ main = (setUtf8Encoding >>) . hspec $ do
               Label ".Lfn_end0"
             ]
           )
-    it "要素への代入はアドレス計算＋値＋StoreInd" $
+    it "要素への代入は値＋アドレス計算＋StoreInd" $
       compileSource "fn main() -> i64 {\nlet a = [1, 2];\na[0] = 3;\n0\n}"
         `shouldBe` Right
           ( [],
@@ -1575,13 +1575,13 @@ main = (setUtf8Encoding >>) . hspec $ do
               Store W64 (-16),
               Push 2,
               Store W64 (-8),
+              Push 3,
               LoadAddr (-16),
               Push 0,
               IBoundsCheck 2,
               Push 8,
               IMul W64,
               IAdd W64,
-              Push 3,
               StoreInd W64,
               Push 0,
               Label ".Lfn_end0"
@@ -1639,7 +1639,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       run [Push 2, IBoundsCheck 2] `shouldBe` Left "index out of bounds"
       run [Push (-1), IBoundsCheck 2] `shouldBe` Left "index out of bounds"
     it "StoreIndで書き込んだ値をLoadIndで読み戻す" $
-      run [LoadAddr (-8), Push 7, StoreInd W64, LoadAddr (-8), LoadInd W64] `shouldBe` Right 7
+      run [Push 7, LoadAddr (-8), StoreInd W64, LoadAddr (-8), LoadInd W64] `shouldBe` Right 7
     it "IBoundsCheckは符号なし比較で.Lindex_errorへジャンプする" $
       codegenMain [] (TyInt Signed W64) [IBoundsCheck 3] `shouldContain` "jae   .Lindex_error"
     it "StoreInd W32はmovlで間接ストアする" $
@@ -1733,7 +1733,7 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "*p = v はポインタの値へ StoreInd する" $
       fmap (\(_, _, is) -> is) (compileSource "fn main() -> i32 {\nlet x: i32 = 1;\nlet p = &x;\n*p = 2;\nx\n}")
         `shouldBe` Right
-          [Push 1, Store W32 (-4), LoadAddr (-4), Store W64 (-12), Load W64 (-12), Push 2, StoreInd W32, Load W32 (-4), Label ".Lfn_end0"]
+          [Push 1, Store W32 (-4), LoadAddr (-4), Store W64 (-12), Push 2, Load W64 (-12), StoreInd W32, Load W32 (-4), Label ".Lfn_end0"]
 
   describe "配列へのポインタ（意味論エラー）" $ do
     let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
@@ -3656,7 +3656,7 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "Store W8はmovbで書く" $
       codegenMain [] (TyInt Unsigned W8) [Push 1, Store W8 (-1), Load W8 (-1)] `shouldContain` "movb  %al, -1(%rbp)"
     it "StoreInd W8・LoadInd W8" $ do
-      let asm = codegenMain [] (TyInt Unsigned W8) [Push 1, Store W8 (-1), LoadAddr (-1), Push 2, StoreInd W8, LoadAddr (-1), LoadInd W8]
+      let asm = codegenMain [] (TyInt Unsigned W8) [Push 1, Store W8 (-1), Push 2, LoadAddr (-1), StoreInd W8, LoadAddr (-1), LoadInd W8]
       asm `shouldContain` "movb  %al, (%rcx)"
       asm `shouldContain` "movzbq (%rax), %rax"
     it "u8の仮引数はレジスタの下位8bitからストアする" $
@@ -4058,6 +4058,74 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRun
         "fn main() -> i64 {\nlet r = 0;\nlet c: [u8; 3] = [1, 2, 255];\nlet d = c;\nif d == [1, 2, 255] { r = r + 1; }\nlet u: [u32; 2] = [4294967295, 0];\nlet v = [0u32; 2];\nv = u;\nif v == [4294967295, 0] { r = r + 10; }\nlet f = [true, false];\nlet g = f;\nif g == [true, false] { r = r + 100; }\nlet x = 1;\nlet y = 2;\nlet ps = [&x, &y];\nlet qs = ps;\n*qs[1] = 5;\nif y == 5 { r = r + 1000; }\nr\n}"
         `shouldReturn` "1111"
+
+  describe "場所式への代入の評価順（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        mainInstrs src = (\(_, _, instrs) -> instrs) <$> compileSource src
+        runMain src = mainInstrs src >>= run . filter (not . isLabel)
+        isLabel (Label _) = True
+        isLabel _ = False
+    it "staticの配列の要素への代入は値＋アドレス計算＋StoreInd" $
+      mainInstrs "static T: [i64; 2] = [1, 2];\nfn main() {\nT[1] = 5;\n}"
+        `shouldBe` Right [Push 5, LoadGlobalAddr (sym "T"), Push 1, IBoundsCheck 2, Push 8, IMul W64, IAdd W64, StoreInd W64, Push 0, Label ".Lfn_end0"]
+    it "*pへの配列のコピーは要素ごとに値＋アドレス＋StoreInd" $
+      mainInstrs "fn main() {\nlet a = [1, 2];\nlet p = &a;\n*p = a;\n}"
+        `shouldBe` Right
+          [ Push 1,
+            Store W64 (-16),
+            Push 2,
+            Store W64 (-8),
+            LoadAddr (-16),
+            Store W64 (-24),
+            Load W64 (-24),
+            Store W64 (-32),
+            Load W64 (-16),
+            Load W64 (-32),
+            StoreInd W64,
+            Load W64 (-8),
+            Load W64 (-32),
+            Push 8,
+            IAdd W64,
+            StoreInd W64,
+            Push 0,
+            Label ".Lfn_end0"
+          ]
+    it "右辺で書き換えた添字の位置に書く" $
+      runMain "fn main() -> i64 {\nlet i: usize = 0;\nlet a = [1, 2, 3];\na[i] = { i = 2; 9 };\na[0] * 100 + a[1] * 10 + a[2]\n}" `shouldBe` Right 129
+    it "右辺で書き換えたポインタの指す先に書く" $
+      runMain "fn main() -> i64 {\nlet x = 1;\nlet y = 2;\nlet p = &x;\n*p = { p = &y; 5 };\nx * 10 + y\n}" `shouldBe` Right 15
+    it "StoreIndはアドレス（先頭）、値の順にpopする" $
+      run [Push 7, LoadAddr (-8), StoreInd W64, Load W64 (-8)] `shouldBe` Right 7
+    it "codegenのStoreIndはアドレスを%rcx、値を%raxへpopする" $
+      codegenMain [] (TyInt Signed W64) [StoreInd W64] `shouldContain` "    popq  %rcx\n    popq  %rax\n    movq  %rax, (%rcx)"
+
+  describe "場所式への代入の評価順（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+    it "コンパイル時の検査は従来どおり左辺が先" $ do
+      compileSource "fn main() {\nlet x = 1;\nx[0] = true + 1;\n}" `shouldBe` Left "cannot index into a value of type i64"
+      compileSource "fn main() {\nlet a = [1, 2];\na[2] = true + 1;\n}" `shouldBe` Left "index out of bounds: the length is 2 but the index is 2"
+
+  describe "compile + codegen + gcc（場所式への代入の評価順の結合テスト）" $ do
+    it "右辺の関数が左辺の添字の関数より先に呼ばれる" $
+      compileSourceAndRun
+        "static LOG: i64 = 0;\nstatic A: [i64; 3] = [0, 0, 0];\nfn idx() -> usize {\nLOG = LOG * 10 + 1;\n1\n}\nfn val() -> i64 {\nLOG = LOG * 10 + 2;\n7\n}\nfn main() -> i64 {\nA[idx()] = val();\nlet i: usize = 0;\nlet a = [1, 2, 3];\na[i] = { i = 2; 9 };\nLOG * 100 + A[1] * 10 + a[2]\n}"
+        `shouldReturn` "2179"
+    it "*f() = g(); は g → f の順に呼ばれる" $
+      compileSourceAndRun
+        "static LOG: i64 = 0;\nstatic X: i64 = 0;\nfn dst() -> &i64 {\nLOG = LOG * 10 + 1;\n&X\n}\nfn val() -> i64 {\nLOG = LOG * 10 + 2;\n5\n}\nfn main() -> i64 {\n*dst() = val();\nLOG * 10 + X\n}"
+        `shouldReturn` "215"
+    it "スライスの要素への代入も右辺が先" $
+      compileSourceAndRun
+        "static LOG: i64 = 0;\nfn idx() -> usize {\nLOG = LOG * 10 + 1;\n0\n}\nfn val() -> i64 {\nLOG = LOG * 10 + 2;\n8\n}\nfn main() -> i64 {\nlet a = [1, 2];\nlet s: &[i64] = &a;\ns[idx()] = val();\nLOG * 10 + a[0]\n}"
+        `shouldReturn` "218"
+    it "添字の範囲外は右辺の副作用の後に検出される" $
+      compileSourceAndRunExit
+        "extern \"C\" {\nfn putchar(c: i32) -> i32;\n}\nfn main() -> i64 {\nlet a = [1, 2];\nlet i: usize = 2;\na[i] = putchar(88) as i64;\n0\n}"
+        `shouldReturn` (ExitFailure 1, "Xindex out of bounds")
+    it "u8・u32・boolの要素とポインタ経由の代入" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet c: [u8; 2] = [0, 0];\nc[1] = 255;\nlet u: [u32; 1] = [0];\nu[0] = 4294967295;\nlet b = [false];\nb[0] = true;\nlet x: i32 = 0;\nlet p = &x;\n*p = 0 - 3;\nif b[0] { (c[1] as i64) + (u[0] as i64) + (x as i64) } else { 0 }\n}"
+        `shouldReturn` "4294967547"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
