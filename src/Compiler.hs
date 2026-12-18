@@ -643,39 +643,82 @@ blockEnv fnSigs env0 = foldM declare (Map.empty : env0)
       Right (insertVar name (LLocal 0, ty) env)
     declare env _ = Right env
 
--- Maybe Type の単一化（Nothing = 整数リテラルなど未確定な部分木）
+-- 確定した型どうしの単一化（等しくなければ型エラー）
 unifyType :: Type -> Type -> Either String Type
 unifyType t1 t2
   | t1 == t2 = Right t1
   | otherwise = Left ("type mismatch: " ++ typeName t1 ++ " and " ++ typeName t2)
 
+-- Maybe Type の単一化（Nothing = 整数リテラルなど未確定な部分木）
 unifyMaybeType :: Maybe Type -> Maybe Type -> Either String (Maybe Type)
 unifyMaybeType Nothing Nothing = Right Nothing
 unifyMaybeType Nothing (Just t) = Right (Just t)
 unifyMaybeType (Just t) Nothing = Right (Just t)
 unifyMaybeType (Just t1) (Just t2) = Just <$> unifyType t1 t2
 
--- 式中の変数参照・関数呼び出しから型を推論する（整数リテラルのみの部分木は Nothing = 未確定のまま単一化する）。
--- bool リテラルは曖昧さがないため常に Just TBool。
-inferMaybeType :: FnSigs -> Env -> Expr -> Either String (Maybe Type)
-inferMaybeType fnSigs env expr = do
-  -- pTraceShowM ("inferMaybeType実行", expr)
-  go expr
+-- 型推論の途中の型（docs/step049.md）。型推論（inferTyOf）の内部だけで使う。
+--   ITKnown t   … 確定した型
+--   ITIntLit    … 型の決まらない整数リテラル
+--   ITArray e n … 要素の型の決まらない配列（[3, 4] など。要素の型が決まれば ITKnown (TArray t n) にする）
+data InferTy = ITKnown Type | ITIntLit | ITArray InferTy Int
+  deriving (Show, Eq)
+
+-- 未確定の部分に既定の型（整数リテラルは i64）を当てはめる
+defaultInferTy :: InferTy -> Type
+defaultInferTy (ITKnown t) = t
+defaultInferTy ITIntLit = TyInt Signed W64
+defaultInferTy (ITArray e n) = TArray (defaultInferTy e) n
+
+-- 推論の途中の型を Maybe Type へ変換する（整数リテラルは Nothing、それ以外は既定の型を当てはめる）
+inferTyToMaybe :: InferTy -> Maybe Type
+inferTyToMaybe ITIntLit = Nothing
+inferTyToMaybe t = Just (defaultInferTy t)
+
+-- 推論の途中の型の単一化。整数リテラルは他方に合わせ（整数型かどうかの検査は命令列を作るときに行う）、
+-- 要素の型の決まらない配列は、長さが等しい配列と要素どうしを単一化する。
+-- 合わなければ、未確定の部分を既定の型で表示して型エラーにする（従来のメッセージと同じ）
+unifyInferTy :: InferTy -> InferTy -> Either String InferTy
+unifyInferTy t1 t2 = case (t1, t2) of
+  (ITIntLit, _) -> Right t2
+  (_, ITIntLit) -> Right t1
+  (ITKnown a, ITKnown b) -> ITKnown <$> unifyType a b
+  (ITArray e1 n1, ITArray e2 n2) | n1 == n2 -> elems n1 e1 e2
+  (ITArray e n1, ITKnown (TArray elemTy n2)) | n1 == n2 -> elems n1 e (ITKnown elemTy)
+  (ITKnown (TArray elemTy n1), ITArray e n2) | n1 == n2 -> elems n1 (ITKnown elemTy) e
+  _ -> mismatch
   where
-    go (Lit _) = Right Nothing
+    -- 要素どうしが合わなければ、配列全体の型エラーにする
+    elems n e1 e2 = either (const mismatch) (Right . arrayInferTy n) (unifyInferTy e1 e2)
+    mismatch = Left ("type mismatch: " ++ typeName (defaultInferTy t1) ++ " and " ++ typeName (defaultInferTy t2))
+
+-- 長さ n の配列の推論の途中の型（要素の型が決まれば確定した配列、決まらなければ要素の型の決まらない配列）
+arrayInferTy :: Int -> InferTy -> InferTy
+arrayInferTy n (ITKnown elemTy) = ITKnown (TArray elemTy n)
+arrayInferTy n elemTy = ITArray elemTy n
+
+-- 式中の変数参照・関数呼び出しから型を推論する（整数リテラルのみの部分木は Nothing = 未確定のまま単一化する）。
+-- bool リテラルは曖昧さがないため常に Just TBool。要素の型の決まらない配列は既定の型（[i64; N]）にする
+inferMaybeType :: FnSigs -> Env -> Expr -> Either String (Maybe Type)
+inferMaybeType fnSigs env expr = inferTyToMaybe <$> inferTyOf fnSigs env expr
+
+-- 式の型を、未確定の部分（整数リテラル・要素の型の決まらない配列）を残したまま推論する
+inferTyOf :: FnSigs -> Env -> Expr -> Either String InferTy
+inferTyOf fnSigs env expr = go expr
+  where
+    go (Lit _) = Right ITIntLit
     -- サフィックス付きリテラルは Var と同様、常に確定した型を持つ（expectedとは無関係）
-    go (LitTyped _ ty) = Right (Just ty)
-    go (BoolLit _) = Right (Just TBool)
-    go (StrLit _) = Right (Just TStr)
-    go UnitLit = Right (Just TUnit)
+    go (LitTyped _ ty) = Right (ITKnown ty)
+    go (BoolLit _) = Right (ITKnown TBool)
+    go (StrLit _) = Right (ITKnown TStr)
+    go UnitLit = Right (ITKnown TUnit)
     go (Var name) =
-      maybe (Left ("undeclared variable: " ++ name)) (Right . Just . snd) (lookupVar name env)
+      maybe (Left ("undeclared variable: " ++ name)) (Right . ITKnown . snd) (lookupVar name env)
     go (Neg e) = go e
     go (Not e) = do
       t <- go e
       case t of
-        Just ty | isIntType ty -> Left ("type mismatch: expected bool, found " ++ typeName ty)
-        _ -> Right (Just TBool)
+        ITKnown ty | isIntType ty -> Left ("type mismatch: expected bool, found " ++ typeName ty)
+        _ -> Right (ITKnown TBool)
     go (Add a b) = combine a b
     go (Sub a b) = combine a b
     go (Mul a b) = combine a b
@@ -683,48 +726,50 @@ inferMaybeType fnSigs env expr = do
     -- Eq/Neq は被演算子同士の型を単一化するが、ノード自体の型は常に TBool
     -- （算術演算と異なり、被演算子の型と結果の型が一致しない）
     -- 配列リテラルとの比較では、リテラルの要素の型を他方に合わせるため operandType で検査する
-    go (Eq a b) = operandType fnSigs env a b >> Right (Just TBool)
-    go (Neq a b) = operandType fnSigs env a b >> Right (Just TBool)
-    go (Lt a b) = combine a b >> Right (Just TBool)
-    go (Le a b) = combine a b >> Right (Just TBool)
-    go (Gt a b) = combine a b >> Right (Just TBool)
-    go (Ge a b) = combine a b >> Right (Just TBool)
+    go (Eq a b) = operandType fnSigs env a b >> Right (ITKnown TBool)
+    go (Neq a b) = operandType fnSigs env a b >> Right (ITKnown TBool)
+    go (Lt a b) = combine a b >> Right (ITKnown TBool)
+    go (Le a b) = combine a b >> Right (ITKnown TBool)
+    go (Gt a b) = combine a b >> Right (ITKnown TBool)
+    go (Ge a b) = combine a b >> Right (ITKnown TBool)
     -- キャスト（as i64/as i32）の結果型は被演算子によらず常に確定する（BoolLit と同様、部分木を辿る必要はない）
-    go (Cast _ ty) = Right (Just ty)
-    -- 配列リテラルの型は要素の型を単一化したもの（全要素が無型リテラルなら i64）を要素型とする配列
+    go (Cast _ ty) = Right (ITKnown ty)
+    -- 配列リテラルの型は要素の型を単一化したものを要素型とする配列。
+    -- 要素の型が決まらなければ（全要素が無型リテラル）、要素の型の決まらない配列のまま他と単一化する
     go (ArrayLit es) = do
-      elemTy <- foldM (\acc e -> go e >>= unifyMaybeType acc) Nothing es
-      Right (Just (TArray (maybe (TyInt Signed W64) id elemTy) (length es)))
+      elemTy <- foldM (\acc e -> go e >>= unifyInferTy acc) ITIntLit es
+      Right (arrayInferTy (length es) elemTy)
     go (ArrayRepeat e lenExpr) = do
       elemTy <- go e
       n <- evalArrayLen env lenExpr
-      Right (Just (TArray (maybe (TyInt Signed W64) id elemTy) n))
+      Right (arrayInferTy n elemTy)
     -- a[i] の型は配列の要素型（p[i] のように配列へのポインタも自動デリファレンスする）
     go (Index base _) = do
       t <- go base
       case t of
-        Just (TArray elemTy _) -> Right (Just elemTy)
-        Just (TPtr (TArray elemTy _)) -> Right (Just elemTy)
-        Just (TSlice elemTy) -> Right (Just elemTy)
-        Just other -> Left ("cannot index into a value of type " ++ typeName other)
-        Nothing -> Left "cannot index into a value of type integer literal"
+        ITKnown (TArray elemTy _) -> Right (ITKnown elemTy)
+        ITKnown (TPtr (TArray elemTy _)) -> Right (ITKnown elemTy)
+        ITKnown (TSlice elemTy) -> Right (ITKnown elemTy)
+        ITArray elemTy _ -> Right elemTy
+        ITKnown other -> Left ("cannot index into a value of type " ++ typeName other)
+        ITIntLit -> Left "cannot index into a value of type integer literal"
     -- &lvalue の型は lvalue 自身の型を TPtr で包んだもの（placeType に委譲する）
     go (AddrOf e) = do
       pointeeTy <- placeType fnSigs env e
       checkNotSlicePointee pointeeTy
-      Right (Just (TPtr pointeeTy))
+      Right (ITKnown (TPtr pointeeTy))
     -- e.len() の型は usize（受け手の型の検査は methodRecvType に委譲する）
     go (MethodCall recv name args) = do
       t <- go recv
-      recvTy <- methodRecvType t name args
-      Right (Just (methodResultType name recvTy))
+      recvTy <- methodRecvType (inferTyToMaybe t) name args
+      Right (ITKnown (methodResultType name recvTy))
     --  *ptr の型は ptr 自身の型からポインタを一枚剥がしたもの
     go (Deref e) = do
       t <- go e
       case t of
-        Just (TPtr inner) -> Right (Just inner)
-        Just other -> Left ("type mismatch: expected pointer, found " ++ typeName other)
-        Nothing -> Left "type mismatch: cannot dereference an untyped literal"
+        ITKnown (TPtr inner) -> Right (ITKnown inner)
+        ITIntLit -> Left "type mismatch: cannot dereference an untyped literal"
+        other -> Left ("type mismatch: expected pointer, found " ++ typeName (defaultInferTy other))
     -- 呼び出しの型は常にシグネチャの戻り値型で確定する（算術演算と異なり、引数の型を
     -- 単一化する必要はない。各引数の型検査はcompileExprTyped側で行う）
     go (Call "main" _) = Left "cannot call main"
@@ -741,22 +786,22 @@ inferMaybeType fnSigs env expr = do
                     ++ ", found "
                     ++ show (length args)
                 )
-          | otherwise -> Right (Just retTy)
+          | otherwise -> Right (ITKnown retTy)
     -- ブロックの型は末尾式の型（ブロック内の宣言を加えた Env で推論する）
     go (Block body) = bodyType body
     -- if の型は各分岐の本体の型を単一化したもの（else が無ければ else { () } とみなす）
     go (If branches maybeElse) = do
       tys <- mapM bodyType (map snd branches ++ [maybe ([], UnitLit) id maybeElse])
-      foldM unifyMaybeType Nothing tys
+      foldM unifyInferTy ITIntLit tys
     -- while の値は常に ()
-    go (While _ _) = Right (Just TUnit)
+    go (While _ _) = Right (ITKnown TUnit)
     bodyType (stmts, tailExpr) = do
       env' <- blockEnv fnSigs env stmts
-      inferMaybeType fnSigs env' tailExpr
+      inferTyOf fnSigs env' tailExpr
     combine a b = do
       ta <- go a
       tb <- go b
-      unifyMaybeType ta tb
+      unifyInferTy ta tb
 
 -- メソッド呼び出しの受け手の型を検査して返す。受け付けるのは配列・配列へのポインタ・スライス・&str の len() と、
 -- &str の as_ptr() だけ
@@ -791,7 +836,7 @@ checkNotSlicePointee _ = Right ()
 
 -- 最後まで未確定なら i64 をデフォルトとする。
 inferType :: FnSigs -> Env -> Expr -> Either String Type
-inferType fnSigs env expr = maybe (TyInt Signed W64) id <$> inferMaybeType fnSigs env expr
+inferType fnSigs env expr = defaultInferTy <$> inferTyOf fnSigs env expr
 
 -- 比較演算の被演算子同士の共通の型を決定する（外側の expected とは独立に推論する）。
 -- 片方が配列リテラルなら、リテラルの要素の型は他方の型に合わせる（無型の配列リテラルを [i64; N] と推論しないため）。
@@ -814,10 +859,11 @@ operandType fnSigs env a b = case (isArrayLiteral a, isArrayLiteral b) of
     elemTy <- unifyMaybeType ea eb
     n <- literalLen a
     Right (TArray (maybe (TyInt Signed W64) id elemTy) n)
+  -- ブロック・if の中の配列リテラルも他方に合わせる（要素の型の決まらない配列のまま単一化する。docs/step049.md 1.3）
   (False, False) -> do
-    ta <- inferMaybeType fnSigs env a
-    tb <- inferMaybeType fnSigs env b
-    maybe (TyInt Signed W64) id <$> unifyMaybeType ta tb
+    ta <- inferTyOf fnSigs env a
+    tb <- inferTyOf fnSigs env b
+    defaultInferTy <$> unifyInferTy ta tb
   where
     mismatch ta tb = Left ("type mismatch: " ++ typeName ta ++ " and " ++ typeName tb)
     -- 配列リテラルの要素の型（要素が無型リテラルだけなら Nothing）

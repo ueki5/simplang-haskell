@@ -109,6 +109,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - キャスト `Cast e ty` の被演算子（結果型 `ty` は `expected` と厳密一致を要求）
   - 型注釈を省略した `let`（`SLetInferred`）と式文 `SExpr`（`inferType` = 未確定なら i64）
   - 配列の基底（`arrayBase`）、`*e` の場所式（`addressOf`）
+- 推論の本体は `inferTyOf` で、推論の途中の型 `InferTy`（確定した型 `ITKnown`、型の決まらない整数リテラル `ITIntLit`、要素の型の決まらない配列 `ITArray`）を返す。`[3, 4]` は `ITArray ITIntLit 2` のまま `unifyInferTy` で他と単一化し、`ITKnown [T; 2]` と単一化すれば `[T; 2]` になる。`inferMaybeType`（`ITIntLit` は `Nothing`）と `inferType` は、未確定の部分に既定の型（i64）を当てはめる `defaultInferTy` で `InferTy` から作る。`InferTy` は推論の内部だけで使い、型検査・命令列の生成は従来どおり `Type` を使う
 - `inferMaybeType` は `FnSigs -> Env` の純粋な関数のまま。ブロック `Block (stmts, t)` の型は、ブロック内の宣言だけをたどった Env（`blockEnv`。場所はダミーの `LLocal 0`）で `t` を推論して求める。if の型は各分岐の本体の型を同じ方法で求めて単一化する（else が無ければ `()` とも単一化する）。while の型は `()`。`&e` の型は、命令列を作らない `placeType` で求める
 - `if` / `while` の条件は `TBool` を期待型としてコンパイルする
 
@@ -152,7 +153,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 配列どうしの `==`・`!=`（`compileArrayCompare`）は、要素ごとに両辺の要素を読んで `ICmpNe` し、`IAdd W64` で足し合わせ、最後に `Push 0; ICmpEq`（`!=` は `ICmpNe`）で bool にする（分岐なしの展開）。両辺の準備と要素の読み出しは `arrayOperand` が作る：配列変数は要素へ直接（ローカルは `Load`、static は `LoadGlobalAddr` からの `LoadInd`）、`*e` は e を1回評価して先頭アドレスを cursor の下の一時スロットへ退避し、配列リテラルは cursor の下の一時領域へ格納する。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
 - 配列のコピー（`compileArrayCopy`）は、コピー元の型を検査し（配列リテラル・ブロック・if 以外は `inferMaybeType` で求めてコピー先と比べる）、コピー元の準備（`arrayOperand`）、コピー先の準備（`arrayDest`）の順に命令を並べ、要素ごとに「コピー元の要素を読む → コピー先の要素へ書く」を展開する。`arrayDest` はローカルの配列変数なら要素へ直接 `Store`、static なら `LoadGlobalAddr` からの `StoreInd`、`*p` なら p を1回評価して先頭アドレスをコピー元の一時領域の下の一時スロットへ退避し、そこからの `StoreInd` を作る。let の初期化（`compileLetInit`）は `compileArrayInto` で変数の領域へ直接書き込む。配列全体への代入（`SAssign`、`SAssignPlace` の `*p`）は常に `compileArrayCopy` で、右辺の配列リテラルは一時領域へ格納してから写す。`SAssignPlace` の `*p` は、右辺を先に評価するため `addressOf` を使わない
 - 配列の式の値を書き込み先（宣言中の let の変数か、名前の無い一時領域）へ書き込むのは `compileArrayInto`：配列リテラルは `compileArrayInit`、ブロックは文をコンパイルしてから末尾式を再帰で同じ書き込み先へ、if は `compileIf` の各分岐をブロックとして同じ書き込み先へ、それ以外は `compileArrayCopy`。ブロックの変数は書き込み先の下に置く。末尾式ごとにコピー先の型で検査するので、ブロック・if そのものの型は事前に検査しない。`arrayOperand` は配列リテラルとブロック・if を cursor の下の一時領域へ `compileArrayInto` で書き込むので、代入のコピー元と比較のオペランドの両方でブロック・if が使える
-- 比較の被演算子の型（`operandType`）は、片方が配列リテラルなら他方の型に合わせる（両方なら要素の型を単一化し、決まらなければ i64）。`inferMaybeType` の `Eq`・`Neq` も同じ判定を使う
+- 比較の被演算子の型（`operandType`）は、片方が配列リテラルなら他方の型に合わせる（両方なら要素の型を単一化し、決まらなければ i64）。どちらも直接の配列リテラルでなければ、`inferTyOf` で求めて `unifyInferTy` で単一化する（ブロック・if の中のリテラルも他方に合わせる）。`inferMaybeType` の `Eq`・`Neq` も同じ判定を使う
 - `e.len()`（`MethodCall`）は、受け手が配列なら `Push N`、配列へのポインタなら式を評価して捨ててから `Push N`、スライスの変数なら長さのスロットを `Load`、それ以外のスライスの式なら評価して `INip`（2段目の先頭ポインタを捨てる）。受け手の型の検査は `methodRecvType`
 
 ### 5.7 複数スロットの値とスライス
