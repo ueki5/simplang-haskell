@@ -161,6 +161,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 値が操作スタック・引数の位置で占める8バイトのスロットの数を `slotCount :: Type -> Int` で求める（スライスと `&str` は 2、それ以外は 1）。変数の格納場所は `stackBytes`（スライスと `&str` は16バイト。先頭ポインタが `off`、長さが `off+8`）
 - ローカル変数の読み書きは `loadLocal` / `storeLocal` がスロットごとの `Load` / `Store` に展開する（書き込みは最上段の最後のスロットから）。式文はスロット数だけ `IPop` する
 - 仮引数のスピル（`StoreArg i`）の i はスロットの通し番号で、スライスは2つの引数の位置を使う。レジスタとスタックにまたがって分かれてもよい（Rust と同じ）
+- 配列の値渡し：呼び出し側は、配列の実引数ごとに cursor の下の一時領域へ `compileArrayInto` で写しを作り、`LoadAddr 一時領域` を積む（1スロット）。後の実引数はその下を cursor にしてコンパイルする。呼ばれる側（`compileFnDecl`）は、配列の仮引数の先頭アドレスを仮引数の領域の下の一時スロット（仮引数ごとに別）へ `StoreArg i W64` し、すべての引数をスピルした後に、要素ごとに `Load W64 一時スロット`（+ オフセット）・`LoadInd`・`Store` で仮引数の領域へ写す（写す命令列が引数レジスタを壊しうるため）。仮引数はローカルの配列変数（`LLocal`）になり、本体の変数は仮引数の領域の直下から置く（一時スロットは再利用される）
 - 呼び出しは `ICall 名前 引数のスロット数 戻り値のスロット数`。fn の命令列は戻り値の型と一緒に codegen へ渡す（`cmFns`）
 - 期待型が `TSlice T` で、式の推論型が `TPtr (TArray T N)` なら、`compileExprTyped` の入口で式を配列へのポインタとしてコンパイルし `Push N` を続ける（unsized coercion。型推論 `inferMaybeType` では変換しない）
 - スライスへのポインタ（`&s`）は `checkNotSlicePointee` でエラー、スライスどうしの比較は `compileCompare` でエラー、main の戻り値のスライスは `buildFnSigs` でエラーにする
