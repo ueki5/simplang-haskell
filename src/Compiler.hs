@@ -369,7 +369,9 @@ type LoopCtx = Maybe (String, String)
 -- returnの使用はコンパイルエラーとなる。LoopCtxと同じ理由で普通の値として渡す：
 -- ブロック/if分岐/while本体へは変更せずそのまま素通しし（returnは常に直近の外側“関数”から戻るため、
 -- ループを跨いでも値を保ち続ける必要がある）、関数本体に入るときだけ新しい値に差し替える。
-type ReturnCtx = Maybe (String, Type, String)
+-- (fn 名, 戻り値の型, fn 末尾ラベル, 配列を返す fn の戻り先スロット)。戻り先スロットは、呼び出し側から隠し引数で
+-- 渡された戻り先のアドレスを置くローカルのスロット（docs/step051.md 1.3）
+type ReturnCtx = Maybe (String, Type, String, Maybe Int)
 
 -- 文・式のコンパイルの文脈。ブロック式が文を含むため、式のコンパイルも文と同じ文脈を必要とする
 -- （cursor はブロック内の let の配置、LoopCtx/ReturnCtx はブロック内の break/continue/return に使う）
@@ -471,15 +473,20 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
       pure (env, cursor, acc ++ [JmpDrop lbl])
     -- return expr;（値を積んだまま fn 末尾へ飛ぶ。その下に残った値はエピローグの leave が捨てる）
     step (env, cursor, acc) (SReturn expr) = do
-      (fnName, retTy, endLabel) <- lift (maybe (Left "return used outside function") Right (ctxReturn ctx0))
+      (fnName, retTy, endLabel, retSlot) <- lift (maybe (Left "return used outside function") Right (ctxReturn ctx0))
       lift (checkNoLocalRef fnSigs fnName env expr)
-      instrs <- compileExprTyped (at env cursor) retTy expr
+      instrs <- compileReturnValue (at env cursor) retTy retSlot expr
       pure (env, cursor, acc ++ instrs ++ [Jmp endLabel])
     -- expr;（letの型注釈省略と同じ規則で型を決めてコンパイルし、値は捨てる）
+    -- 値が配列なら、cursor の下の一時領域へ書き込んで捨てる（docs/step051.md 1.5）
     step (env, cursor, acc) (SExpr expr) = do
       ty <- lift (inferType fnSigs env expr)
-      instrs <- compileExprTyped (at env cursor) ty expr
-      pure (env, cursor, acc ++ instrs ++ replicate (slotCount ty) IPop)
+      instrs <- case ty of
+        TArray _ _ -> do
+          let off = cursor - stackBytes ty
+          compileArrayInto (at env off) ty (DestLocal off) expr
+        _ -> (++ replicate (slotCount ty) IPop) <$> compileExprTyped (at env cursor) ty expr
+      pure (env, cursor, acc ++ instrs)
 
 -- ブロック式 `{ stmts; t }`：新しいスコープで文の列をコンパイルし、その後の Env/cursor で末尾式を期待型でコンパイルする。
 -- 呼び出し側の Env/cursor は変えないので、スコープアウトとスタック領域の巻き戻しが同時に実現される
@@ -508,9 +515,7 @@ compileUnitExpr ctx e = (++ [IPop]) <$> compileExprTyped ctx TUnit e
 -- let の初期化式をコンパイルし、オフセット off の変数へストアする命令列を返す。
 -- 配列型は compileArrayInto で変数の領域へ直接書き込み、それ以外は式を評価して1回ストアする
 compileLetInit :: Ctx -> Type -> Int -> Expr -> CompileM [Instr]
-compileLetInit _ (TArray (TSlice _) _) _ _ = failC "array of slices is not supported"
-compileLetInit _ (TArray TStr _) _ _ = failC "array of str is not supported"
-compileLetInit ctx ty@(TArray _ _) off expr = compileArrayInto ctx ty off expr
+compileLetInit ctx ty@(TArray _ _) off expr = compileArrayInto ctx ty (DestLocal off) expr
 compileLetInit ctx ty off expr = do
   instrs <- compileExprTyped ctx ty expr
   pure (instrs ++ storeLocal ty off)
@@ -587,10 +592,18 @@ compileFnDecl fnSigs globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
   let params = zip (map fst paramDecls) paramTys
       (assigned, paramEnv, paramCursor) = allocParams params
       env0 = [paramEnv, globals]
-      -- 配列の仮引数は、渡された先頭アドレスを置く一時スロットを仮引数の領域の下に1つずつ取る（docs/step050.md 1.3）
-      arraySlots = Map.fromList (zip [n | (n, _, TArray _ _) <- assigned] [paramCursor - 8, paramCursor - 16 ..])
-      -- 引数の位置はスロットの通し番号（スライスは先頭ポインタと長さで2つ使う。配列は先頭アドレスの1つ）
-      spillTargets = concat [maybe [(storageWidth ty, o) | o <- slotOffsets ty off] (\slot -> [(W64, slot)]) (Map.lookup n arraySlots) | (n, off, ty) <- assigned]
+      -- 配列を返す fn は、隠し引数（第1引数）の戻り先のアドレスを置く戻り先スロットを仮引数の領域の下に取る。
+      -- 本体の間ずっと使うので、本体の変数はその下から置く（docs/step051.md 1.3）
+      retSlot = case retTy of
+        TArray _ _ -> Just (paramCursor - 8)
+        _ -> Nothing
+      bodyCursor = maybe paramCursor id retSlot
+      -- 配列の仮引数は、渡された先頭アドレスを置く一時スロットをその下に1つずつ取る（docs/step050.md 1.3）
+      arraySlots = Map.fromList (zip [n | (n, _, TArray _ _) <- assigned] [bodyCursor - 8, bodyCursor - 16 ..])
+      -- 引数の位置はスロットの通し番号（戻り先のアドレスが第1引数。スライスは先頭ポインタと長さで2つ使う。配列は先頭アドレスの1つ）
+      spillTargets =
+        [(W64, slot) | Just slot <- [retSlot]]
+          ++ concat [maybe [(storageWidth ty, o) | o <- slotOffsets ty off] (\slot -> [(W64, slot)]) (Map.lookup n arraySlots) | (n, off, ty) <- assigned]
       spillInstrs = zipWith (\i (w, off) -> StoreArg i w off) [0 ..] spillTargets
       -- すべての引数をスピルした後に、配列の仮引数を渡されたアドレスの先から仮引数の領域へ写す
       -- （写す命令列は引数レジスタを壊しうるため）
@@ -602,11 +615,17 @@ compileFnDecl fnSigs globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
             let w = storageWidth elemTy
                 size = widthBytes w
           ]
-      ctx0 = Ctx fnSigs env0 paramCursor Nothing (Just (name, retTy, endLabel))
+      ctx0 = Ctx fnSigs env0 bodyCursor Nothing (Just (name, retTy, endLabel, retSlot))
   (env1, cursor1, stmtInstrs) <- compileStmtsFrom ctx0 stmts
   lift (checkNoLocalRef fnSigs name env1 tailExpr)
-  tailInstrs <- compileExprTyped ctx0 {ctxEnv = env1, ctxCursor = cursor1} retTy tailExpr
+  tailInstrs <- compileReturnValue ctx0 {ctxEnv = env1, ctxCursor = cursor1} retTy retSlot tailExpr
   pure (name, retTy, spillInstrs ++ copyInstrs ++ stmtInstrs ++ tailInstrs ++ [Label endLabel])
+
+-- fn から返す値（return の式・末尾式）を積む命令列。配列を返す fn では、戻り値を戻り先スロットが指す先
+-- （呼び出し側が用意した戻り先）へ書き込み、戻り先のアドレスを積む（epilogue が %rax で返す。docs/step051.md 1.3）
+compileReturnValue :: Ctx -> Type -> Maybe Int -> Expr -> CompileM [Instr]
+compileReturnValue ctx retTy@(TArray _ _) (Just slot) e = (++ [Load W64 slot]) <$> compileArrayInto ctx retTy (DestIndirect slot) e
+compileReturnValue ctx retTy _ e = compileExprTyped ctx retTy e
 
 -- 関数から返す式（return式・末尾式）が、直接その関数のローカル変数（仮引数を含む）を指すポインタで
 -- あればエラーとする（関数から戻るとスタックフレームが破棄され、ダングリングポインタになるため）。
@@ -994,26 +1013,19 @@ buildFnSigs modName globals fnDecls externs = do
           Right (name, (paramTys, retTy'))
       )
       fnDecls
-  -- 配列の値返しは扱わない（仮引数の配列は値渡し。docs/step050.md）。
+  -- 仮引数の配列は値渡し（docs/step050.md）、戻り値の配列は値返し（docs/step051.md）。
   -- 要素がスライス・&str の配列は、let と同じく作れない
-  mapM_
-    ( \(name, (paramTys, retTy)) -> do
-        when (isArrayType retTy) $
-          Left ("array type is not allowed in function signature (pass &[T; N] instead): " ++ name)
-        mapM_ checkArrayElem paramTys
-    )
-    sigs
-  -- main の戻り値は表示して終了するが、スライスの表示形式は無い
+  mapM_ (\(_, (paramTys, retTy)) -> mapM_ checkArrayElem (retTy : paramTys)) sigs
+  -- main の戻り値は表示して終了するが、スライス・配列の表示形式は無い
   case lookup "main" sigs of
     Just (_, retTy@(TSlice _)) -> Left ("invalid return type for main: " ++ typeName retTy)
+    Just (_, retTy@(TArray _ _)) -> Left ("invalid return type for main: " ++ typeName retTy)
     _ -> Right ()
   pure (Map.fromList ([(name, FnSig paramTys retTy (symbol name) False) | (name, (paramTys, retTy)) <- sigs] ++ externSigs))
   where
     env = [globals]
     symbol "main" = "main"
     symbol name = mangle modName name
-    isArrayType (TArray _ _) = True
-    isArrayType _ = False
     checkArrayElem (TArray (TSlice _) _) = Left "array of slices is not supported"
     checkArrayElem (TArray TStr _) = Left "array of str is not supported"
     checkArrayElem _ = Right ()
@@ -1228,7 +1240,7 @@ resolveType env = traverse (evalArrayLen env)
 -- 期待する型（expected）を一様に伝播させながら命令を抽出する。
 -- Var の実際の型が expected と食い違えば型不一致エラーとする。
 -- 算術演算・整数リテラルは整数型（intRepr が Just を返す型）専用、Not/BoolLit/Eq/Neq は TBool 専用であり、
--- expected と食い違えばその場でエラーとする。配列型は値として扱えない（letの初期化は compileArrayInit が担う）。
+-- expected と食い違えばその場でエラーとする。配列型は値として扱えない（配列の書き込みは compileArrayInto が担う）。
 compileExprTyped :: Ctx -> Type -> Expr -> CompileM [Instr]
 -- 期待型がスライスの箇所では、&[T; N] 型の式を &[T] へ変換する（Rust の unsized coercion）。
 -- 式を配列へのポインタとしてコンパイルし、長さ N を積んで (先頭ポインタ, 長さ) の2スロットにする
@@ -1341,23 +1353,16 @@ compileExprTyped ctx expected (Call name args) =
                 ++ ", found "
                 ++ show (length args)
             )
+      -- 配列を返す fn の呼び出しは、戻り先を渡す compileArrayInto（compileArrayCall）だけが扱う
+      | TArray _ _ <- retTy -> failC "array cannot be used as a value: function call"
       | otherwise -> do
-          -- 実引数は左から順にコンパイルする。配列の実引数は cursor の下の一時領域に写しを作ってその先頭アドレスを積み、
-          -- 後の実引数はその下を cursor にする（後の実引数の評価が写しを壊さないように。docs/step050.md 1.1）
-          let compileArg (cursor, acc) (ty, arg) = case ty of
-                TArray _ _ -> do
-                  let off = cursor - stackBytes ty
-                  instrs <- compileArrayInto ctx {ctxCursor = off} ty off arg
-                  pure (off, acc ++ instrs ++ [LoadAddr off])
-                _ -> do
-                  instrs <- compileExprTyped ctx {ctxCursor = cursor} ty arg
-                  pure (cursor, acc ++ instrs)
-          (_, argInstrs) <- foldM compileArg (ctxCursor ctx, []) (zip paramTys args)
+          argInstrs <- compileCallArgs ctx paramTys args
           pure
             ( argInstrs
                 ++ [ICall sym (sum (map slotCount paramTys)) (slotCount retTy)]
                 ++ (if isExtern then externRetFixup retTy else [])
             )
+
 -- [let ]xxx = &lvalue;（lvalueの実効アドレスを計算する。expectedはlvalue自身の型をTPtrで包んだものでなければならない）
 compileExprTyped ctx expected (AddrOf e) = do
   (pointeeTy, instrs) <- addressOf ctx e
@@ -1394,7 +1399,7 @@ compileExprTyped ctx expected (MethodCall recv name args) = do
     (Deref e, TArray elemTy n) -> (++ [IPop, Push n]) <$> compileExprTyped ctx (TPtr (TArray elemTy n)) e
     (_, TPtr (TArray _ n)) -> (++ [IPop, Push n]) <$> compileExprTyped ctx recvTy recv
     _ -> failC ("no method named " ++ name ++ " for type " ++ typeName recvTy)
--- 配列リテラルは let の初期化式（compileArrayInit）でのみ使える
+-- 配列リテラルは配列の書き込み（compileArrayInto）でのみ使える
 compileExprTyped _ _ (ArrayLit _) = failC "array literal can only be used to initialize a let variable"
 compileExprTyped _ _ (ArrayRepeat _ _) = failC "array literal can only be used to initialize a let variable"
 -- [let ]xxx = { stmts; e };（値は末尾式。期待型はそのまま末尾式へ伝播する）
@@ -1493,9 +1498,9 @@ compileArrayCompare ctx arrTy l r finalCmp = do
 -- 配列の比較のオペランドの (準備の命令列, 要素 i を積む命令列, 後に使う cursor) を返す。
 --   a  （配列型の変数）  → 準備なし。ローカルは要素へ直接 Load、static は LoadGlobalAddr からの LoadInd
 --   *e （e: &[T; N]）     → e を1回だけ評価して先頭アドレスを一時スロットへ退避し、要素ごとにそこから LoadInd
---   [..]（配列リテラル）・配列を返すブロック・if
+--   [..]（配列リテラル）・配列を返すブロック・if・関数呼び出し
 --                         → cursor の下の一時領域へ書き込み（compileArrayInto）、ローカルの配列変数と同じく読む
--- それ以外（関数呼び出しなど）は compileExprTyped に渡し、従来のエラーにする
+-- それ以外は compileExprTyped に渡し、従来のエラーにする
 arrayOperand :: Ctx -> Type -> Expr -> CompileM ([Instr], Int -> [Instr], Int)
 arrayOperand ctx ty e = case e of
   Var name
@@ -1510,9 +1515,9 @@ arrayOperand ctx ty e = case e of
     instrs <- compileExprTyped ctx {ctxCursor = slot} (TPtr ty) p
     pure (instrs ++ [Store W64 slot], \i -> Load W64 slot : offsetBy i ++ [LoadInd w], slot)
   _
-    | isArrayLiteral e || isBlockOrIf e -> do
+    | isArrayLiteral e || isBlockOrIf e || isCall e -> do
         let off = cursor - stackBytes ty
-        instrs <- compileArrayInto ctx {ctxCursor = off} ty off e
+        instrs <- compileArrayInto ctx {ctxCursor = off} ty (DestLocal off) e
         pure (instrs, \i -> [Load w (off + i * size)], off)
   _ -> compileExprTyped ctx ty e >> failC ("array cannot be used as a value: " ++ show e)
   where
@@ -1521,22 +1526,85 @@ arrayOperand ctx ty e = case e of
     size = widthBytes w
     offsetBy i = addOffset (i * size)
 
--- 配列の式の値を、書き込み先 off の領域へ書き込む命令列を作る（docs/step048.md 1.1）。
--- 書き込み先は、ソース上の名前から読み書きされない領域（宣言中の let の変数・名前の無い一時領域）に限る。
--- ctx の cursor は off 以下でなければならない（ブロックの変数を書き込み先の下に置くため）。
---   配列リテラル         → 要素ごとに off からのオフセットへ格納（compileArrayInit）
---   ブロック { stmts; e } → 新しいスコープで stmts をコンパイルし、末尾式 e を off へ書き込む
---   if                   → 各分岐の本体をブロックとして off へ書き込む（else が無ければ () なので型エラー）
---   それ以外             → 配列のコピー（compileArrayCopy）で off へ写す
-compileArrayInto :: Ctx -> Type -> Int -> Expr -> CompileM [Instr]
-compileArrayInto ctx ty off e = case (e, ty) of
-  (Block (stmts, tailExpr), _) -> do
+-- 実引数を左から順にコンパイルする。配列の実引数は cursor の下の一時領域に写しを作ってその先頭アドレスを積み、
+-- 後の実引数はその下を cursor にする（後の実引数の評価が写しを壊さないように。docs/step050.md 1.1）
+compileCallArgs :: Ctx -> [Type] -> [Expr] -> CompileM [Instr]
+compileCallArgs ctx paramTys args = snd <$> foldM compileArg (ctxCursor ctx, []) (zip paramTys args)
+  where
+    compileArg (cursor, acc) (ty, arg) = case ty of
+      TArray _ _ -> do
+        let off = cursor - stackBytes ty
+        instrs <- compileArrayInto ctx {ctxCursor = off} ty (DestLocal off) arg
+        pure (off, acc ++ instrs ++ [LoadAddr off])
+      _ -> do
+        instrs <- compileExprTyped ctx {ctxCursor = cursor} ty arg
+        pure (cursor, acc ++ instrs)
+
+-- 配列の式の値を、書き込み先 dest へ書き込む命令列を作る（docs/step048.md 1.1・step051.md 1.3）。
+-- 書き込み先は、ソース上の名前から読み書きされない領域に限る：ローカルの領域 DestLocal off（宣言中の let の変数・
+-- 名前の無い一時領域。ctx の cursor は off 以下でなければならない）か、配列を返す fn の戻り先 DestIndirect slot。
+--   配列リテラル         → 要素ごとに書き込み先へ格納（compileArrayLit）
+--   ブロック { stmts; e } → 新しいスコープで stmts をコンパイルし、末尾式 e を書き込み先へ書き込む
+--   if                   → 各分岐の本体をブロックとして書き込み先へ書き込む（else が無ければ () なので型エラー）
+--   配列を返す fn の呼び出し → 書き込み先を戻り先として渡して呼ぶ（compileArrayCall）
+--   それ以外             → 配列のコピー（compileArrayCopy）で書き込み先へ写す
+compileArrayInto :: Ctx -> Type -> ArrayDest -> Expr -> CompileM [Instr]
+compileArrayInto _ (TArray (TSlice _) _) _ _ = failC "array of slices is not supported"
+compileArrayInto _ (TArray TStr _) _ _ = failC "array of str is not supported"
+compileArrayInto ctx ty dest e = case e of
+  Block (stmts, tailExpr) -> do
     (env', cursor', instrs) <- compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
-    tailInstrs <- compileArrayInto ctx {ctxEnv = env', ctxCursor = cursor'} ty off tailExpr
+    tailInstrs <- compileArrayInto ctx {ctxEnv = env', ctxCursor = cursor'} ty dest tailExpr
     pure (instrs ++ tailInstrs)
-  (If branches maybeElse, _) -> compileIf ctx (compileArrayInto ctx ty off . Block) branches maybeElse
-  (_, TArray elemTy len) | isArrayLiteral e -> compileArrayInit ctx elemTy len off e
-  _ -> compileArrayCopy ctx ty (DestLocal off) e
+  If branches maybeElse -> compileIf ctx (compileArrayInto ctx ty dest . Block) branches maybeElse
+  Call name args -> compileArrayCall ctx ty dest name args
+  _ | isArrayLiteral e -> compileArrayLit ctx ty dest e
+  _ -> compileArrayCopy ctx ty dest e
+
+-- 配列を返す fn の呼び出し。書き込み先のアドレスを隠し引数（第1引数）として積み、通常の実引数を続けて呼ぶ。
+-- 戻ってきた戻り先のアドレス（%rax）は使わずに捨てる（docs/step051.md 1.1）
+compileArrayCall :: Ctx -> Type -> ArrayDest -> String -> [Expr] -> CompileM [Instr]
+compileArrayCall ctx ty dest name args = do
+  FnSig paramTys retTy sym _ <- lift (maybe (Left ("undeclared function: " ++ name)) Right (Map.lookup name (ctxSigs ctx)))
+  when (name == "main") $ failC "cannot call main"
+  when (retTy /= ty) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName retTy)
+  when (length paramTys /= length args) $
+    failC ("wrong number of arguments for " ++ name ++ ": expected " ++ show (length paramTys) ++ ", found " ++ show (length args))
+  destAddr <- case dest of
+    DestLocal off -> pure [LoadAddr off]
+    DestIndirect slot -> pure [Load W64 slot]
+    _ -> failC "internal error: invalid destination of array call"
+  argInstrs <- compileCallArgs ctx paramTys args
+  pure (destAddr ++ argInstrs ++ [ICall sym (1 + sum (map slotCount paramTys)) 1, IPop])
+
+-- 配列リテラルを要素ごとに書き込み先へ格納する。
+-- [e; N] は e を1回だけ評価して要素0へ格納し、残りの要素へはそれをコピーする（副作用は1回のみ）
+compileArrayLit :: Ctx -> Type -> ArrayDest -> Expr -> CompileM [Instr]
+compileArrayLit ctx ty dest initExpr = do
+  (_, write) <- arrayDest ctx ty dest
+  case initExpr of
+    ArrayLit es
+      | length es /= len -> lengthMismatch (length es)
+      | otherwise -> concat <$> zipWithM (\i e -> write i <$> compileExprTyped ctx elemTy e) [0 ..] es
+    ArrayRepeat e kExpr -> do
+      k <- lift (evalArrayLen (ctxEnv ctx) kExpr)
+      when (k /= len) $ lengthMismatch k
+      ei <- compileExprTyped ctx elemTy e
+      pure (write 0 ei ++ concat [write i readFirst | i <- [1 .. len - 1]])
+    _ -> failC "array must be initialized with an array literal"
+  where
+    (elemTy, len) = case ty of
+      TArray t n -> (t, n)
+      _ -> (ty, 0)
+    w = storageWidth elemTy
+    -- 書き込み済みの要素0を読む命令列
+    readFirst = case dest of
+      DestIndirect slot -> [Load W64 slot, LoadInd w]
+      DestLocal off -> [Load w off]
+      _ -> []
+    lengthMismatch :: Int -> CompileM a
+    lengthMismatch found =
+      failC ("array length mismatch: expected " ++ show len ++ ", found " ++ show found)
 
 -- ブロックか if か（配列を返しうる with-block 式）
 isBlockOrIf :: Expr -> Bool
@@ -1544,20 +1612,25 @@ isBlockOrIf (Block _) = True
 isBlockOrIf (If _ _) = True
 isBlockOrIf _ = False
 
+-- 関数呼び出しか
+isCall :: Expr -> Bool
+isCall (Call _ _) = True
+isCall _ = False
+
 -- 積まれたアドレスにバイト数 n を足す命令列（0 なら何もしない）
 addOffset :: Int -> [Instr]
 addOffset 0 = []
 addOffset n = [Push n, IAdd W64]
 
--- 配列のコピー先（ローカルの配列変数・static の配列変数・*p）
-data ArrayDest = DestLocal Int | DestStatic String | DestDeref Expr
+-- 配列のコピー先・書き込み先（ローカルの領域・static の配列変数・*p・配列を返す fn の戻り先スロットが指す先）
+data ArrayDest = DestLocal Int | DestStatic String | DestDeref Expr | DestIndirect Int
 
 -- 配列のコピー（let の初期化・配列全体への代入）。コピー元の型を検査し、右辺（コピー元）の準備、
 -- 左辺（コピー先）の準備の順に命令を並べ、要素ごとに読み出して書き込む命令列を展開する（docs/step046.md）。
 -- コピー元の準備は arrayOperand が担い、代入の右辺の配列リテラルは一時領域へ格納してから写す
 compileArrayCopy :: Ctx -> Type -> ArrayDest -> Expr -> CompileM [Instr]
 compileArrayCopy ctx ty dest src = do
-  -- 配列リテラルは格納するとき（compileArrayInit）に、ブロック・if は末尾式ごとに（compileArrayInto）、
+  -- 配列リテラルは格納するとき（compileArrayLit）に、ブロック・if は末尾式ごとに（compileArrayInto）、
   -- コピー先の型で検査する（ブロックの中のリテラルを [i64; N] と推論しないため。docs/step048.md 1.3）
   unless (isArrayLiteral src || isBlockOrIf src) $ do
     srcTy <- lift (inferMaybeType (ctxSigs ctx) (ctxEnv ctx) src)
@@ -1578,6 +1651,7 @@ compileArrayCopy ctx ty dest src = do
 --   ローカルの配列変数 → 要素へ直接 Store
 --   static の配列変数  → 値を積んでから LoadGlobalAddr からのオフセットを積み、StoreInd
 --   *p                 → p を1回だけ評価して先頭アドレスを一時スロットへ退避し、要素ごとに値を積んでからそこからのアドレスを積み、StoreInd
+--   戻り先スロット     → 値を積んでから、戻り先スロットのアドレスからのオフセットを積み、StoreInd
 arrayDest :: Ctx -> Type -> ArrayDest -> CompileM ([Instr], Int -> [Instr] -> [Instr])
 arrayDest ctx ty dest = case dest of
   DestLocal off -> pure ([], \i v -> v ++ [Store w (off + i * size)])
@@ -1586,6 +1660,7 @@ arrayDest ctx ty dest = case dest of
     let slot = ctxCursor ctx - 8
     instrs <- compileExprTyped ctx {ctxCursor = slot} (TPtr ty) p
     pure (instrs ++ [Store W64 slot], \i v -> v ++ Load W64 slot : addOffset (i * size) ++ [StoreInd w])
+  DestIndirect slot -> pure ([], \i v -> v ++ Load W64 slot : addOffset (i * size) ++ [StoreInd w])
   where
     w = storageWidth ty
     size = widthBytes w
@@ -1639,32 +1714,6 @@ arrayBase ctx base = do
       pure (elemTy, DynLen, instrs)
     (_, Just ty) -> failC ("cannot index into a value of type " ++ typeName ty)
     (_, Nothing) -> failC "cannot index into a value of type integer literal"
-
--- 配列型の let の初期化。要素ごとに静的なオフセット（先頭 off から要素サイズずつ）へ直接ストアする。
--- [e; N] は e を1回だけ評価して要素0へストアし、残りの要素へはそれをコピーする（副作用は1回のみ）
-compileArrayInit :: Ctx -> Type -> Int -> Int -> Expr -> CompileM [Instr]
-compileArrayInit ctx elemTy len off initExpr =
-  case initExpr of
-    ArrayLit es
-      | length es /= len -> lengthMismatch (length es)
-      | otherwise ->
-          concat
-            <$> zipWithM
-              (\i e -> (++ [Store w (elemOff i)]) <$> compileExprTyped ctx elemTy e)
-              [0 ..]
-              es
-    ArrayRepeat e kExpr -> do
-      k <- lift (evalArrayLen (ctxEnv ctx) kExpr)
-      when (k /= len) $ lengthMismatch k
-      ei <- compileExprTyped ctx elemTy e
-      pure (ei ++ [Store w (elemOff 0)] ++ concat [[Load w (elemOff 0), Store w (elemOff i)] | i <- [1 .. len - 1]])
-    _ -> failC "array must be initialized with an array literal"
-  where
-    w = storageWidth elemTy
-    elemOff i = off + i * widthBytes w
-    lengthMismatch :: Int -> CompileM a
-    lengthMismatch found =
-      failC ("array length mismatch: expected " ++ show len ++ ", found " ++ show found)
 
 -- 整数キャストの変換命令（Rustの as と同じビットの再解釈）。
 -- 32bitへの変換はキャスト先の符号で正規化する（縮小＝下位32bitの切り詰め、同幅の符号変更＝ビットの再解釈）。
