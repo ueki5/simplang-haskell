@@ -107,6 +107,7 @@ epilogue TUnit =
   ]
 -- main の戻り値に配列は使えない（buildFnSigs でエラーになる。配列を返す fn は epilogueRet で戻り先のアドレスを返す）
 epilogue (TArray _ _) = error "epilogue: array type cannot be the return type of main"
+epilogue (TStruct _) = error "epilogue: struct type cannot be the return type of main"
 -- main の戻り値にスライスは使えない（buildFnSigs でエラーになる）
 epilogue (TSlice _) = error "epilogue: slice type cannot be the return type of main"
 -- &str は printf("%.*s\n", 長さ, 先頭ポインタ) で表示する（操作スタックの最上段が長さ、その下が先頭ポインタ）

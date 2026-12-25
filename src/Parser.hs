@@ -1,5 +1,6 @@
-module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), Body, intRepr, tokenize, parse) where
+module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), StructDecl (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), Body, intRepr, tokenize, parse) where
 
+import Control.Monad (when)
 import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toUpper)
 import Data.List (stripPrefix)
 import Numeric (showHex)
@@ -24,6 +25,8 @@ data Token
   | TConst
   | TStatic
   | TPub
+  | -- `struct`（型の TStruct と区別するため Kw を付ける）
+    TStructKw
   | TExtern
   | -- 文字列リテラル `"..."`（import のパス指定にのみ使う。エスケープは無い）
     TString String
@@ -89,6 +92,10 @@ data Expr
     Index Expr Expr
   | -- メソッド呼び出し `e.name(args)`（受け付けるメソッドと型の組み合わせはcompile側で検査する）
     MethodCall Expr String [Expr]
+  | -- 構造体リテラル `Point { x: 1, y: 2 }`（フィールドは書いた順。`Point { x }` は `x: Var "x"` へ脱糖する）
+    StructLit String [(String, Expr)]
+  | -- フィールドの参照 `e.x`（e は構造体の場所か、構造体へのポインタ）
+    Field Expr String
   | -- ブロック式 `{ stmt* expr? }`（値は末尾式。末尾式の省略は UnitLit へ脱糖する）
     Block Body
   | -- if/else-if*/else? 式（分岐は [(条件式, 本体)] の列＋任意のelse本体。値は選ばれた分岐の末尾式で、else が無ければ else { () } とみなす）
@@ -141,6 +148,10 @@ data GlobalKind = GConst | GStatic
 data GlobalDecl = GlobalDecl Visibility GlobalKind String TypeExpr Expr
   deriving (Show, Eq)
 
+-- 構造体の定義: 名前, フィールド(名前, 型)の列（宣言順）
+data StructDecl = StructDecl String [(String, TypeExpr)]
+  deriving (Show, Eq)
+
 -- 1ソースファイル分のプログラム: 先頭の import の列（importを書いたソースからの相対パス）と、
 -- const/static の定義の列、fn 定義の列（const/static と fn は混在して書けるが、宣言順に意味は無い）。
 -- main は任意（単体コンパイルでは無くてもよく、リンクする全ソースでちょうど1つあればよい）
@@ -149,7 +160,9 @@ data Program = Program
     progGlobals :: [GlobalDecl],
     progFns :: [FnDecl],
     -- extern "C" ブロックで宣言した C の関数（全ブロックの宣言を出現順に並べたもの）
-    progExterns :: [ExternFn]
+    progExterns :: [ExternFn],
+    -- 構造体の定義
+    progStructs :: [StructDecl]
   }
   deriving (Show, Eq)
 
@@ -163,13 +176,15 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- ソースレベルの論理型。Width は整数のレジスタ幅を表すのに対し、
 -- Type はレジスタ幅を持たない bool・再帰的なポインタ型・配列型も含めたソース上の型を表す。
 -- TUsize は配列の添字用の型で、表現・命令列は u64 と同一だが u64 とは別の型として扱う（Rust準拠）。
--- TArray の要素型は配列以外の型のみ（ネストした配列は扱わない）。
+-- TArray の要素型にはスライス・&str 以外の型を置ける（配列の配列も可）。
+-- TStruct は構造体。名前だけを持ち、フィールドと配置は compile 側の表（Structs）で引く。組み込みの型名でない型名は、
+-- パース時にはすべて TStruct とし、定義の有無は compile 側で検査する（docs/step053.md 1.1）
 -- TUnit はユニット型 `()`（値は `()` のみ。実行時は bool と同じく32bitスロットに常に0を格納する）
 -- TSlice T はスライス `&[T]`（先頭ポインタと長さの組。`[T]` 単独の型は持たない）
 -- 配列の長さの表現 n でパラメータ化している。ソース上の型（TypeExpr）は長さを定数式のまま持ち、
 -- compile 側が const を評価した後で長さを数に解決した型（Type）にする（traverse で長さを評価する）
 -- TStr は &str（UTF-8 のバイト列への参照。先頭ポインタとバイト長の組で、&[u8] と同じ表現の別の型。str 単独の型は持たない）
-data TypeOf n = TyInt Signedness Width | TUsize | TBool | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr
+data TypeOf n = TyInt Signedness Width | TUsize | TBool | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TStruct String
   deriving (Show, Eq, Functor, Foldable, Traversable)
 
 -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラルで使う）
@@ -222,6 +237,7 @@ tokenize (c : cs)
             "import" -> (TImport :) <$> tokenize rest
             "const" -> (TConst :) <$> tokenize rest
             "static" -> (TStatic :) <$> tokenize rest
+            "struct" -> (TStructKw :) <$> tokenize rest
             "pub" -> (TPub :) <$> tokenize rest
             "extern" -> (TExtern :) <$> tokenize rest
             _ -> (TIdent ident :) <$> tokenize rest
@@ -386,8 +402,8 @@ type ParseResult a = Either String (a, [Token])
 parse :: [Token] -> Either String Program
 parse tokens = do
   (imports, rest) <- parseImports tokens
-  (globals, fns, externs) <- parseItems rest
-  Right (Program imports globals fns externs)
+  (globals, fns, externs, structs) <- parseItems rest
+  Right (Program imports globals fns externs structs)
 
 -- import-decl ::= 'import' STRING ';'
 parseImports :: [Token] -> ParseResult [FilePath]
@@ -398,38 +414,78 @@ parseImports (TImport : TString _ : _) = Left "expected ';' after import"
 parseImports (TImport : _) = Left "expected string literal after import"
 parseImports tokens = Right ([], tokens)
 
--- item*（const/static の定義、fn 定義、extern ブロックの宣言を、それぞれ出現順に集める）
-type Items = ([GlobalDecl], [FnDecl], [ExternFn])
+-- item*（const/static の定義、fn 定義、extern ブロックの宣言、構造体の定義を、それぞれ出現順に集める）
+type Items = ([GlobalDecl], [FnDecl], [ExternFn], [StructDecl])
 
 parseItems :: [Token] -> Either String Items
-parseItems [] = Right ([], [], [])
+parseItems [] = Right ([], [], [], [])
 parseItems (TPub : rest) = case rest of
   (t : _) | t `elem` [TFn, TConst, TStatic] -> parseItem Public rest
   -- Rust と同じく、公開範囲はブロックの中の宣言ごとに付ける
   (TExtern : _) -> Left "pub is not allowed on extern block (put pub on each declaration)"
+  (TStructKw : _) -> Left "pub struct is not supported"
   _ -> Left "expected 'fn', 'const' or 'static' after pub"
 parseItems tokens = parseItem Private tokens
 
 parseItem :: Visibility -> [Token] -> Either String Items
 parseItem vis (TFn : rest) = do
   (fnDecl, rest') <- parseFnDecl vis rest
-  (globals, fns, externs) <- parseItems rest'
-  Right (globals, fnDecl : fns, externs)
+  (globals, fns, externs, structs) <- parseItems rest'
+  Right (globals, fnDecl : fns, externs, structs)
 parseItem vis (TConst : rest) = parseGlobalItem vis GConst "const" rest
 parseItem vis (TStatic : rest) = parseGlobalItem vis GStatic "static" rest
 parseItem _ (TExtern : rest) = do
   (decls, rest') <- parseExternBlock rest
-  (globals, fns, externs) <- parseItems rest'
-  Right (globals, fns, decls ++ externs)
+  (globals, fns, externs, structs) <- parseItems rest'
+  Right (globals, fns, decls ++ externs, structs)
+parseItem _ (TStructKw : rest) = do
+  (decl, rest') <- parseStructDecl rest
+  (globals, fns, externs, structs) <- parseItems rest'
+  Right (globals, fns, externs, decl : structs)
 parseItem _ (TImport : _) = Left "import must appear before other definitions"
-parseItem _ (t : _) = Left ("expected 'fn', 'const', 'static' or 'extern' at top level, got: " ++ show t)
-parseItem _ [] = Right ([], [], [])
+parseItem _ (t : _) = Left ("expected 'fn', 'const', 'static', 'struct' or 'extern' at top level, got: " ++ show t)
+parseItem _ [] = Right ([], [], [], [])
 
 parseGlobalItem :: Visibility -> GlobalKind -> String -> [Token] -> Either String Items
 parseGlobalItem vis kind keyword tokens = do
   (decl, rest) <- parseGlobalDecl vis kind keyword tokens
-  (globals, fns, externs) <- parseItems rest
-  Right (decl : globals, fns, externs)
+  (globals, fns, externs, structs) <- parseItems rest
+  Right (decl : globals, fns, externs, structs)
+
+-- struct-decl ::= 'struct' IDENT '{' field (',' field)* ','? '}'（先頭の 'struct' は呼び出し側で消費済み）
+-- field       ::= IDENT ':' type
+parseStructDecl :: [Token] -> ParseResult StructDecl
+parseStructDecl tokens = do
+  (name, rest) <- expectIdent tokens
+  -- 組み込みの型名（str を含む）は定義できない
+  case parseType name :: Either String Type of
+    Right (TStruct _) -> Right ()
+    _ -> Left ("cannot redefine built-in type: " ++ name)
+  rest' <- expectToken TLBrace rest
+  (fields, rest'') <- parseBraceList field rest'
+  when (null fields) $ Left ("empty struct is not supported: " ++ name)
+  Right (StructDecl name fields, rest'')
+  where
+    field ts = do
+      (name, rest) <- expectIdent ts
+      case rest of
+        (TColon : rest') -> do
+          (ty, rest'') <- parseTypeAnnotation rest'
+          Right ((name, ty), rest'')
+        _ -> Left ("expected ':' and type after field name: " ++ name)
+
+-- (item (',' item)* ','?)? '}'（'{' は呼び出し側で消費済み。構造体の定義とリテラルで共用する）
+parseBraceList :: ([Token] -> ParseResult a) -> [Token] -> ParseResult [a]
+parseBraceList _ (TRBrace : rest) = Right ([], rest)
+parseBraceList item tokens = do
+  (x, rest) <- item tokens
+  case rest of
+    (TComma : rest') -> do
+      (xs, rest'') <- parseBraceList item rest'
+      Right (x : xs, rest'')
+    (TRBrace : rest') -> Right ([x], rest')
+    (t : _) -> Left ("expected ',' or '}', got: " ++ show t)
+    [] -> Left "expected ',' or '}', got end of input"
 
 -- extern-block ::= 'extern' STRING '{' extern-fn* '}'（先頭の 'extern' は呼び出し側で消費済み）。
 -- 呼び出し規約は C だけに対応する（Rust と異なり、ABI の文字列は省略できない）
@@ -617,7 +673,8 @@ parseType "u8" = Right (TyInt Unsigned W8)
 parseType "str" = Left "str type must be used behind a reference: &str"
 parseType "usize" = Right TUsize
 parseType "bool" = Right TBool
-parseType ty = Left ("unsupported type: " ++ ty)
+-- 組み込みの型名でなければ構造体名とみなす（定義の有無は compile 側で検査する）
+parseType ty = Right (TStruct ty)
 
 -- type ::= '&' 'str' | '&' '[' type ']' | '&' type | '[' type ';' expr ']' | '(' ')' | IDENT（IDENTは parseType でベース型に変換する）
 parseTypeAnnotation :: [Token] -> ParseResult TypeExpr
@@ -706,7 +763,7 @@ parseIfExpr tokens = do
 -- 条件式 + block の1分岐分（'if'/'else if' 共通）
 parseIfBranch :: [Token] -> ParseResult (Expr, Body)
 parseIfBranch tokens = do
-  (cond, rest) <- parseExpr tokens
+  (cond, rest) <- parseCond tokens
   rest' <- expectToken TLBrace rest
   (body, rest'') <- parseBlockBody rest'
   Right ((cond, body), rest'')
@@ -726,7 +783,7 @@ parseIfRest acc rest = Right (If acc Nothing, rest)
 -- while-expr ::= 'while' expr block（先頭の'while'は呼び出し側で消費済み）
 parseWhileExpr :: [Token] -> ParseResult Expr
 parseWhileExpr tokens = do
-  (cond, rest) <- parseExpr tokens
+  (cond, rest) <- parseCond tokens
   rest' <- expectToken TLBrace rest
   (body, rest'') <- parseBlockBody rest'
   Right (While cond body, rest'')
@@ -779,116 +836,124 @@ infixr 1  =
 infixr 0  $, $!
 -}
 
+-- 構造体リテラル `Point { ... }` を（括弧の外に）書けるか
+data StructLits = AllowStructLit | NoStructLit
+
 -- 式の抽出
 parseExpr :: [Token] -> ParseResult Expr
-parseExpr = parseEquality
+parseExpr = parseEquality AllowStructLit
+
+-- if・while の条件式の抽出。`if x { y }` の '{' を本体の始まりと読むため、括弧などの外には構造体リテラルを
+-- 書けない（Rust と同じ。docs/step053.md 1.4）。括弧・添字・実引数・ブロックの中は parseExpr で読むので書ける
+parseCond :: [Token] -> ParseResult Expr
+parseCond = parseEquality NoStructLit
 
 -- 等価・非等価の抽出（最低優先順位）
-parseEquality :: [Token] -> ParseResult Expr
-parseEquality tokens = do
-  (left, rest) <- parseComparison tokens
-  parseEqualityRest left rest
+parseEquality :: StructLits -> [Token] -> ParseResult Expr
+parseEquality sl tokens = do
+  (left, rest) <- parseComparison sl tokens
+  parseEqualityRest sl left rest
 
 -- equality ::= comparison (('==' | '!=') comparison)*
-parseEqualityRest :: Expr -> [Token] -> ParseResult Expr
-parseEqualityRest left (TEq : rest) = do
-  (right, rest') <- parseComparison rest
-  parseEqualityRest (Eq left right) rest'
-parseEqualityRest left (TNeq : rest) = do
-  (right, rest') <- parseComparison rest
-  parseEqualityRest (Neq left right) rest'
-parseEqualityRest left rest = Right (left, rest)
+parseEqualityRest :: StructLits -> Expr -> [Token] -> ParseResult Expr
+parseEqualityRest sl left (TEq : rest) = do
+  (right, rest') <- parseComparison sl rest
+  parseEqualityRest sl (Eq left right) rest'
+parseEqualityRest sl left (TNeq : rest) = do
+  (right, rest') <- parseComparison sl rest
+  parseEqualityRest sl (Neq left right) rest'
+parseEqualityRest _ left rest = Right (left, rest)
 
 -- 大小比較の抽出（等価より高い優先順位、加減算より低い優先順位）
-parseComparison :: [Token] -> ParseResult Expr
-parseComparison tokens = do
-  (left, rest) <- parseAdditive tokens
-  parseComparisonRest left rest
+parseComparison :: StructLits -> [Token] -> ParseResult Expr
+parseComparison sl tokens = do
+  (left, rest) <- parseAdditive sl tokens
+  parseComparisonRest sl left rest
 
 -- comparison ::= additive (('<' | '<=' | '>' | '>=') additive)*
-parseComparisonRest :: Expr -> [Token] -> ParseResult Expr
-parseComparisonRest left (TLt : rest) = do
-  (right, rest') <- parseAdditive rest
-  parseComparisonRest (Lt left right) rest'
-parseComparisonRest left (TLe : rest) = do
-  (right, rest') <- parseAdditive rest
-  parseComparisonRest (Le left right) rest'
-parseComparisonRest left (TGt : rest) = do
-  (right, rest') <- parseAdditive rest
-  parseComparisonRest (Gt left right) rest'
-parseComparisonRest left (TGe : rest) = do
-  (right, rest') <- parseAdditive rest
-  parseComparisonRest (Ge left right) rest'
-parseComparisonRest left rest = Right (left, rest)
+parseComparisonRest :: StructLits -> Expr -> [Token] -> ParseResult Expr
+parseComparisonRest sl left (TLt : rest) = do
+  (right, rest') <- parseAdditive sl rest
+  parseComparisonRest sl (Lt left right) rest'
+parseComparisonRest sl left (TLe : rest) = do
+  (right, rest') <- parseAdditive sl rest
+  parseComparisonRest sl (Le left right) rest'
+parseComparisonRest sl left (TGt : rest) = do
+  (right, rest') <- parseAdditive sl rest
+  parseComparisonRest sl (Gt left right) rest'
+parseComparisonRest sl left (TGe : rest) = do
+  (right, rest') <- parseAdditive sl rest
+  parseComparisonRest sl (Ge left right) rest'
+parseComparisonRest _ left rest = Right (left, rest)
 
 -- 加算・減算の抽出
-parseAdditive :: [Token] -> ParseResult Expr
-parseAdditive tokens = do
-  (left, rest) <- parseMultiplicative tokens
-  parseAdditiveRest left rest
+parseAdditive :: StructLits -> [Token] -> ParseResult Expr
+parseAdditive sl tokens = do
+  (left, rest) <- parseMultiplicative sl tokens
+  parseAdditiveRest sl left rest
 
 -- additive ::= multiplicative (('+' | '-') multiplicative)*
-parseAdditiveRest :: Expr -> [Token] -> ParseResult Expr
-parseAdditiveRest left (TPlus : rest) = do
-  (right, rest') <- parseMultiplicative rest
-  parseAdditiveRest (Add left right) rest'
-parseAdditiveRest left (TMinus : rest) = do
-  (right, rest') <- parseMultiplicative rest
-  parseAdditiveRest (Sub left right) rest'
-parseAdditiveRest left rest = Right (left, rest)
+parseAdditiveRest :: StructLits -> Expr -> [Token] -> ParseResult Expr
+parseAdditiveRest sl left (TPlus : rest) = do
+  (right, rest') <- parseMultiplicative sl rest
+  parseAdditiveRest sl (Add left right) rest'
+parseAdditiveRest sl left (TMinus : rest) = do
+  (right, rest') <- parseMultiplicative sl rest
+  parseAdditiveRest sl (Sub left right) rest'
+parseAdditiveRest _ left rest = Right (left, rest)
 
 -- 乗算・除算の抽出
-parseMultiplicative :: [Token] -> ParseResult Expr
-parseMultiplicative tokens = do
-  (left, rest) <- parseCast tokens
-  parseMultiplicativeRest left rest
+parseMultiplicative :: StructLits -> [Token] -> ParseResult Expr
+parseMultiplicative sl tokens = do
+  (left, rest) <- parseCast sl tokens
+  parseMultiplicativeRest sl left rest
 
 -- キャストの抽出（単項演算子より低く、乗除算より高い優先順位。左結合で連鎖できる）
 -- cast ::= factor ('as' type)*
-parseCast :: [Token] -> ParseResult Expr
-parseCast tokens = do
-  (expr, rest) <- parseFactor tokens
-  parseCastRest expr rest
+parseCast :: StructLits -> [Token] -> ParseResult Expr
+parseCast sl tokens = do
+  (expr, rest) <- parseFactor sl tokens
+  parseCastRest sl expr rest
 
-parseCastRest :: Expr -> [Token] -> ParseResult Expr
-parseCastRest expr (TAs : rest) = do
+parseCastRest :: StructLits -> Expr -> [Token] -> ParseResult Expr
+parseCastRest sl expr (TAs : rest) = do
   (tyExpr, rest') <- parseTypeAnnotation rest
   -- キャスト先は整数型だけなので、長さ（配列）を含まない解決済みの型にできる
   case traverse (const Nothing) tyExpr >>= \ty -> ty <$ intRepr ty of
-    Just ty -> parseCastRest (Cast expr ty) rest'
+    Just ty -> parseCastRest sl (Cast expr ty) rest'
     Nothing -> Left "invalid cast target: only integer types (i32/i64/u32/u64/usize) are allowed"
-parseCastRest expr rest = Right (expr, rest)
+parseCastRest _ expr rest = Right (expr, rest)
 
 -- multiplicative ::= cast (('*' | '/') cast)*
-parseMultiplicativeRest :: Expr -> [Token] -> ParseResult Expr
-parseMultiplicativeRest left (TStar : rest) = do
-  (right, rest') <- parseCast rest
-  parseMultiplicativeRest (Mul left right) rest'
-parseMultiplicativeRest left (TSlash : rest) = do
-  (right, rest') <- parseCast rest
-  parseMultiplicativeRest (Div left right) rest'
-parseMultiplicativeRest left rest = Right (left, rest)
+parseMultiplicativeRest :: StructLits -> Expr -> [Token] -> ParseResult Expr
+parseMultiplicativeRest sl left (TStar : rest) = do
+  (right, rest') <- parseCast sl rest
+  parseMultiplicativeRest sl (Mul left right) rest'
+parseMultiplicativeRest sl left (TSlash : rest) = do
+  (right, rest') <- parseCast sl rest
+  parseMultiplicativeRest sl (Div left right) rest'
+parseMultiplicativeRest _ left rest = Right (left, rest)
 
 -- factor ::= '-' factor | '!' factor | '&' factor | '*' factor | postfix
 -- （添字 '[' ']' は後置演算子として単項演算子より強く結合する。`-a[0]` は `-(a[0])`、`&a[i]` は `&(a[i])`）
-parseFactor :: [Token] -> ParseResult Expr
-parseFactor (TMinus : rest) = do
-  (expr, rest') <- parseFactor rest
+parseFactor :: StructLits -> [Token] -> ParseResult Expr
+parseFactor sl (TMinus : rest) = do
+  (expr, rest') <- parseFactor sl rest
   Right (Neg expr, rest')
-parseFactor (TBang : rest) = do
-  (expr, rest') <- parseFactor rest
+parseFactor sl (TBang : rest) = do
+  (expr, rest') <- parseFactor sl rest
   Right (Not expr, rest')
-parseFactor (TAmp : rest) = do
-  (expr, rest') <- parseFactor rest
+parseFactor sl (TAmp : rest) = do
+  (expr, rest') <- parseFactor sl rest
   Right (AddrOf expr, rest')
-parseFactor (TStar : rest) = do
-  (expr, rest') <- parseFactor rest
+parseFactor sl (TStar : rest) = do
+  (expr, rest') <- parseFactor sl rest
   Right (Deref expr, rest')
-parseFactor tokens = do
-  (expr, rest) <- parsePrimary tokens
+parseFactor sl tokens = do
+  (expr, rest) <- parsePrimary sl tokens
   parsePostfixRest expr rest
 
--- postfix ::= primary ('[' expr ']' | '.' IDENT '(' (expr (',' expr)*)? ')')*
+-- postfix ::= primary ('[' expr ']' | '.' IDENT '(' (expr (',' expr)*)? ')' | '.' IDENT)*
 parsePostfixRest :: Expr -> [Token] -> ParseResult Expr
 parsePostfixRest expr (TLBracket : rest) = do
   (idx, rest') <- parseIndexTarget rest
@@ -896,33 +961,49 @@ parsePostfixRest expr (TLBracket : rest) = do
 parsePostfixRest expr (TDot : TIdent name : TLParen : rest) = do
   (args, rest') <- parseArgList rest
   parsePostfixRest (MethodCall expr name args) rest'
-parsePostfixRest _ (TDot : _) = Left "expected method call after '.'"
+parsePostfixRest expr (TDot : TIdent name : rest) = parsePostfixRest (Field expr name) rest
+parsePostfixRest _ (TDot : _) = Left "expected field name or method call after '.'"
 parsePostfixRest expr rest = Right (expr, rest)
 
 -- primary ::= INT | INT ('i64' | 'i32' | 'u64' | 'u32' | 'usize') | 'true' | 'false' | '(' ')' | IDENT | IDENT '(' (expr (',' expr)*)? ')'
 --           | '(' expr ')' | '[' expr (',' expr)* ']' | '[' expr ';' expr ']' | STRING | expr-with-block
-parsePrimary :: [Token] -> ParseResult Expr
-parsePrimary (TInt n : rest) = Right (Lit n, rest)
-parsePrimary (TIntSuffixed n ty : rest) = Right (LitTyped n ty, rest)
-parsePrimary (TTrue : rest) = Right (BoolLit True, rest)
-parsePrimary (TFalse : rest) = Right (BoolLit False, rest)
-parsePrimary (TLParen : TRParen : rest) = Right (UnitLit, rest)
-parsePrimary (TIdent name : TLParen : rest) = do
+--           | IDENT '{' (init (',' init)* ','?)? '}'（条件式の括弧などの外では不可）
+-- init    ::= IDENT ':' expr | IDENT
+parsePrimary :: StructLits -> [Token] -> ParseResult Expr
+parsePrimary _ (TInt n : rest) = Right (Lit n, rest)
+parsePrimary _ (TIntSuffixed n ty : rest) = Right (LitTyped n ty, rest)
+parsePrimary _ (TTrue : rest) = Right (BoolLit True, rest)
+parsePrimary _ (TFalse : rest) = Right (BoolLit False, rest)
+parsePrimary _ (TLParen : TRParen : rest) = Right (UnitLit, rest)
+parsePrimary _ (TIdent name : TLParen : rest) = do
   (args, rest') <- parseArgList rest
   Right (Call name args, rest')
-parsePrimary (TIdent name : rest) = Right (Var name, rest)
-parsePrimary (TString str : rest) = Right (StrLit str, rest)
-parsePrimary (TLParen : rest) = do
+parsePrimary AllowStructLit (TIdent name : TLBrace : rest) = do
+  (inits, rest') <- parseBraceList fieldInit rest
+  Right (StructLit name inits, rest')
+  where
+    fieldInit (TIdent field : TColon : ts) = do
+      (e, ts') <- parseExpr ts
+      Right ((field, e), ts')
+    fieldInit ts = do
+      (field, ts') <- expectIdent ts
+      Right ((field, Var field), ts')
+-- 条件式で `名前 { 名前 :` と続けば、本体ではなくリテラルの書き誤り
+parsePrimary NoStructLit (TIdent _ : TLBrace : TIdent _ : TColon : _) =
+  Left "struct literal is not allowed in condition (surround it with parentheses)"
+parsePrimary _ (TIdent name : rest) = Right (Var name, rest)
+parsePrimary _ (TString str : rest) = Right (StrLit str, rest)
+parsePrimary _ (TLParen : rest) = do
   (expr, rest') <- parseExpr rest
   case rest' of
     (TRParen : rest'') -> Right (expr, rest'')
     _ -> Left "expected closing parenthesis"
 -- with-block 式（ブロック・if・while）
-parsePrimary tokens@(TLBrace : _) = parseExprWithBlock tokens
-parsePrimary tokens@(TIf : _) = parseExprWithBlock tokens
-parsePrimary tokens@(TWhile : _) = parseExprWithBlock tokens
-parsePrimary (TLBracket : TRBracket : _) = Left "empty array literal is not supported"
-parsePrimary (TLBracket : rest) = do
+parsePrimary _ tokens@(TLBrace : _) = parseExprWithBlock tokens
+parsePrimary _ tokens@(TIf : _) = parseExprWithBlock tokens
+parsePrimary _ tokens@(TWhile : _) = parseExprWithBlock tokens
+parsePrimary _ (TLBracket : TRBracket : _) = Left "empty array literal is not supported"
+parsePrimary _ (TLBracket : rest) = do
   (first, rest') <- parseExpr rest
   case rest' of
     -- '[' expr ';' expr ']'（繰り返し回数は usize の定数式。compile 側で評価する）
@@ -930,8 +1011,8 @@ parsePrimary (TLBracket : rest) = do
       (len, rest3) <- parseArrayLen rest''
       Right (ArrayRepeat first len, rest3)
     _ -> parseArrayElemsRest [first] rest'
-parsePrimary [] = Left "unexpected end of input"
-parsePrimary (t : _) = Left ("unexpected token: " ++ show t)
+parsePrimary _ [] = Left "unexpected end of input"
+parsePrimary _ (t : _) = Left ("unexpected token: " ++ show t)
 
 -- 配列リテラルの残りの要素: (',' expr)* ']'
 parseArrayElemsRest :: [Expr] -> [Token] -> ParseResult Expr

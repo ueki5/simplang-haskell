@@ -21,8 +21,8 @@
 
 | ファイル | 責務 |
 |---|---|
-| `src/Parser.hs` | トークン・AST・型（`TypeOf`（`Type`/`TypeExpr`）/`Width`/`Signedness`）の定義、`tokenize`、`parse` |
-| `src/Compiler.hs` | 中間命令 `Instr` の定義、シグネチャ表・グローバルの表の構築（定数式の評価を含む）、名前マングリング（`mangle`・`moduleName`）、型検査とIR生成（`compile`）、スタックVM（`run`） |
+| `src/Parser.hs` | トークン・AST・型（`TypeOf`（`Type`/`TypeExpr`）/`Width`/`Signedness`）・構造体の定義（`StructDecl`）の定義、`tokenize`、`parse` |
+| `src/Compiler.hs` | 中間命令 `Instr` の定義、シグネチャ表・グローバルの表・構造体の表の構築（定数式の評価を含む）、名前マングリング（`mangle`・`moduleName`）、型検査とIR生成（`compile`）、スタックVM（`run`） |
 | `src/CodeGen.hs` | `Instr` → x86-64 アセンブリ（`codegen`） |
 | `src/Driver.hs` | 入力の種類の判定、import の解決、各段階の実行と gcc 呼び出し、中間ファイルの管理（`build`） |
 | `app/Main.hs` | コマンドライン引数の解析（optparse-applicative）と `build` の呼び出し |
@@ -34,7 +34,7 @@
 
 ```haskell
 -- AST（src/Parser.hs）
-data Program    = Program { progImports :: [FilePath], progGlobals :: [GlobalDecl], progFns :: [FnDecl], progExterns :: [ExternFn] }
+data Program    = Program { progImports :: [FilePath], progGlobals :: [GlobalDecl], progFns :: [FnDecl], progExterns :: [ExternFn], progStructs :: [StructDecl] }
 data FnDecl     = FnDecl Visibility String [(String, TypeExpr)] TypeExpr Body   -- 公開範囲, 名前, 仮引数, 戻り値型, 本体
 data ExternFn   = ExternFn Visibility String [(String, TypeExpr)] TypeExpr      -- extern "C" の宣言：公開範囲, 名前, 仮引数, 戻り値型（本体なし）
 type Body       = ([Stmt], Expr)                                        -- 文の列 + 末尾式（fn 本体・ブロック・if/while の本体）
@@ -42,6 +42,8 @@ type Body       = ([Stmt], Expr)                                        -- 文�
 -- Stmt の SExprWithBlock Expr は、with-block 式を ';' 無しで文の位置に置いたもの（値は () でなければならない）
 -- 型注釈は TypeExpr（SLet String TypeExpr Expr など）。繰り返し配列リテラルは ArrayRepeat Expr Expr（長さが定数式）
 -- キャストの型（Cast Expr Type）は整数型だけなので、解決済みの Type で持つ
+data StructDecl = StructDecl String [(String, TypeExpr)]                -- 構造体の定義：名前, フィールド
+-- 構造体リテラルは StructLit String [(String, Expr)]、フィールドの参照は Field Expr String
 data GlobalDecl = GlobalDecl Visibility GlobalKind String TypeExpr Expr -- 公開範囲, const/static, 名前, 型, 初期値
 data GlobalKind = GConst | GStatic
 data Visibility = Private | Public                                      -- pub の有無
@@ -55,13 +57,17 @@ data TypeOf n = TyInt Signedness Width      -- i32 / i64 / u8 / u32 / u64
           | TArray (TypeOf n) n             -- [T; N]（長さの表現 n でパラメータ化。Functor/Foldable/Traversable を導出）
           | TSlice (TypeOf n)               -- &[T]（スライス。[T] 単独の型は持たない）
           | TStr                            -- &str（UTF-8 のバイト列への参照。&[u8] と同じ表現の別の型。str 単独の型は持たない）
+          | TStruct String                  -- 構造体（名前だけを持ち、配置は Structs で引く。未知の型名もパース時はこれになる）
 type Type     = TypeOf Int                  -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラル）
 type TypeExpr = TypeOf Expr                 -- ソース上の型（長さが定数式。AST の型注釈）
 
 -- コンパイラ（src/Compiler.hs）
 data Loc     = LLocal Int | LStatic String | LConst Int   -- %rbp 相対オフセット / static のシンボル名 / const の値
 type Env     = [Map String (Loc, Type)]     -- 変数名 → (場所, 型)。スコープのスタック（先頭が最内側、末尾がグローバル）
-data Ctx     = Ctx { ctxSigs :: FnSigs, ctxEnv :: Env, ctxCursor :: Int, ctxLoop :: LoopCtx, ctxReturn :: ReturnCtx }  -- 文・式のコンパイルの文脈
+data StructDef = StructDef { sdFields :: [(String, Int, Type)], sdSize :: Int, sdAlign :: Int }  -- 構造体の配置：フィールドの (名前, オフセット, 型), 大きさ, アラインメント
+type Structs = Map String StructDef         -- 構造体名 → 配置
+data Decls   = Decls { dclSigs :: FnSigs, dclStructs :: Structs }  -- 型推論・コンパイルで参照する宣言の表
+data Ctx     = Ctx { ctxDecls :: Decls, ctxEnv :: Env, ctxCursor :: Int, ctxLoop :: LoopCtx, ctxReturn :: ReturnCtx }  -- 文・式のコンパイルの文脈
 data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fsExtern :: Bool }  -- 仮引数の型, 戻り値型, 呼び出すシンボル名, extern "C" の宣言か
 type FnSigs  = Map String FnSig             -- fn 名 → シグネチャ
 type Globals = Map String (Loc, Type)       -- const/static 名 → (LConst 値 / LStatic 名, 型)
@@ -73,7 +79,9 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 
 ## 4. パーサ
 
-- 左再帰を除去した反復ループで左結合を実現する：`parseExpr` → `parseEquality` → `parseComparison` → `parseAdditive` → `parseMultiplicative` → `parseCast` → `parseFactor`（前置の単項演算子）→ `parsePostfixRest`（添字・メソッド呼び出し `e.name(args)`）→ `parsePrimary`
+- 左再帰を除去した反復ループで左結合を実現する：`parseExpr` → `parseEquality` → `parseComparison` → `parseAdditive` → `parseMultiplicative` → `parseCast` → `parseFactor`（前置の単項演算子）→ `parsePostfixRest`（添字・メソッド呼び出し `e.name(args)`・フィールドの参照 `e.name`）→ `parsePrimary`
+- `parseEquality` から `parsePrimary` までは、構造体リテラルを許すか（`StructLits`）を引数に持つ。if・while の条件式（`parseCond`）では許さず、`名前 {` の `{` を本体の始まりとして残す。括弧・添字・実引数・ブロックの中は `parseExpr` で読むので許す
+- 組み込みの型名でない型名は `TStruct 名前` にする（`parseType`）。定義の有無は compile 側の `checkKnownTypes` が検査する（`unsupported type: Foo`）
 - `parseCast` は `as` の後の型が整数型でなければパース時にエラーにする
 - 型（`parseTypeAnnotation`）：`&` の直後が `[` なら要素型を読み、`]` が続けばスライス `TSlice`、`;` が続けば配列へのポインタ。`&` のない `[T]`、`&&[T]`、スライス・配列の要素にスライスを置く形はパース時にエラーにする。`&` の直後の識別子 `str` は `TStr` にする（`str` は予約語にせず、`str` 単独・`&&str`・`[&str; N]`・`&[&str]` はエラー）
 - 配列の長さ（型の `[T; N]` と式の `[e; N]`）は `parseArrayLen` が式として読み、`TypeExpr`・`ArrayRepeat` に式のまま入れる（評価はコンパイラが行う。→ 5.10）。リテラルの 0 だけはパース時にエラーにする
@@ -86,22 +94,23 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - 型サフィックス付き整数リテラル（`9999i64`）は字句解析で1トークン `TIntSuffixed` にまとめる。サフィックスの直後が識別子の構成文字なら（`10i64x`）サフィックスとみなさない
 - バイトリテラル `b'a'` も字句解析で `TIntSuffixed 97 u8` にする（`byteLiteral`）。エスケープの解釈は `escapeSequence`
 - 文字列リテラル（`stringLiteral`）はエスケープを処理し、Unicode の文字列の `TString` にする。`escapeSequence` を共用し、`\x` は `\x7F` までに限る。`\u{…}` は `unicodeEscape` が読む。式の位置では `StrLit`、import と extern の ABI ではパスと ABI の文字列として使う
-- トップレベル（`parseItems`）は `fn` / `const` / `static` / `extern` を混在して読み、`progGlobals`・`progFns`・`progExterns` に振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる
+- トップレベル（`parseItems`）は `fn` / `const` / `static` / `extern` / `struct` を混在して読み、`progGlobals`・`progFns`・`progExterns`・`progStructs` に振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる
 - `extern` ブロック（`parseExternBlock`）は ABI の文字列が `"C"` であることを検査し、`'pub'? 'fn' シグネチャ ';'` を `}` まで読む。シグネチャ（名前・仮引数・戻り値型）は fn 定義と共通の `parseFnSignature` で読む。`pub extern` はエラー
 
 ## 5. 型検査と IR 生成
 
 ### 5.1 二パス構成
 
-1. `buildGlobals modName`：全 const/static の宣言から `Globals` と static の初期値を作る（→ 5.9）。初期値は元の名前で評価し、static の場所（`LStatic`）・初期値（`StaticData`）・アドレスの定数（`SAddr`）の名前を最後にシンボル名へ置き換える
-2. `buildFnSigs modName ownGlobals`：全 fn の宣言から `FnSigs` を作る。仮引数・戻り値の型の配列の長さは、同じソースのグローバル（1 の結果）で解決する（→ 5.10）。シンボル名は `mangle modName name`（main は `main` のまま。→ 6「シンボル名」）。重複定義・`main` の引数なし（`validateFnShapes`）と、シグネチャ中の配列型の禁止・`main` の戻り値のスライスの禁止を検査する。本体は見ないので宣言順に依存しない。`extern "C"` の宣言（`progExterns`）も同じ表に入れる（`validateExterns`：fn・他の宣言との重複、`main` の禁止、型の制限。`fsSymbol` は宣言した名前そのまま、`fsExtern = True`）
+1. `buildGlobals modName structNames`：（`structNames` は同じソースの構造体名。型に現れる名前の検査に使う）全 const/static の宣言から `Globals` と static の初期値を作る（→ 5.9）。初期値は元の名前で評価し、static の場所（`LStatic`）・初期値（`StaticData`）・アドレスの定数（`SAddr`）の名前を最後にシンボル名へ置き換える
+   続けて `buildStructs ownGlobals` が構造体の表 `Structs` を作る。フィールドの型の配列の長さを 1 の const で解決し、値として含む構造体を先に配置する深さ優先でオフセットを決める（配置中の構造体に戻ってきたら `recursive struct has infinite size`）
+2. `buildFnSigs modName structNames ownGlobals`：構造体を含む型の値渡し・値返しと、pub の fn・extern のシグネチャでの使用（`checkNoPubStruct`）はエラーにする。全 fn の宣言から `FnSigs` を作る。仮引数・戻り値の型の配列の長さは、同じソースのグローバル（1 の結果）で解決する（→ 5.10）。シンボル名は `mangle modName name`（main は `main` のまま。→ 6「シンボル名」）。重複定義・`main` の引数なし（`validateFnShapes`）と、シグネチャ中の配列型の禁止・`main` の戻り値のスライスの禁止を検査する。本体は見ないので宣言順に依存しない。`extern "C"` の宣言（`progExterns`）も同じ表に入れる（`validateExterns`：fn・他の宣言との重複、`main` の禁止、型の制限。`fsSymbol` は宣言した名前そのまま、`fsExtern = True`）
 3. `compile modName importedSigs importedGlobals prog`：自ソースと import 先の fn シグネチャ（`main` を除く）・グローバルをマージし（fn・const・static は同じ名前空間で、同名はエラー）、各 fn の本体を `compileFnDecl` でコンパイルする。仮引数・戻り値の型は AST ではなく `FnSigs`（解決済み）から取る。結果の `CompiledModule` の fn の名前（`cmFns`）と、`.globl` にする pub の fn・static の名前（`cmPublic`）はシンボル名。名前解決・エラーメッセージには元の名前を使う
 
 main の有無は `compile` では検査しない（main の無いソースもある。リンクする全ソースでちょうど1つあるかはドライバが検査する）。
 
 ### 5.2 期待型の一様伝播
 
-- 型検査とコード生成は `compileExprTyped ctx expected expr`（`CompileM` の中で動く）が同時に行う。ブロック式が文を含むため、式のコンパイルも文と同じ文脈 `Ctx`（`FnSigs`・`Env`・cursor・`LoopCtx`・`ReturnCtx`）とラベル番号を必要とする。期待型 `expected` を式木の子へそのまま伝播させ、`Var` の実際の型と食い違えば `type mismatch` エラーにする
+- 型検査とコード生成は `compileExprTyped ctx expected expr`（`CompileM` の中で動く）が同時に行う。ブロック式が文を含むため、式のコンパイルも文と同じ文脈 `Ctx`（`Decls`・`Env`・cursor・`LoopCtx`・`ReturnCtx`）とラベル番号を必要とする。期待型 `expected` を式木の子へそのまま伝播させ、`Var` の実際の型と食い違えば `type mismatch` エラーにする
 - これにより、同一式内での整数型（符号・幅）の混在は必ず検出される。式ノードへの型タグ付けやボトムアップの型推論は持たない
 - 型が確定しているリーフは `Var`、型サフィックス付きリテラル `LitTyped`、`BoolLit`、`UnitLit`、`Call`（戻り値型）。型なしリテラル `Lit` は整数型の `expected` ならそのまま受け入れる
 - 期待型が伝播しない箇所は、`inferMaybeType`（確定した型を持つリーフから単一化して型を求める。整数リテラルだけなら `Nothing`）で被演算子の型を決める：
@@ -110,7 +119,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - 型注釈を省略した `let`（`SLetInferred`）と式文 `SExpr`（`inferType` = 未確定なら i64）
   - 配列の基底（`arrayBase`）、`*e` の場所式（`addressOf`）
 - 推論の本体は `inferTyOf` で、推論の途中の型 `InferTy`（確定した型 `ITKnown`、型の決まらない整数リテラル `ITIntLit`、要素の型の決まらない配列 `ITArray`）を返す。`[3, 4]` は `ITArray ITIntLit 2` のまま `unifyInferTy` で他と単一化し、`ITKnown [T; 2]` と単一化すれば `[T; 2]` になる。`inferMaybeType`（`ITIntLit` は `Nothing`）と `inferType` は、未確定の部分に既定の型（i64）を当てはめる `defaultInferTy` で `InferTy` から作る。`InferTy` は推論の内部だけで使い、型検査・命令列の生成は従来どおり `Type` を使う
-- `inferMaybeType` は `FnSigs -> Env` の純粋な関数のまま。ブロック `Block (stmts, t)` の型は、ブロック内の宣言だけをたどった Env（`blockEnv`。場所はダミーの `LLocal 0`）で `t` を推論して求める。if の型は各分岐の本体の型を同じ方法で求めて単一化する（else が無ければ `()` とも単一化する）。while の型は `()`。`&e` の型は、命令列を作らない `placeType` で求める
+- `inferMaybeType` は `Decls -> Env` の純粋な関数のまま。ブロック `Block (stmts, t)` の型は、ブロック内の宣言だけをたどった Env（`blockEnv`。場所はダミーの `LLocal 0`）で `t` を推論して求める。if の型は各分岐の本体の型を同じ方法で求めて単一化する（else が無ければ `()` とも単一化する）。while の型は `()`。`&e` の型は、命令列を作らない `placeType` で求める
 - `if` / `while` の条件は `TBool` を期待型としてコンパイルする
 
 ### 5.3 変数とスコープ
@@ -135,35 +144,42 @@ main の有無は `compile` では検査しない（main の無いソースも�
 
 ### 5.5 場所式とポインタ
 
-- 場所式（`&` の対象・代入の左辺）は `addressOf` が一本化して扱う。認めるのは `Var`、`Deref`、`Index` の3種類で、それ以外は `not an lvalue` エラー
-- `&x` は `LoadAddr off`（static なら `LoadGlobalAddr name`）、`&*p` は `p` の値そのもの、`&a[i]` は要素アドレス
+- 場所式（`&` の対象・代入の左辺）は `addressOf` が一本化して扱う。認めるのは `Var`、`Deref`、`Index`、`Field` の4種類で、それ以外は `not an lvalue` エラー
+- `&x` は `LoadAddr off`（static なら `LoadGlobalAddr name`）、`&*p` は `p` の値そのもの、`&a[i]` は要素アドレス、`&s.x` は構造体のアドレス（`p.x` なら `p` の値）にフィールドのオフセットを足したもの（ローカル変数ならコンパイル時に足して `LoadAddr` 1つにする）
 - 読み出しは `LoadInd`、場所式への書き込みは `StoreInd`。`StoreInd` はアドレス（先頭）、値の順に pop する
 - 場所式への代入（`SAssignPlace`）は、右辺の値 → 場所式のアドレス → `StoreInd` の順に命令を並べる（右辺を先に評価する。Rust と同じ）。右辺の期待型にするため、`addressOf` は先に呼んで左辺の型を得る（コンパイル時の検査は左辺が先）
-- `checkNoLocalRef`：fn の return 式・末尾式が直接 `&ローカル変数` / `&ローカル配列[i]` ならエラー（`&ローカル配列[i][j]` は `arrayRoot` で添字の基底を配列である限りたどる。`&static` は可。ブロックは末尾式をたどり、ブロック内の変数も `blockEnv` でローカルとして見る）。main は対象外
-- `checkNoLocalStore`：static への代入（`SAssign`、`SAssignPlace (Index (Var static) _)`）で、右辺が直接ローカルを指すならエラー。main も対象
+- `checkNoLocalRef`：fn の return 式・末尾式が直接 `&ローカル変数` / `&ローカル配列[i]` ならエラー（`&ローカル配列[i][j]` は `aggregateRoot` で添字・フィールドの基底を配列・構造体である限りたどる。`&static` は可。ブロックは末尾式をたどり、ブロック内の変数も `blockEnv` でローカルとして見る）。main は対象外
+- `checkNoLocalStore`：static への代入（`SAssign`、左辺の添字・フィールドの基底をたどって static に行き着く `SAssignPlace`）で、右辺が直接ローカルを指すならエラー。main も対象
 - どちらも、式が直接ローカルを指すかの判定は `isLocalRef` で共用する。中間変数を経由する形は検出しない
 
 ### 5.6 配列
 
 - 配列変数の先頭（最下位アドレス）を `off = cursor - stackBytes ty` とし、要素 i は `off + i * stackBytes 要素の型`
 - 配列の配列は、型 `TArray` の入れ子で表す。`stackBytes` は再帰的に求める。コピー・比較・値渡しは、型を末端の値の（先頭からのオフセット, 型）の並びへ平らにした `leaves :: Type -> [Leaf]` の単位で行うので、段数によらない（以下の「要素ごと」は末端の値ごと）
-- 配列リテラル（`compileArrayLit`）は要素ごとに書き込み先へ書き込む。要素が配列なら、書き込み先を `shiftDest` でずらして `compileArrayInto` を呼ぶ。`[e; N]` は e を1回だけ評価して要素0へ格納し、残りはそこからコピーする
+- 配列リテラル（`compileArrayLit`）は要素ごとに書き込み先へ書き込む。要素が配列なら、書き込み先を `shiftDest` でずらして `compileAggregateInto` を呼ぶ。`[e; N]` は e を1回だけ評価して要素0へ格納し、残りはそこからコピーする
 - 添字の基底は `arrayBase` が解決する：配列変数なら `LoadAddr`（static の配列なら `LoadGlobalAddr`）、`&[T; N]` 型の式（`p[i]` の自動参照外し、`(*p)[i]`）ならその値を、要素が配列の `a[i]`（`a[i][j]` の基底）なら `addressOf` で求めた要素のアドレスを先頭アドレスとする。`N` は型から得られる
 - 要素アドレスは `indexAddr` が `基底 + 添字（期待型 usize）+ IBoundsCheck N + Push size; IMul W64; IAdd W64` で計算する（size は `stackBytes 要素の型`）。添字がリテラルならコンパイル時にも範囲を検査する
 - `arrayBase` は長さを `BaseLen`（`StaticLen N` / `DynLen`）で返す。スライスの基底は (先頭ポインタ, 長さ) の2スロットを積み、`indexAddr` は `IBoundsCheckDyn`（積まれた長さと添字を比べ、添字だけを積み直す）で検査する
-- 配列どうしの `==`・`!=`（`compileArrayCompare`）は、要素ごとに両辺の要素を読んで `ICmpNe` し、`IAdd W64` で足し合わせ、最後に `Push 0; ICmpEq`（`!=` は `ICmpNe`）で bool にする（分岐なしの展開）。両辺の準備と要素の読み出しは `arrayOperand` が作る：配列変数は要素へ直接（ローカルは `Load`、static は `LoadGlobalAddr` からの `LoadInd`）、場所の式（`*e`・要素が配列の `a[i]`）は `addressOf` でアドレスを1回だけ計算して cursor の下の一時スロットへ退避し、配列リテラルは cursor の下の一時領域へ格納する。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
-- 配列のコピー（`compileArrayCopy`）は、コピー元の型を検査し（配列リテラル・ブロック・if 以外は `inferMaybeType` で求めてコピー先と比べる）、コピー元の準備（`arrayOperand`）、コピー先の準備（`arrayDest`）の順に命令を並べ、要素ごとに「コピー元の要素を読む → コピー先の要素へ書く」を展開する。`arrayDest` はローカルの配列変数なら要素へ直接 `Store`、static なら `LoadGlobalAddr` からの `StoreInd`、場所の式（`*p`・`a[i]`。`DestPlace`）ならアドレスを1回だけ計算してコピー元の一時領域の下の一時スロットへ退避し、そこからの `StoreInd` を作る。let の初期化（`compileLetInit`）は `compileArrayInto` で変数の領域へ直接書き込む。配列全体への代入（`SAssign`、左辺の型が配列の `SAssignPlace`）は常に `compileArrayCopy` で、右辺の配列リテラルは一時領域へ格納してから写す。左辺の型は `placeType` で求め、アドレスの計算は右辺の後に置く。左辺に関数呼び出し・ブロックなどを含む（`mayHaveEffects`）なら、左辺の評価が右辺の変数を書き換えうるので、`arrayTemp` で右辺を一時領域へ写し終えてから左辺を評価する
-- 配列の式の値を書き込み先（宣言中の let の変数か名前の無い一時領域 `DestLocal`、または配列を返す fn の戻り先 `DestIndirect`）へ書き込むのは `compileArrayInto`：配列リテラルは `compileArrayLit`、関数呼び出しは `compileArrayCall`、ブロックは文をコンパイルしてから末尾式を再帰で同じ書き込み先へ、if は `compileIf` の各分岐をブロックとして同じ書き込み先へ、それ以外は `compileArrayCopy`。ブロックの変数は書き込み先の下に置く。末尾式ごとにコピー先の型で検査するので、ブロック・if そのものの型は事前に検査しない。`arrayOperand` は配列リテラルとブロック・if を cursor の下の一時領域へ `compileArrayInto` で書き込むので、代入のコピー元と比較のオペランドの両方でブロック・if が使える
+- 配列どうしの `==`・`!=`（`compileArrayCompare`）は、要素ごとに両辺の要素を読んで `ICmpNe` し、`IAdd W64` で足し合わせ、最後に `Push 0; ICmpEq`（`!=` は `ICmpNe`）で bool にする（分岐なしの展開）。両辺の準備と要素の読み出しは `aggregateOperand` が作る：配列変数は要素へ直接（ローカルは `Load`、static は `LoadGlobalAddr` からの `LoadInd`）、場所の式（`*e`・要素が配列の `a[i]`）は `addressOf` でアドレスを1回だけ計算して cursor の下の一時スロットへ退避し、配列リテラルは cursor の下の一時領域へ格納する。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
+- 配列のコピー（`compileAggregateCopy`）は、コピー元の型を検査し（配列リテラル・ブロック・if 以外は `inferMaybeType` で求めてコピー先と比べる）、コピー元の準備（`aggregateOperand`）、コピー先の準備（`aggregateDest`）の順に命令を並べ、要素ごとに「コピー元の要素を読む → コピー先の要素へ書く」を展開する。`aggregateDest` はローカルの配列変数なら要素へ直接 `Store`、static なら `LoadGlobalAddr` からの `StoreInd`、場所の式（`*p`・`a[i]`。`DestPlace`）ならアドレスを1回だけ計算してコピー元の一時領域の下の一時スロットへ退避し、そこからの `StoreInd` を作る。let の初期化（`compileLetInit`）は `compileAggregateInto` で変数の領域へ直接書き込む。配列全体への代入（`SAssign`、左辺の型が配列の `SAssignPlace`）は常に `compileAggregateCopy` で、右辺の配列リテラルは一時領域へ格納してから写す。左辺の型は `placeType` で求め、アドレスの計算は右辺の後に置く。左辺に関数呼び出し・ブロックなどを含む（`mayHaveEffects`）なら、左辺の評価が右辺の変数を書き換えうるので、`aggregateTemp` で右辺を一時領域へ写し終えてから左辺を評価する
+- 配列の式の値を書き込み先（宣言中の let の変数か名前の無い一時領域 `DestLocal`、または配列を返す fn の戻り先 `DestIndirect`）へ書き込むのは `compileAggregateInto`：配列リテラルは `compileArrayLit`、関数呼び出しは `compileArrayCall`、ブロックは文をコンパイルしてから末尾式を再帰で同じ書き込み先へ、if は `compileIf` の各分岐をブロックとして同じ書き込み先へ、それ以外は `compileAggregateCopy`。ブロックの変数は書き込み先の下に置く。末尾式ごとにコピー先の型で検査するので、ブロック・if そのものの型は事前に検査しない。`aggregateOperand` は配列リテラルとブロック・if を cursor の下の一時領域へ `compileAggregateInto` で書き込むので、代入のコピー元と比較のオペランドの両方でブロック・if が使える
 - 比較の被演算子の型（`operandType`）は、片方が配列リテラルなら他方の型に合わせる（両方なら要素の型を `InferTy` のまま単一化し、決まらなければ i64）。どちらも直接の配列リテラルでなければ、`inferTyOf` で求めて `unifyInferTy` で単一化する（ブロック・if の中のリテラルも他方に合わせる）。`inferMaybeType` の `Eq`・`Neq` も同じ判定を使う
 - `e.len()`（`MethodCall`）は、受け手が配列なら `Push N`、配列へのポインタなら式を、要素が配列の `a[i]` ならアドレスを（範囲の検査を含めて）評価して捨ててから `Push N`、スライスの変数なら長さのスロットを `Load`、それ以外のスライスの式なら評価して `INip`（2段目の先頭ポインタを捨てる）。受け手の型の検査は `methodRecvType`
+
+**構造体**は、配列と同じく「メモリ上で扱う型」（`isAggregate`）として、上の仕組みを共用する。
+
+- `leaves` が構造体をフィールドごとの末端の値に分けるので、コピー（`compileAggregateCopy`）はそのまま働く。パディングは末端に含まれないので写さない
+- 構造体リテラルは `compileStructLit` が、フィールドを書いた順に「書き込み先 + オフセット」へ書き込む。要素・フィールドの書き込みは `writeValue` で配列リテラルと共用する
+- フィールドの (オフセット, 型) は `fieldOfType` が引く。値の読み出し（`compileExprTyped` の `Field`）は、アドレスが `LoadAddr off` だけならローカル変数と同じ `Load`、それ以外は `LoadInd`
+- 構造体を含む型の比較は `compileCompare` でエラーにする
 
 ### 5.7 複数スロットの値とスライス
 
 - 値が操作スタック・引数の位置で占める8バイトのスロットの数を `slotCount :: Type -> Int` で求める（スライスと `&str` は 2、それ以外は 1）。変数の格納場所は `stackBytes`（スライスと `&str` は16バイト。先頭ポインタが `off`、長さが `off+8`）
 - ローカル変数の読み書きは `loadLocal` / `storeLocal` がスロットごとの `Load` / `Store` に展開する（書き込みは最上段の最後のスロットから）。式文はスロット数だけ `IPop` する
 - 仮引数のスピル（`StoreArg i`）の i はスロットの通し番号で、スライスは2つの引数の位置を使う。レジスタとスタックにまたがって分かれてもよい（Rust と同じ）
-- 配列の値渡し：呼び出し側は、配列の実引数ごとに cursor の下の一時領域へ `compileArrayInto` で写しを作り、`LoadAddr 一時領域` を積む（1スロット）。後の実引数はその下を cursor にしてコンパイルする。呼ばれる側（`compileFnDecl`）は、配列の仮引数の先頭アドレスを仮引数の領域の下の一時スロット（仮引数ごとに別）へ `StoreArg i W64` し、すべての引数をスピルした後に、要素ごとに `Load W64 一時スロット`（+ オフセット）・`LoadInd`・`Store` で仮引数の領域へ写す（写す命令列が引数レジスタを壊しうるため）。仮引数はローカルの配列変数（`LLocal`）になり、本体の変数は仮引数の領域の直下から置く（一時スロットは再利用される）
-- 配列の値返し（sret）：配列を返す fn は、呼び出し側が用意した戻り先のアドレスを隠し引数（第1引数、スロット 0）で受け取り、通常の引数は1つずつ後ろへずれる。呼ばれる側（`compileFnDecl`）は戻り先のアドレスを仮引数の領域の下の戻り先スロットへ `StoreArg 0 W64` し（本体の変数はその下から置く）、末尾式・`return` の式（`compileReturnValue`）を `compileArrayInto` で `DestIndirect 戻り先スロット 0`（2つ目は戻り先の先頭からのオフセット）へ書き込んでから `Load W64 戻り先スロット` を積む（1スロットの値として `epilogueRet` が `%rax` で返す。codegen は変えない）。`ReturnCtx` は戻り先スロットを持つ。呼び出し（`compileArrayCall`。`compileArrayInto` が関数呼び出しのときに呼ぶ）は、書き込み先のアドレス（`LoadAddr off` か `Load W64 戻り先スロット`）・通常の実引数の順に積み、`ICall sym (n + 1) 1` の後に戻ってきたアドレスを `IPop` で捨てる。書き込み先は名前から触れない領域に限るので、`let a = f();` は a の領域、代入・比較・実引数・式文（`SExpr` の値が配列なら一時領域へ `compileArrayInto` して捨てる）は一時領域（`arrayOperand`）を戻り先にする
+- 配列の値渡し：呼び出し側は、配列の実引数ごとに cursor の下の一時領域へ `compileAggregateInto` で写しを作り、`LoadAddr 一時領域` を積む（1スロット）。後の実引数はその下を cursor にしてコンパイルする。呼ばれる側（`compileFnDecl`）は、配列の仮引数の先頭アドレスを仮引数の領域の下の一時スロット（仮引数ごとに別）へ `StoreArg i W64` し、すべての引数をスピルした後に、要素ごとに `Load W64 一時スロット`（+ オフセット）・`LoadInd`・`Store` で仮引数の領域へ写す（写す命令列が引数レジスタを壊しうるため）。仮引数はローカルの配列変数（`LLocal`）になり、本体の変数は仮引数の領域の直下から置く（一時スロットは再利用される）
+- 配列の値返し（sret）：配列を返す fn は、呼び出し側が用意した戻り先のアドレスを隠し引数（第1引数、スロット 0）で受け取り、通常の引数は1つずつ後ろへずれる。呼ばれる側（`compileFnDecl`）は戻り先のアドレスを仮引数の領域の下の戻り先スロットへ `StoreArg 0 W64` し（本体の変数はその下から置く）、末尾式・`return` の式（`compileReturnValue`）を `compileAggregateInto` で `DestIndirect 戻り先スロット 0`（2つ目は戻り先の先頭からのオフセット）へ書き込んでから `Load W64 戻り先スロット` を積む（1スロットの値として `epilogueRet` が `%rax` で返す。codegen は変えない）。`ReturnCtx` は戻り先スロットを持つ。呼び出し（`compileArrayCall`。`compileAggregateInto` が関数呼び出しのときに呼ぶ）は、書き込み先のアドレス（`LoadAddr off` か `Load W64 戻り先スロット`）・通常の実引数の順に積み、`ICall sym (n + 1) 1` の後に戻ってきたアドレスを `IPop` で捨てる。書き込み先は名前から触れない領域に限るので、`let a = f();` は a の領域、代入・比較・実引数・式文（`SExpr` の値が配列なら一時領域へ `compileAggregateInto` して捨てる）は一時領域（`aggregateOperand`）を戻り先にする
 - 呼び出しは `ICall 名前 引数のスロット数 戻り値のスロット数`。fn の命令列は戻り値の型と一緒に codegen へ渡す（`cmFns`）
 - 期待型が `TSlice T` で、式の推論型が `TPtr (TArray T N)` なら、`compileExprTyped` の入口で式を配列へのポインタとしてコンパイルし `Push N` を続ける（unsized coercion。型推論 `inferMaybeType` では変換しない）
 - スライスへのポインタ（`&s`）は `checkNotSlicePointee` でエラー、スライスどうしの比較は `compileCompare` でエラー、main の戻り値のスライスは `buildFnSigs` でエラーにする
