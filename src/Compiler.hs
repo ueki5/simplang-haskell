@@ -153,7 +153,7 @@ widthBytes W32 = 4
 widthBytes W64 = 8
 
 -- 型の物理格納幅（bool・() は i32 用の32bitスロットを流用する。ポインタは指す先の型によらず常に8バイト）。
--- 配列は要素1個分の格納幅を返す（配列全体の占有バイト数は stackBytes を使う）
+-- 配列は末端の要素1個分の格納幅を返す（配列全体の占有バイト数は stackBytes を使う）
 storageWidth :: Type -> Width
 storageWidth (TyInt _ w) = w
 storageWidth TUsize = W64
@@ -165,10 +165,18 @@ storageWidth (TArray elemTy _) = storageWidth elemTy
 storageWidth (TSlice _) = W64
 storageWidth TStr = W64
 
--- 変数がスタック上に占有するバイト数（配列は 要素数 × 要素の格納幅）
+-- 変数がスタック上に占有するバイト数（配列は 要素数 × 要素の占有バイト数）。配列の要素の間隔にも使う
 stackBytes :: Type -> Int
-stackBytes (TArray elemTy n) = n * widthBytes (storageWidth elemTy)
+stackBytes (TArray elemTy n) = n * stackBytes elemTy
 stackBytes ty = slotCount ty * widthBytes (storageWidth ty)
+
+-- 型の値を構成する末端の値の (先頭からのオフセット, 末端の型) の並び。配列のコピー・比較はこの単位で行う
+-- （配列の配列も平らにして扱う。docs/step052.md 1.2）
+type Leaf = (Int, Type)
+
+leaves :: Type -> [Leaf]
+leaves (TArray elemTy n) = [(i * stackBytes elemTy + off, ty) | i <- [0 .. n - 1], (off, ty) <- leaves elemTy]
+leaves ty = [(0, ty)]
 
 -- 値が操作スタック・引数の位置で占めるスロット（8バイト）の数。スライスは先頭ポインタと長さの2スロット
 slotCount :: Type -> Int
@@ -436,24 +444,16 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
     -- a[i] = ... / p[i] = ... / *p = ...（場所式の型を期待型として値をコンパイルし、値 → 場所式のアドレスの順に積んで間接ストアする）
     step (env, cursor, acc) (SAssignPlace lhs expr) = do
       case lhs of
-        Index base _ -> case base of
-          Var x -> lift (checkNoLocalStore fnSigs env x expr)
-          _ -> pure ()
+        Index base _ -> lift (mapM_ (\x -> checkNoLocalStore fnSigs env x expr) (arrayRoot fnSigs env base))
         Deref _ -> pure ()
         _ -> failC "invalid left-hand side of assignment"
-      -- 左辺が *p（p: &[T; N]）なら要素ごとのコピー。右辺を先に評価するため、addressOf で左辺を先に評価しない
-      arrayTarget <- case lhs of
-        Deref p -> do
-          pty <- lift (inferMaybeType fnSigs env p)
-          pure $ case pty of
-            Just (TPtr arrTy@(TArray _ _)) -> Just (arrTy, p)
-            _ -> Nothing
-        _ -> pure Nothing
-      case arrayTarget of
-        Just (arrTy, p) -> do
-          instrs <- compileArrayCopy (at env cursor) arrTy (DestDeref p) expr
+      -- 左辺の型が配列なら要素ごとのコピー。右辺を先に評価するため、addressOf で左辺を先に評価しない
+      lhsTy <- lift (placeType fnSigs env lhs)
+      case lhsTy of
+        TArray _ _ -> do
+          instrs <- compileArrayCopy (at env cursor) lhsTy (DestPlace lhs) expr
           pure (env, cursor, acc ++ instrs)
-        Nothing -> do
+        _ -> do
           -- 左辺の型を期待型にするため addressOf を先に呼ぶが、命令列は右辺 → 左辺のアドレスの順に並べる
           -- （Rust と同じく右辺を先に評価する。docs/step047.md）
           (ty, addrInstrs) <- addressOf (at env cursor) lhs
@@ -609,11 +609,10 @@ compileFnDecl fnSigs globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
       -- （写す命令列は引数レジスタを壊しうるため）
       copyInstrs =
         concat
-          [ concat [Load W64 slot : addOffset (i * size) ++ [LoadInd w, Store w (off + i * size)] | i <- [0 .. len - 1]]
-          | (n, off, TArray elemTy len) <- assigned,
+          [ Load W64 slot : addOffset o ++ [LoadInd (storageWidth leafTy), Store (storageWidth leafTy) (off + o)]
+          | (n, off, ty) <- assigned,
             Just slot <- [Map.lookup n arraySlots],
-            let w = storageWidth elemTy
-                size = widthBytes w
+            (o, leafTy) <- leaves ty
           ]
       ctx0 = Ctx fnSigs env0 bodyCursor Nothing (Just (name, retTy, endLabel, retSlot))
   (env1, cursor1, stmtInstrs) <- compileStmtsFrom ctx0 stmts
@@ -624,7 +623,7 @@ compileFnDecl fnSigs globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
 -- fn から返す値（return の式・末尾式）を積む命令列。配列を返す fn では、戻り値を戻り先スロットが指す先
 -- （呼び出し側が用意した戻り先）へ書き込み、戻り先のアドレスを積む（epilogue が %rax で返す。docs/step051.md 1.3）
 compileReturnValue :: Ctx -> Type -> Maybe Int -> Expr -> CompileM [Instr]
-compileReturnValue ctx retTy@(TArray _ _) (Just slot) e = (++ [Load W64 slot]) <$> compileArrayInto ctx retTy (DestIndirect slot) e
+compileReturnValue ctx retTy@(TArray _ _) (Just slot) e = (++ [Load W64 slot]) <$> compileArrayInto ctx retTy (DestIndirect slot 0) e
 compileReturnValue ctx retTy _ e = compileExprTyped ctx retTy e
 
 -- 関数から返す式（return式・末尾式）が、直接その関数のローカル変数（仮引数を含む）を指すポインタで
@@ -647,13 +646,24 @@ checkNoLocalStore fnSigs env target expr = case lookupVar target env of
   Just (LStatic _, _) | Just _ <- isLocalRef fnSigs env expr -> Left ("cannot store reference to local variable in static: " ++ target)
   _ -> Right ()
 
--- 式が直接ローカル変数（仮引数を含む）を指すポインタ（`&x` / `&a[i]`。a はローカルの配列）であれば、その変数名を返す。
+-- 添字の基底を、配列である限りたどって行き着く変数（`a` / `a[i]` / `a[i][j]` … の a）。途中にポインタ・スライスの
+-- 要素があれば、その先は別の場所なので Nothing（docs/step052.md 1.7）
+arrayRoot :: FnSigs -> Env -> Expr -> Maybe String
+arrayRoot _ _ (Var name) = Just name
+arrayRoot fnSigs env e@(Index base _)
+  | Right (Just (TArray _ _)) <- inferMaybeType fnSigs env e = arrayRoot fnSigs env base
+arrayRoot _ _ _ = Nothing
+
+-- 式が直接ローカル変数（仮引数を含む）を指すポインタ（`&x` / `&a[i]` / `&a[i][j]`。a はローカルの配列）であれば、その変数名を返す。
 -- ブロック・if はその末尾式をたどる（ブロック内で宣言した変数もローカル変数として見る）
 isLocalRef :: FnSigs -> Env -> Expr -> Maybe String
-isLocalRef _ env (AddrOf place) =
+isLocalRef fnSigs env (AddrOf place) =
   case place of
     Var name | Just (LLocal _, _) <- lookupVar name env -> Just name
-    Index (Var name) _ | Just (LLocal _, TArray _ _) <- lookupVar name env -> Just name
+    Index base _
+      | Just name <- arrayRoot fnSigs env base,
+        Just (LLocal _, TArray _ _) <- lookupVar name env ->
+          Just name
     _ -> Nothing
 isLocalRef fnSigs env (Block (stmts, tailExpr)) =
   either (const Nothing) (\env' -> isLocalRef fnSigs env' tailExpr) (blockEnv fnSigs env stmts)
@@ -680,13 +690,6 @@ unifyType :: Type -> Type -> Either String Type
 unifyType t1 t2
   | t1 == t2 = Right t1
   | otherwise = Left ("type mismatch: " ++ typeName t1 ++ " and " ++ typeName t2)
-
--- Maybe Type の単一化（Nothing = 整数リテラルなど未確定な部分木）
-unifyMaybeType :: Maybe Type -> Maybe Type -> Either String (Maybe Type)
-unifyMaybeType Nothing Nothing = Right Nothing
-unifyMaybeType Nothing (Just t) = Right (Just t)
-unifyMaybeType (Just t) Nothing = Right (Just t)
-unifyMaybeType (Just t1) (Just t2) = Just <$> unifyType t1 t2
 
 -- 型推論の途中の型（docs/step049.md）。型推論（inferTyOf）の内部だけで使う。
 --   ITKnown t   … 確定した型
@@ -888,9 +891,9 @@ operandType fnSigs env a b = case (isArrayLiteral a, isArrayLiteral b) of
   (True, True) -> do
     ea <- literalElemType a
     eb <- literalElemType b
-    elemTy <- unifyMaybeType ea eb
+    elemTy <- unifyInferTy ea eb
     n <- literalLen a
-    Right (TArray (maybe (TyInt Signed W64) id elemTy) n)
+    Right (TArray (defaultInferTy elemTy) n)
   -- ブロック・if の中の配列リテラルも他方に合わせる（要素の型の決まらない配列のまま単一化する。docs/step049.md 1.3）
   (False, False) -> do
     ta <- inferTyOf fnSigs env a
@@ -898,10 +901,10 @@ operandType fnSigs env a b = case (isArrayLiteral a, isArrayLiteral b) of
     defaultInferTy <$> unifyInferTy ta tb
   where
     mismatch ta tb = Left ("type mismatch: " ++ typeName ta ++ " and " ++ typeName tb)
-    -- 配列リテラルの要素の型（要素が無型リテラルだけなら Nothing）
-    literalElemType (ArrayLit es) = foldM (\acc e -> inferMaybeType fnSigs env e >>= unifyMaybeType acc) Nothing es
-    literalElemType (ArrayRepeat e _) = inferMaybeType fnSigs env e
-    literalElemType _ = Right Nothing
+    -- 配列リテラルの要素の型（要素が無型リテラルだけなら ITIntLit）
+    literalElemType (ArrayLit es) = foldM (\acc e -> inferTyOf fnSigs env e >>= unifyInferTy acc) ITIntLit es
+    literalElemType (ArrayRepeat e _) = inferTyOf fnSigs env e
+    literalElemType _ = Right ITIntLit
     literalLen (ArrayLit es) = Right (length es)
     literalLen (ArrayRepeat _ lenExpr) = evalArrayLen env lenExpr
     literalLen _ = Right 0
@@ -1028,6 +1031,7 @@ buildFnSigs modName globals fnDecls externs = do
     symbol name = mangle modName name
     checkArrayElem (TArray (TSlice _) _) = Left "array of slices is not supported"
     checkArrayElem (TArray TStr _) = Left "array of str is not supported"
+    checkArrayElem (TArray elemTy _) = checkArrayElem elemTy
     checkArrayElem _ = Right ()
 
 -- 1ソース分の const/static の定義からグローバルの表と static の初期値を作る。
@@ -1062,7 +1066,8 @@ buildGlobals modName decls = do
     -- const はメモリを持たず値を Push 1つで埋め込むためスカラーのみ。static はスカラー・ポインタとその配列
     -- （ポインタの初期値は static のアドレスの定数。evalAddrConst 参照）
     isScalar ty = isIntType ty || ty == TBool || ty == TUnit
-    isStaticElem ty = isScalar ty || isPtrType ty
+    isStaticType (TArray elemTy _) = isStaticType elemTy
+    isStaticType ty = isScalar ty || isPtrType ty
     isPtrType (TPtr _) = True
     isPtrType _ = False
     -- const の型はスカラーだけなので、配列の長さを含まない（解決に const の値を必要としない）
@@ -1071,10 +1076,7 @@ buildGlobals modName decls = do
       _ -> Left ("invalid type for constant: " ++ name)
     staticType env name tyExpr = do
       ty <- resolveType env tyExpr
-      case ty of
-        TArray elemTy _ | isStaticElem elemTy -> Right ty
-        _ | isStaticElem ty -> Right ty
-        _ -> Left ("invalid type for static: " ++ name)
+      if isStaticType ty then Right ty else Left ("invalid type for static: " ++ name)
 
 -- const name を（依存する const を先に評価してから）評価し、評価済みの表へ加える。
 -- visiting は評価中の const の列で、そこへ戻ってきたら循環とする
@@ -1091,26 +1093,22 @@ evalConst constDecls staticNames visiting done name
         v <- evalConstExpr done' name ty e
         Right (Map.insert name (v, ty) done')
 
--- static の初期値を評価する（配列は要素ごと。[e; N] は e を1回評価して N 個並べる）。
+-- static の初期値を評価する（配列は要素ごと。[e; N] は e を1回評価して N 個並べる。配列の配列は末端の値の並びへ平らにする）。
 -- staticTypes は同じソースの static の型の表（定数式からの参照の禁止と、アドレスの定数の解決に使う）。
 -- lenEnv は `[e; N]` の長さの評価に使う Env（同じソースの const と static）
 evalStatic :: Env -> Map String (Int, Type) -> Map String Type -> (String, Type, Expr) -> Either String StaticData
-evalStatic lenEnv consts staticTypes (name, ty, e) = case ty of
-  TArray elemTy len -> do
-    vs <- case e of
+evalStatic lenEnv consts staticTypes (name, ty, e) = (name,storageWidth ty,) <$> evalInit ty e
+  where
+    evalInit (TArray elemTy len) e1 = case e1 of
       ArrayLit es
         | length es /= len -> lengthMismatch len (length es)
-        | otherwise -> mapM (evalElem elemTy) es
-      ArrayRepeat e1 kExpr -> do
+        | otherwise -> concat <$> mapM (evalInit elemTy) es
+      ArrayRepeat e2 kExpr -> do
         k <- evalArrayLen lenEnv kExpr
         when (k /= len) $ lengthMismatch len k
-        replicate len <$> evalElem elemTy e1
+        concat . replicate len <$> evalInit elemTy e2
       _ -> Left "array must be initialized with an array literal"
-    Right (name, storageWidth elemTy, vs)
-  _ -> do
-    v <- evalElem ty e
-    Right (name, storageWidth ty, [v])
-  where
+    evalInit elemTy e1 = (: []) <$> evalElem elemTy e1
     -- ポインタ型の要素はアドレスの定数、それ以外は定数式として評価する
     evalElem (TPtr pointeeTy) e1 = evalAddrConst consts staticTypes name pointeeTy e1
     evalElem elemTy e1 = do
@@ -1120,27 +1118,29 @@ evalStatic lenEnv consts staticTypes (name, ty, e) = case ty of
       Left ("array length mismatch: expected " ++ show len ++ ", found " ++ show found)
 
 -- ポインタ型の static の初期値（アドレスの定数）を評価する。書けるのは同じソースの static の
--- `&X` と `&T[i]`（T は static の配列、i は定数式）だけ。アドレスはリンク時（PIEならロード時）まで決まらないため、
+-- `&X` と `&T[i]`・`&T[i][j]`（T は static の配列、i・j は定数式）だけ。アドレスはリンク時（PIEならロード時）まで決まらないため、
 -- VM では評価せずシンボル名とバイトオフセットの組にする
 evalAddrConst :: Map String (Int, Type) -> Map String Type -> String -> Type -> Expr -> Either String StaticInit
 evalAddrConst consts staticTypes name pointeeTy expr = case expr of
-  AddrOf (Var x) -> do
-    xTy <- lookupTarget x
-    expectPointee xTy
-    Right (SAddr x 0)
-  AddrOf (Index (Var x) idx) -> do
-    xTy <- lookupTarget x
-    case xTy of
-      TArray elemTy len -> do
-        expectPointee elemTy
-        checkConstExpr (Map.keys staticTypes) name idx
-        i <- evalConstExpr consts name TUsize idx
-        when (toU64 i >= fromIntegral len) $
-          Left ("index out of bounds: the length is " ++ show len ++ " but the index is " ++ show (toU64 i))
-        Right (SAddr x (i * widthBytes (storageWidth elemTy)))
-      _ -> notConst
+  AddrOf place -> do
+    (x, off, ty) <- evalPlace place
+    expectPointee ty
+    Right (SAddr x off)
   _ -> notConst
   where
+    -- 場所の (static の名前, バイトオフセット, 型)
+    evalPlace (Var x) = (x,0,) <$> lookupTarget x
+    evalPlace (Index base idx) = do
+      (x, off, baseTy) <- evalPlace base
+      case baseTy of
+        TArray elemTy len -> do
+          checkConstExpr (Map.keys staticTypes) name idx
+          i <- evalConstExpr consts name TUsize idx
+          when (toU64 i >= fromIntegral len) $
+            Left ("index out of bounds: the length is " ++ show len ++ " but the index is " ++ show (toU64 i))
+          Right (x, off + i * stackBytes elemTy, elemTy)
+        _ -> notConst
+    evalPlace _ = notConst
     lookupTarget x = case Map.lookup x staticTypes of
       Just t -> Right t
       Nothing
@@ -1149,6 +1149,7 @@ evalAddrConst consts staticTypes name pointeeTy expr = case expr of
     expectPointee t
       | t == pointeeTy = Right ()
       | otherwise = Left ("type mismatch: expected " ++ typeName (TPtr pointeeTy) ++ ", found " ++ typeName (TPtr t))
+    notConst :: Either String a
     notConst = Left ("initializer of " ++ name ++ " is not a constant expression")
 
 -- 定数式として書ける式（リテラル・変数参照・単項/二項演算・キャスト）だけで構成されているかを検査する。
@@ -1378,9 +1379,11 @@ compileExprTyped ctx expected (Deref e) = do
 -- [let ]xxx = a[i];（要素の実効アドレスを計算し、要素型の幅でロードする。要素型はexpectedと厳密に一致しなければならない）
 compileExprTyped ctx expected (Index base idx) = do
   (elemTy, addrInstrs) <- indexAddr ctx base idx
-  if elemTy == expected
-    then pure (addrInstrs ++ [LoadInd (storageWidth elemTy)] ++ loadFixup elemTy)
-    else failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName elemTy)
+  when (elemTy /= expected) $
+    failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName elemTy)
+  case elemTy of
+    TArray _ _ -> failC "array cannot be used as a value: array element"
+    _ -> pure (addrInstrs ++ [LoadInd (storageWidth elemTy)] ++ loadFixup elemTy)
 -- [let ]xxx = e.len();（配列・配列へのポインタは型の要素数 N、スライスは2スロット目の長さ）
 compileExprTyped ctx expected (MethodCall recv name args) = do
   recvTy <- lift (inferMaybeType (ctxSigs ctx) (ctxEnv ctx) recv >>= \t -> methodRecvType t name args)
@@ -1397,6 +1400,8 @@ compileExprTyped ctx expected (MethodCall recv name args) = do
     (_, _) | slotCount recvTy == 2 -> (++ [INip]) <$> compileExprTyped ctx recvTy recv
     -- \*p（p: &[T; N]）は p を評価する
     (Deref e, TArray elemTy n) -> (++ [IPop, Push n]) <$> compileExprTyped ctx (TPtr (TArray elemTy n)) e
+    -- a[i]（要素が配列）は添字を評価し、範囲を検査する
+    (Index _ _, TArray _ n) -> (++ [IPop, Push n]) . snd <$> addressOf ctx recv
     (_, TPtr (TArray _ n)) -> (++ [IPop, Push n]) <$> compileExprTyped ctx recvTy recv
     _ -> failC ("no method named " ++ name ++ " for type " ++ typeName recvTy)
 -- 配列リテラルは配列の書き込み（compileArrayInto）でのみ使える
@@ -1480,51 +1485,64 @@ compileCompare ctx expected l r allowBool cmp
           ri <- compileExprTyped ctx opTy r
           pure (li ++ ri ++ [cmp opTy])
 
--- 配列どうしの比較（== / !=）。左辺・右辺の準備（*e の評価・配列リテラルの格納）の後に、要素ごとに
--- 両辺の要素を読んで ICmpNe し、IAdd で足し合わせる（異なる要素の個数になる）。最後に 0 と比べる（finalCmp）。
+-- 配列どうしの比較（== / !=）。左辺・右辺の準備（*e の評価・配列リテラルの格納）の後に、末端の値ごとに
+-- 両辺の値を読んで ICmpNe し、IAdd で足し合わせる（異なる値の個数になる）。最後に 0 と比べる（finalCmp）。
 -- 要素の読み出しに副作用は無いので、短絡しない展開でも結果は同じ（docs/step045.md 1.1）
 compileArrayCompare :: Ctx -> Type -> Expr -> Expr -> Instr -> CompileM [Instr]
 compileArrayCompare ctx arrTy l r finalCmp = do
   (setupL, readL, cursorL) <- arrayOperand ctx arrTy l
   -- 右辺は左辺の一時領域の下でコンパイルし、左辺の一時領域を壊さない
   (setupR, readR, _) <- arrayOperand ctx {ctxCursor = cursorL} arrTy r
-  let compareAt i = readL i ++ readR i ++ [ICmpNe] ++ [IAdd W64 | i > 0]
-  pure (setupL ++ setupR ++ concatMap compareAt [0 .. arrayLen - 1] ++ [Push 0, finalCmp])
-  where
-    arrayLen = case arrTy of
-      TArray _ n -> n
-      _ -> 0
+  let compareAt i leaf = readL leaf ++ readR leaf ++ [ICmpNe] ++ [IAdd W64 | i > (0 :: Int)]
+  pure (setupL ++ setupR ++ concat (zipWith compareAt [0 ..] (leaves arrTy)) ++ [Push 0, finalCmp])
 
--- 配列の比較のオペランドの (準備の命令列, 要素 i を積む命令列, 後に使う cursor) を返す。
---   a  （配列型の変数）  → 準備なし。ローカルは要素へ直接 Load、static は LoadGlobalAddr からの LoadInd
---   *e （e: &[T; N]）     → e を1回だけ評価して先頭アドレスを一時スロットへ退避し、要素ごとにそこから LoadInd
+-- 配列の比較のオペランド・コピー元の (準備の命令列, 末端の値を積む命令列, 後に使う cursor) を返す。
+--   a  （配列型の変数）  → 準備なし。ローカルは値へ直接 Load、static は LoadGlobalAddr からの LoadInd
+--   *e・a[i]（配列がある場所）
+--                         → アドレスを1回だけ計算して一時スロットへ退避し、値ごとにそこから LoadInd
 --   [..]（配列リテラル）・配列を返すブロック・if・関数呼び出し
---                         → cursor の下の一時領域へ書き込み（compileArrayInto）、ローカルの配列変数と同じく読む
+--                         → 一時領域へ書き込み（arrayTemp）、ローカルの配列変数と同じく読む
 -- それ以外は compileExprTyped に渡し、従来のエラーにする
-arrayOperand :: Ctx -> Type -> Expr -> CompileM ([Instr], Int -> [Instr], Int)
+arrayOperand :: Ctx -> Type -> Expr -> CompileM ([Instr], Leaf -> [Instr], Int)
 arrayOperand ctx ty e = case e of
   Var name
     | Just (LLocal off, varTy) <- lookupVar name (ctxEnv ctx),
       varTy == ty ->
-        pure ([], \i -> [Load w (off + i * size)], cursor)
+        pure ([], loadLeaf off, cursor)
     | Just (LStatic sym, varTy) <- lookupVar name (ctxEnv ctx),
       varTy == ty ->
-        pure ([], \i -> LoadGlobalAddr sym : offsetBy i ++ [LoadInd w], cursor)
-  Deref p -> do
-    let slot = cursor - 8
-    instrs <- compileExprTyped ctx {ctxCursor = slot} (TPtr ty) p
-    pure (instrs ++ [Store W64 slot], \i -> Load W64 slot : offsetBy i ++ [LoadInd w], slot)
-  _
-    | isArrayLiteral e || isBlockOrIf e || isCall e -> do
-        let off = cursor - stackBytes ty
-        instrs <- compileArrayInto ctx {ctxCursor = off} ty (DestLocal off) e
-        pure (instrs, \i -> [Load w (off + i * size)], off)
+        pure ([], loadLeafInd [LoadGlobalAddr sym], cursor)
+  Deref _ -> viaAddress
+  Index _ _ -> viaAddress
+  _ | isArrayLiteral e || isBlockOrIf e || isCall e -> arrayTemp ctx ty e
   _ -> compileExprTyped ctx ty e >> failC ("array cannot be used as a value: " ++ show e)
   where
     cursor = ctxCursor ctx
-    w = storageWidth ty
-    size = widthBytes w
-    offsetBy i = addOffset (i * size)
+    viaAddress = do
+      let slot = cursor - 8
+      instrs <- compilePlaceAddr ctx {ctxCursor = slot} ty e
+      pure (instrs ++ [Store W64 slot], loadLeafInd [Load W64 slot], slot)
+
+-- 配列の式の値を cursor の下の一時領域へ書き込む。戻り値は arrayOperand と同じ
+arrayTemp :: Ctx -> Type -> Expr -> CompileM ([Instr], Leaf -> [Instr], Int)
+arrayTemp ctx ty e = do
+  let off = ctxCursor ctx - stackBytes ty
+  instrs <- compileArrayInto ctx {ctxCursor = off} ty (DestLocal off) e
+  pure (instrs, loadLeaf off, off)
+
+-- 型 ty の値がある場所（*e・a[i]）のアドレスを積む命令列
+compilePlaceAddr :: Ctx -> Type -> Expr -> CompileM [Instr]
+compilePlaceAddr ctx ty place = do
+  (placeTy, instrs) <- addressOf ctx place
+  when (placeTy /= ty) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName placeTy)
+  pure instrs
+
+-- 末端の値を積む命令列（ローカルの領域 off から / 先頭アドレスを積む命令列 base が指す先から）
+loadLeaf :: Int -> Leaf -> [Instr]
+loadLeaf off (o, ty) = [Load (storageWidth ty) (off + o)]
+
+loadLeafInd :: [Instr] -> Leaf -> [Instr]
+loadLeafInd base (o, ty) = base ++ addOffset o ++ [LoadInd (storageWidth ty)]
 
 -- 実引数を左から順にコンパイルする。配列の実引数は cursor の下の一時領域に写しを作ってその先頭アドレスを積み、
 -- 後の実引数はその下を cursor にする（後の実引数の評価が写しを壊さないように。docs/step050.md 1.1）
@@ -1542,7 +1560,7 @@ compileCallArgs ctx paramTys args = snd <$> foldM compileArg (ctxCursor ctx, [])
 
 -- 配列の式の値を、書き込み先 dest へ書き込む命令列を作る（docs/step048.md 1.1・step051.md 1.3）。
 -- 書き込み先は、ソース上の名前から読み書きされない領域に限る：ローカルの領域 DestLocal off（宣言中の let の変数・
--- 名前の無い一時領域。ctx の cursor は off 以下でなければならない）か、配列を返す fn の戻り先 DestIndirect slot。
+-- 名前の無い一時領域。ctx の cursor は off 以下でなければならない）か、配列を返す fn の戻り先 DestIndirect。
 --   配列リテラル         → 要素ごとに書き込み先へ格納（compileArrayLit）
 --   ブロック { stmts; e } → 新しいスコープで stmts をコンパイルし、末尾式 e を書き込み先へ書き込む
 --   if                   → 各分岐の本体をブロックとして書き込み先へ書き込む（else が無ければ () なので型エラー）
@@ -1572,12 +1590,12 @@ compileArrayCall ctx ty dest name args = do
     failC ("wrong number of arguments for " ++ name ++ ": expected " ++ show (length paramTys) ++ ", found " ++ show (length args))
   destAddr <- case dest of
     DestLocal off -> pure [LoadAddr off]
-    DestIndirect slot -> pure [Load W64 slot]
+    DestIndirect slot off -> pure (Load W64 slot : addOffset off)
     _ -> failC "internal error: invalid destination of array call"
   argInstrs <- compileCallArgs ctx paramTys args
   pure (destAddr ++ argInstrs ++ [ICall sym (1 + sum (map slotCount paramTys)) 1, IPop])
 
--- 配列リテラルを要素ごとに書き込み先へ格納する。
+-- 配列リテラルを要素ごとに書き込み先へ格納する。要素が配列なら、書き込み先をずらして compileArrayInto で書き込む。
 -- [e; N] は e を1回だけ評価して要素0へ格納し、残りの要素へはそれをコピーする（副作用は1回のみ）
 compileArrayLit :: Ctx -> Type -> ArrayDest -> Expr -> CompileM [Instr]
 compileArrayLit ctx ty dest initExpr = do
@@ -1585,23 +1603,32 @@ compileArrayLit ctx ty dest initExpr = do
   case initExpr of
     ArrayLit es
       | length es /= len -> lengthMismatch (length es)
-      | otherwise -> concat <$> zipWithM (\i e -> write i <$> compileExprTyped ctx elemTy e) [0 ..] es
+      | otherwise -> concat <$> zipWithM (writeElem write) [0 ..] es
     ArrayRepeat e kExpr -> do
       k <- lift (evalArrayLen (ctxEnv ctx) kExpr)
       when (k /= len) $ lengthMismatch k
-      ei <- compileExprTyped ctx elemTy e
-      pure (write 0 ei ++ concat [write i readFirst | i <- [1 .. len - 1]])
+      first <- writeElem write 0 e
+      pure (first ++ concat [write (i * size + o, t) (readFirst (o, t)) | i <- [1 .. len - 1], (o, t) <- leaves elemTy])
     _ -> failC "array must be initialized with an array literal"
   where
     (elemTy, len) = case ty of
       TArray t n -> (t, n)
       _ -> (ty, 0)
-    w = storageWidth elemTy
-    -- 書き込み済みの要素0を読む命令列
+    size = stackBytes elemTy
+    writeElem :: (Leaf -> [Instr] -> [Instr]) -> Int -> Expr -> CompileM [Instr]
+    writeElem write i e = case elemTy of
+      TArray _ _ -> compileArrayInto ctx elemTy (shiftDest (i * size) dest) e
+      _
+        -- 要素がスカラーなのに配列リテラルが書かれていれば、型の違いとして伝える
+        | isArrayLiteral e -> do
+            found <- lift (inferType (ctxSigs ctx) (ctxEnv ctx) e)
+            failC ("type mismatch: expected " ++ typeName elemTy ++ ", found " ++ typeName found)
+        | otherwise -> write (i * size, elemTy) <$> compileExprTyped ctx elemTy e
+    -- 書き込み済みの要素0の末端の値を読む命令列
     readFirst = case dest of
-      DestIndirect slot -> [Load W64 slot, LoadInd w]
-      DestLocal off -> [Load w off]
-      _ -> []
+      DestIndirect slot off -> \(o, t) -> loadLeafInd [Load W64 slot] (off + o, t)
+      DestLocal off -> loadLeaf off
+      _ -> const []
     lengthMismatch :: Int -> CompileM a
     lengthMismatch found =
       failC ("array length mismatch: expected " ++ show len ++ ", found " ++ show found)
@@ -1622,11 +1649,52 @@ addOffset :: Int -> [Instr]
 addOffset 0 = []
 addOffset n = [Push n, IAdd W64]
 
--- 配列のコピー先・書き込み先（ローカルの領域・static の配列変数・*p・配列を返す fn の戻り先スロットが指す先）
-data ArrayDest = DestLocal Int | DestStatic String | DestDeref Expr | DestIndirect Int
+-- 配列のコピー先・書き込み先（ローカルの領域・static の配列変数・場所の式（*p・a[i]）・
+-- 配列を返す fn の戻り先スロットが指す先からのオフセット）
+data ArrayDest = DestLocal Int | DestStatic String | DestPlace Expr | DestIndirect Int Int
+
+-- 書き込み先を n バイト後ろへずらす（配列リテラルの要素の書き込み先）。
+-- リテラルを直接書き込む先は、名前から触れない領域（DestLocal・DestIndirect）に限られる
+shiftDest :: Int -> ArrayDest -> ArrayDest
+shiftDest n (DestLocal off) = DestLocal (off + n)
+shiftDest n (DestIndirect slot off) = DestIndirect slot (off + n)
+shiftDest _ dest = dest
+
+-- 場所の式の評価に副作用がありうるか（関数呼び出し・文を含むブロックなどを含むか）
+mayHaveEffects :: Expr -> Bool
+mayHaveEffects e = case e of
+  Call _ _ -> True
+  Block _ -> True
+  If _ _ -> True
+  While _ _ -> True
+  Neg a -> mayHaveEffects a
+  Not a -> mayHaveEffects a
+  Deref a -> mayHaveEffects a
+  AddrOf a -> mayHaveEffects a
+  Cast a _ -> mayHaveEffects a
+  Index a b -> any mayHaveEffects [a, b]
+  Add a b -> any mayHaveEffects [a, b]
+  Sub a b -> any mayHaveEffects [a, b]
+  Mul a b -> any mayHaveEffects [a, b]
+  Div a b -> any mayHaveEffects [a, b]
+  Eq a b -> any mayHaveEffects [a, b]
+  Neq a b -> any mayHaveEffects [a, b]
+  Lt a b -> any mayHaveEffects [a, b]
+  Le a b -> any mayHaveEffects [a, b]
+  Gt a b -> any mayHaveEffects [a, b]
+  Ge a b -> any mayHaveEffects [a, b]
+  ArrayLit es -> any mayHaveEffects es
+  ArrayRepeat a _ -> mayHaveEffects a
+  MethodCall recv _ args -> any mayHaveEffects (recv : args)
+  Lit _ -> False
+  LitTyped _ _ -> False
+  BoolLit _ -> False
+  StrLit _ -> False
+  UnitLit -> False
+  Var _ -> False
 
 -- 配列のコピー（let の初期化・配列全体への代入）。コピー元の型を検査し、右辺（コピー元）の準備、
--- 左辺（コピー先）の準備の順に命令を並べ、要素ごとに読み出して書き込む命令列を展開する（docs/step046.md）。
+-- 左辺（コピー先）の準備の順に命令を並べ、末端の値ごとに読み出して書き込む命令列を展開する（docs/step046.md）。
 -- コピー元の準備は arrayOperand が担い、代入の右辺の配列リテラルは一時領域へ格納してから写す
 compileArrayCopy :: Ctx -> Type -> ArrayDest -> Expr -> CompileM [Instr]
 compileArrayCopy ctx ty dest src = do
@@ -1638,32 +1706,30 @@ compileArrayCopy ctx ty dest src = do
       Just t | t == ty -> pure ()
       Just t -> failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName t)
       Nothing -> failC ("type mismatch: expected " ++ typeName ty ++ ", found integer literal")
-  (setupSrc, readSrc, cursorSrc) <- arrayOperand ctx ty src
+  -- コピー先のアドレスの計算に副作用がありうれば、コピー元を書き換えうるので、先に一時領域へ写し終える（docs/step052.md 1.4）
+  (setupSrc, readSrc, cursorSrc) <- case dest of
+    DestPlace place | mayHaveEffects place -> arrayTemp ctx ty src
+    _ -> arrayOperand ctx ty src
   -- コピー先の一時スロットは、コピー元の一時領域の下に取る
   (setupDst, writeDst) <- arrayDest ctx {ctxCursor = cursorSrc} ty dest
-  pure (setupSrc ++ setupDst ++ concat [writeDst i (readSrc i) | i <- [0 .. arrayLen - 1]])
-  where
-    arrayLen = case ty of
-      TArray _ n -> n
-      _ -> 0
+  pure (setupSrc ++ setupDst ++ concat [writeDst leaf (readSrc leaf) | leaf <- leaves ty])
 
--- 配列のコピー先の (準備の命令列, 要素 i へ値（要素を積む命令列）を書き込む命令列を作る関数) を返す。
---   ローカルの配列変数 → 要素へ直接 Store
+-- 配列のコピー先の (準備の命令列, 末端の値（値を積む命令列）を書き込む命令列を作る関数) を返す。
+--   ローカルの配列変数 → 直接 Store
 --   static の配列変数  → 値を積んでから LoadGlobalAddr からのオフセットを積み、StoreInd
---   *p                 → p を1回だけ評価して先頭アドレスを一時スロットへ退避し、要素ごとに値を積んでからそこからのアドレスを積み、StoreInd
+--   *p・a[i]           → アドレスを1回だけ計算して一時スロットへ退避し、値を積んでからそこからのアドレスを積み、StoreInd
 --   戻り先スロット     → 値を積んでから、戻り先スロットのアドレスからのオフセットを積み、StoreInd
-arrayDest :: Ctx -> Type -> ArrayDest -> CompileM ([Instr], Int -> [Instr] -> [Instr])
+arrayDest :: Ctx -> Type -> ArrayDest -> CompileM ([Instr], Leaf -> [Instr] -> [Instr])
 arrayDest ctx ty dest = case dest of
-  DestLocal off -> pure ([], \i v -> v ++ [Store w (off + i * size)])
-  DestStatic sym -> pure ([], \i v -> v ++ LoadGlobalAddr sym : addOffset (i * size) ++ [StoreInd w])
-  DestDeref p -> do
+  DestLocal off -> pure ([], \(o, t) v -> v ++ [Store (storageWidth t) (off + o)])
+  DestStatic sym -> pure ([], storeVia [LoadGlobalAddr sym] 0)
+  DestPlace place -> do
     let slot = ctxCursor ctx - 8
-    instrs <- compileExprTyped ctx {ctxCursor = slot} (TPtr ty) p
-    pure (instrs ++ [Store W64 slot], \i v -> v ++ Load W64 slot : addOffset (i * size) ++ [StoreInd w])
-  DestIndirect slot -> pure ([], \i v -> v ++ Load W64 slot : addOffset (i * size) ++ [StoreInd w])
+    instrs <- compilePlaceAddr ctx {ctxCursor = slot} ty place
+    pure (instrs ++ [Store W64 slot], storeVia [Load W64 slot] 0)
+  DestIndirect slot off -> pure ([], storeVia [Load W64 slot] off)
   where
-    w = storageWidth ty
-    size = widthBytes w
+    storeVia base off (o, t) v = v ++ base ++ addOffset (off + o) ++ [StoreInd (storageWidth t)]
 
 -- 添字アクセスの基底の長さ。配列（へのポインタ）は型の要素数、スライスは操作スタック上の長さのスロット
 data BaseLen = StaticLen Int | DynLen
@@ -1681,7 +1747,7 @@ indexAddr ctx base idx = do
           failC ("index out of bounds: the length is " ++ show len ++ " but the index is " ++ show (toU64 n))
     _ -> pure ()
   idxInstrs <- compileExprTyped ctx TUsize idx
-  let elemSize = widthBytes (storageWidth elemTy)
+  let elemSize = stackBytes elemTy
       check = case baseLen of
         StaticLen len -> IBoundsCheck len
         DynLen -> IBoundsCheckDyn
@@ -1694,6 +1760,7 @@ indexAddr ctx base idx = do
 -- 添字アクセスの基底の (要素型, 長さ, 先頭アドレス（スライスなら続けて長さ）を積む命令列) を返す。
 --   a      （配列のローカル変数）    → LoadAddr で変数自身のアドレス（static の配列なら LoadGlobalAddr）
 --   ( *p ) （p: &[T; N]）            → p の値がそのまま先頭アドレス
+--   a[i]   （要素が配列）            → 要素のアドレス（docs/step052.md 1.3）
 --   p      （&[T; N] 型の任意の式）  → 自動デリファレンス（式の値がそのまま先頭アドレス）
 --   s      （&[T] 型の任意の式）     → 式の値（先頭ポインタと長さの2スロット）
 arrayBase :: Ctx -> Expr -> CompileM (Type, BaseLen, [Instr])
@@ -1706,6 +1773,7 @@ arrayBase ctx base = do
     (Deref e, Just (TArray elemTy len)) -> do
       instrs <- compileExprTyped ctx (TPtr (TArray elemTy len)) e
       pure (elemTy, StaticLen len, instrs)
+    (Index _ _, Just (TArray elemTy len)) -> (elemTy,StaticLen len,) . snd <$> addressOf ctx base
     (_, Just ty@(TPtr (TArray elemTy len))) -> do
       instrs <- compileExprTyped ctx ty base
       pure (elemTy, StaticLen len, instrs)

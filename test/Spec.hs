@@ -1516,8 +1516,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       parseSource "fn main() {\n*p[1]\n}" `shouldBe` Right ([], [], Deref (Index (Var "p") (Lit 1)))
     it "as usize" $
       parseSource "fn main() -> usize {\nx as usize\n}" `shouldBe` Right ([], [], Cast (Var "x") TUsize)
-    it "ネストした配列はエラー" $
-      parseSource "fn main() {\nlet a: [[i32; 2]; 2] = 0;\n0\n}" `shouldBe` Left "nested arrays are not supported"
+    it "配列の配列" $
+      parseSource "fn main() {\nlet a: [[i32; 2]; 3] = 0;\n0\n}" `shouldBe` Right ([], [SLet "a" (TArray (TArray (TyInt Signed W32) (Lit 2)) (Lit 3)) (Lit 0)], Lit 0)
     it "空の配列リテラルはエラー" $
       parseSource "fn main() {\nlet a = [];\n0\n}" `shouldBe` Left "empty array literal is not supported"
     it "長さ0の配列型はエラー" $
@@ -2921,8 +2921,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       parseSource "fn main() -> i64 {\nlet p: &[&[i64]] = a;\n0\n}" `shouldBe` Left "slice of slices is not supported"
     it "スライスの配列 [&[T]; N] はエラー" $
       parseSource "fn main() -> i64 {\nlet p: [&[i64]; 2] = a;\n0\n}" `shouldBe` Left "array of slices is not supported"
-    it "配列のスライス &[[T; N]] はエラー" $
-      parseSource "fn main() -> i64 {\nlet p: &[[i64; 2]] = a;\n0\n}" `shouldBe` Left "nested arrays are not supported"
+    it "要素が配列のスライス &[[T; N]]" $
+      parseSource "fn main() -> i64 {\nlet p: &[[i64; 2]] = a;\n0\n}" `shouldBe` Right ([], [SLet "p" (TSlice (TArray (TyInt Signed W64) (Lit 2))) (Var "a")], Lit 0)
     it "'.'の後にメソッド呼び出しが無ければエラー" $
       parseSource "fn main() {\na.len\n}" `shouldBe` Left "expected method call after '.'"
 
@@ -4400,6 +4400,121 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRun
         "fn bytes() -> [u8; 2] { [255, 1] }\nfn flags(c: bool) -> [bool; 2] { [c, !c] }\nfn ptrs(p: &i64, q: &i64) -> [&i64; 2] { [q, p] }\nfn main() -> i64 {\nlet x = 3;\nlet y = 40;\nlet b = bytes();\nlet f = flags(false);\nlet ps = ptrs(&x, &y);\nif f[1] { (b[0] as i64) + (b[1] as i64) + *ps[0] } else { 0 }\n}"
         `shouldReturn` "296"
+
+  describe "配列の配列（parse）" $ do
+    let parseSource src = tokenize src >>= fmap splitMain . parse
+    it "ネストした配列リテラルと、段ごとの添字への代入" $
+      parseSource "fn main() {\nlet a = [[1, 2], [3, 4]];\na[i][j] = 1;\na[i] = b;\n}"
+        `shouldBe` Right
+          ( [],
+            [ SLetInferred "a" (ArrayLit [ArrayLit [Lit 1, Lit 2], ArrayLit [Lit 3, Lit 4]]),
+              SAssignPlace (Index (Index (Var "a") (Var "i")) (Var "j")) (Lit 1),
+              SAssignPlace (Index (Var "a") (Var "i")) (Var "b")
+            ],
+            UnitLit
+          )
+
+  describe "配列の配列（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        mainInstrs src = (\(_, _, is) -> is) <$> compileSource src
+        isStoreInstr i = case i of
+          Store _ _ -> True
+          StoreInd _ -> True
+          _ -> False
+    it "リテラルは末端の値を行優先で隙間なく格納する" $
+      mainInstrs "fn main() { let a = [[1, 2], [3, 4]]; }"
+        `shouldBe` Right
+          [Push 1, Store W64 (-32), Push 2, Store W64 (-24), Push 3, Store W64 (-16), Push 4, Store W64 (-8), Push 0, Label ".Lfn_end0"]
+    it "添字は段ごとに範囲を検査し、要素の実サイズを掛ける" $
+      fmap (drop 8) (mainInstrs "fn main() -> i64 { let a = [[1, 2], [3, 4]]; a[1][0] }")
+        `shouldBe` Right
+          ( [LoadAddr (-32), Push 1, IBoundsCheck 2, Push 16, IMul W64, IAdd W64]
+              ++ [Push 0, IBoundsCheck 2, Push 8, IMul W64, IAdd W64, LoadInd W64, Label ".Lfn_end0"]
+          )
+    it "左辺に副作用が無ければ、行のコピーに一時領域を作らない" $
+      fmap (length . filter isStoreInstr . drop 8) (mainInstrs "fn main() { let a = [[1, 2], [3, 4]]; a[0] = a[1]; }")
+        `shouldBe` Right 4
+
+  describe "配列の配列（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+        inMain body = compileSource ("fn main() {\nlet m = [[1, 2], [3, 4]];\n" ++ body ++ "\n}")
+    it "行の長さが揃わない・型注釈と違う" $ do
+      inMain "let a = [[1, 2], [3]];" `shouldBe` Left "type mismatch: [i64; 2] and [i64; 1]"
+      inMain "let a: [[i64; 2]; 2] = [[1, 2], [3]];" `shouldBe` Left "array length mismatch: expected 2, found 1"
+      inMain "let a: [[i64; 2]; 2] = [[1u8, 2], [3, 4]];" `shouldBe` Left "type mismatch: expected i64, found u8"
+    it "代入の型・段の深さが違う" $ do
+      inMain "m[0] = 5;" `shouldBe` Left "type mismatch: expected [i64; 2], found integer literal"
+      inMain "m[0] = [[1, 2], [3, 4]];" `shouldBe` Left "type mismatch: expected i64, found [i64; 2]"
+      inMain "m[0] = m;" `shouldBe` Left "type mismatch: expected [i64; 2], found [[i64; 2]; 2]"
+      inMain "let x: i64 = m[0];" `shouldBe` Left "type mismatch: expected i64, found [i64; 2]"
+      inMain "m[0][0][0];" `shouldBe` Left "cannot index into a value of type i64"
+    it "範囲外のリテラルの添字は段ごとに検出する" $ do
+      inMain "m[2][0];" `shouldBe` Left "index out of bounds: the length is 2 but the index is 2"
+      inMain "m[0][3];" `shouldBe` Left "index out of bounds: the length is 2 but the index is 3"
+      inMain "m[2] = [0, 0];" `shouldBe` Left "index out of bounds: the length is 2 but the index is 2"
+    it "要素がスライス・&strの配列はどの段でも書けない" $ do
+      inMain "let a = [[\"a\"]];" `shouldBe` Left "array of str is not supported"
+      inMain "let s: &[i64] = &m[0];\nlet a = [[s]; 2];" `shouldBe` Left "array of slices is not supported"
+      compileSource "fn main() { let a: [[&str; 1]; 1] = 0; }" `shouldBe` Left "array of str is not supported"
+    it "ローカルの配列の要素を指すポインタを返す・staticへ入れる" $ do
+      compileSource "fn f() -> &i64 { let m = [[1, 2]]; &m[0][1] }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: m"
+      compileSource "fn f() -> &[i64; 2] { let m = [[1, 2]]; &m[0] }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: m"
+      compileSource "fn f(p: &[[i64; 2]; 2]) -> &i64 { &p[0][1] }\nfn main() {}" `shouldBe` Right ()
+      compileSource "fn f(ps: [&[i64; 2]; 2]) -> &i64 { &ps[0][1] }\nfn main() {}" `shouldBe` Right ()
+      compileSource "static X: i64 = 0;\nstatic T: [[&i64; 1]; 1] = [[&X]];\nfn main() { let x = 1; T[0][0] = &x; }" `shouldBe` Left "cannot store reference to local variable in static: T"
+    it "mainの戻り値・staticの初期値" $ do
+      compileSource "fn main() -> [[i64; 2]; 2] { [[1, 2], [3, 4]] }" `shouldBe` Left "invalid return type for main: [[i64; 2]; 2]"
+      compileSource "static T: [[i64; 2]; 2] = [[1, 2], [3]];\nfn main() {}" `shouldBe` Left "array length mismatch: expected 2, found 1"
+      compileSource "static T: [[i64; 2]; 2] = [1, 2];\nfn main() {}" `shouldBe` Left "array must be initialized with an array literal"
+      compileSource "static T: [[i64; 2]; 2] = [[1, 2], [3, 4]];\nstatic P: &i64 = &T[1][2];\nfn main() {}" `shouldBe` Left "index out of bounds: the length is 2 but the index is 2"
+
+  describe "compile + codegen + gcc（配列の配列の結合テスト）" $ do
+    it "行列の積・行のコピー・行のスライス（sample/samp052-0.sl）" $
+      compileSourceAndRun
+        "static UNIT: [[i64; 2]; 2] = [[1, 0], [0, 1]];\n\nfn mul(a: [[i64; 2]; 2], b: [[i64; 2]; 2]) -> [[i64; 2]; 2] {\n    [[a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]],\n     [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]]]\n}\n\nfn sum(row: &[i64]) -> i64 {\n    let s = 0;\n    let i: usize = 0;\n    while i < row.len() {\n        s = s + row[i];\n        i = i + 1;\n    }\n    s\n}\n\nfn main() -> i64 {\n    let m = [[1, 2], [3, 4]];\n    m[1][0] = 5;\n    m[0] = m[1];\n    let r = m[0];\n    if mul(m, UNIT) == m { sum(&m[1]) + r[0] } else { 0 }\n}\n"
+        `shouldReturn` "14"
+    it "3重の配列" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet t: [[[i64; 2]; 3]; 2] = [[[0; 2]; 3]; 2];\nlet i: usize = 0;\nwhile i < t.len() {\nlet j: usize = 0;\nwhile j < t[i].len() {\nlet k: usize = 0;\nwhile k < t[i][j].len() { t[i][j][k] = (i * 100 + j * 10 + k) as i64; k = k + 1; }\nj = j + 1;\n}\ni = i + 1;\n}\nlet u = t;\nt[1][0] = [7, 8];\nif u == [[[0, 1], [10, 11], [20, 21]], [[100, 101], [110, 111], [120, 121]]] { if u != t { t[1][0][1] * 1000 + u[1][2][1] } else { 1 } } else { 0 }\n}"
+        `shouldReturn` "8121"
+    it "u8・i32・bool・ポインタの要素" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet b: [[u8; 3]; 2] = [[1, 2, 3], [4, 5, 255]];\nlet c: [[i32; 2]; 2] = [[-1, 2], [3, 4]];\nc[0][0] = -7;\nc[1] = c[0];\nlet f = [[true, false], [false, true]];\nlet x = 5;\nlet ps = [[&x, &x], [&x, &x]];\n*ps[1][0] = 9;\nb[0] = b[1];\nif f[1][1] { (b[0][2] as i64) + (c[1][0] as i64) + x } else { 0 }\n}"
+        `shouldReturn` "257"
+    it "値渡し・値返し（呼び出し側は変わらない）" $
+      compileSourceAndRun
+        "fn t(m: [[i64; 2]; 3]) -> [[i64; 3]; 2] {\nlet r = [[0; 3]; 2];\nlet i: usize = 0;\nwhile i < 3 { r[0][i] = m[i][0]; r[1][i] = m[i][1]; i = i + 1; }\nm[0][0] = 99;\nr\n}\nfn row(m: [[i64; 3]; 2], i: usize) -> [i64; 3] { m[i] }\nfn first(a: [i64; 3]) -> i64 { a[0] }\nfn main() -> i64 {\nlet m = [[1, 2], [3, 4], [5, 6]];\nlet r = t(m);\nif r == [[1, 3, 5], [2, 4, 6]] { m[0][0] * 100 + first(row(r, 1)) * 10 + first(r[0]) } else { 0 }\n}"
+        `shouldReturn` "121"
+    it "static（アドレスの定数・行の読み書き）" $
+      compileSourceAndRun
+        "const N: usize = 2;\nstatic T: [[i64; N]; 3] = [[1, 2], [3, 4], [0; N]];\nstatic P: &i64 = &T[1][1];\nstatic R: &[i64; 2] = &T[1];\nstatic B: [[u8; 2]; 2] = [[250, 1], [2, 3]];\nfn main() -> i64 {\nT[2] = T[0];\nT[0] = [8, 9];\n*P = 5;\nlet q = &T;\nq[2][0] = q[2][0] + R[1];\nT[2][0] * 100 + T[0][1] * 10 + T[2][1] + B[1][0] as i64\n}"
+        `shouldReturn` "694"
+    it "リテラルの要素に変数・関数呼び出し・if・ブロックを書く、[e; N] の e は1回だけ評価する" $
+      compileSourceAndRun
+        "static C: i64 = 0;\nfn f() -> [i64; 2] { C = C + 1; [C, C * 2] }\nfn g() -> [[i64; 2]; 2] { [f(), [5, 6]] }\nfn main() -> i64 {\nlet r = [3, 4];\nlet m = [r, f(), if C == 1 { [7, 8] } else { r }, { let t = 9; [t, t] }];\nlet n = [f(); 3];\nlet h = g();\nif m == [[3, 4], [1, 2], [7, 8], [9, 9]] { if n == [[2, 4]; 3] { h[0][0] * 10 + C } else { 1 } } else { 0 }\n}"
+        `shouldReturn` "33"
+    it "要素が配列のスライスと、配列の配列へのポインタ" $
+      compileSourceAndRun
+        "fn total(s: &[[i64; 2]]) -> i64 {\nlet t = 0;\nlet i: usize = 0;\nwhile i < s.len() { t = t + s[i][0] * s[i][1]; i = i + 1; }\ns[0] = [0, 0];\nt\n}\nfn get(p: &[[i64; 2]; 3], i: usize) -> &[i64; 2] { &p[i] }\nfn main() -> i64 {\nlet m = [[1, 2], [3, 4], [5, 6]];\nlet a = total(&m);\nlet r = get(&m, 2);\nr[0] = 7;\na * 100 + m[2][0] * 10 + (*&m)[0][0]\n}"
+        `shouldReturn` "4470"
+    it "右辺の行は作り終えてから写す（要素の入れ替え）" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet m = [[1, 2], [3, 4]];\nm[0] = [m[0][1], m[0][0]];\nm = [m[1], m[0]];\nm[1];\nm[0][0] * 1000 + m[0][1] * 100 + m[1][0] * 10 + m[1][1]\n}"
+        `shouldReturn` "3421"
+    it "左辺の評価が右辺の変数を書き換えても、書き換える前の値を写す" $
+      compileSourceAndRun
+        "static B: [i64; 2] = [1, 2];\nfn g(p: &[i64; 2]) -> &[i64; 2] { B[0] = B[0] + 8; p }\nfn i() -> usize { B[0] = B[0] + 8; 1 }\nfn main() -> i64 {\nlet a = [0, 0];\nlet m = [[0, 0], [0, 0]];\n*g(&a) = B;\nm[i()] = B;\na[0] * 1000 + m[1][0] * 100 + B[0]\n}"
+        `shouldReturn` "1917"
+    it "配列リテラルどうしの比較で要素の型を合わせる" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nif [[1, 2]] == [[1u8, 2]] { if [[1, 2], [3, 4]] != [[1, 2], [3, 5]] { 1 } else { 2 } } else { 0 }\n}"
+        `shouldReturn` "1"
+    it "範囲外の添字は段ごとに実行時エラーになる" $ do
+      compileSourceAndRunExit "fn main() -> i64 {\nlet m = [[1, 2], [3, 4]];\nlet i: usize = 2;\nm[i][0]\n}" `shouldReturn` (ExitFailure 1, "index out of bounds")
+      compileSourceAndRunExit "fn main() -> i64 {\nlet m = [[1, 2], [3, 4]];\nlet i: usize = 2;\nm[0][i]\n}" `shouldReturn` (ExitFailure 1, "index out of bounds")
+      compileSourceAndRunExit "fn main() -> i64 {\nlet m = [[1, 2], [3, 4]];\nlet i: usize = 2;\nm[i].len() as i64\n}" `shouldReturn` (ExitFailure 1, "index out of bounds")
+      compileSourceAndRunExit "fn main() -> i64 {\nlet m = [[1, 2], [3, 4]];\nlet i: usize = 2;\n{ m[i] = [0, 0]; 0 }\n}" `shouldReturn` (ExitFailure 1, "index out of bounds")
+      compileSourceAndRunExit "fn main() -> i64 {\nlet m = [[1, 2], [3, 4]];\nlet i: usize = 2;\n{ let r = m[i]; r[0] }\n}" `shouldReturn` (ExitFailure 1, "index out of bounds")
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
