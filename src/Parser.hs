@@ -630,7 +630,6 @@ parseTypeAnnotation (TAmp : TLBracket : rest) = do
   case rest' of
     (TRBracket : rest'') -> do
       case elemTy of
-        TArray _ _ -> Left "nested arrays are not supported"
         TSlice _ -> Left "slice of slices is not supported"
         TStr -> Left "slice of str is not supported"
         _ -> Right ()
@@ -658,7 +657,6 @@ parseTypeAnnotation tokens = do
 parseArrayTypeRest :: TypeExpr -> [Token] -> ParseResult TypeExpr
 parseArrayTypeRest elemTy tokens = do
   case elemTy of
-    TArray _ _ -> Left "nested arrays are not supported"
     TSlice _ -> Left "array of slices is not supported"
     TStr -> Left "array of str is not supported"
     _ -> Right ()

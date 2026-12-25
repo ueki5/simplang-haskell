@@ -139,22 +139,23 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - `&x` は `LoadAddr off`（static なら `LoadGlobalAddr name`）、`&*p` は `p` の値そのもの、`&a[i]` は要素アドレス
 - 読み出しは `LoadInd`、場所式への書き込みは `StoreInd`。`StoreInd` はアドレス（先頭）、値の順に pop する
 - 場所式への代入（`SAssignPlace`）は、右辺の値 → 場所式のアドレス → `StoreInd` の順に命令を並べる（右辺を先に評価する。Rust と同じ）。右辺の期待型にするため、`addressOf` は先に呼んで左辺の型を得る（コンパイル時の検査は左辺が先）
-- `checkNoLocalRef`：fn の return 式・末尾式が直接 `&ローカル変数` / `&ローカル配列[i]` ならエラー（`&static` は可。ブロックは末尾式をたどり、ブロック内の変数も `blockEnv` でローカルとして見る）。main は対象外
+- `checkNoLocalRef`：fn の return 式・末尾式が直接 `&ローカル変数` / `&ローカル配列[i]` ならエラー（`&ローカル配列[i][j]` は `arrayRoot` で添字の基底を配列である限りたどる。`&static` は可。ブロックは末尾式をたどり、ブロック内の変数も `blockEnv` でローカルとして見る）。main は対象外
 - `checkNoLocalStore`：static への代入（`SAssign`、`SAssignPlace (Index (Var static) _)`）で、右辺が直接ローカルを指すならエラー。main も対象
 - どちらも、式が直接ローカルを指すかの判定は `isLocalRef` で共用する。中間変数を経由する形は検出しない
 
 ### 5.6 配列
 
-- 配列変数の先頭（最下位アドレス）を `off = cursor - stackBytes ty` とし、要素 i は `off + i * elemSize`
-- `let` の初期化（`compileArrayInit`）は要素ごとに静的なオフセットへ `Store` する。`[e; N]` は e を1回だけ評価して要素0へ格納し、残りはそこからコピーする
-- 添字の基底は `arrayBase` が解決する：配列変数なら `LoadAddr`（static の配列なら `LoadGlobalAddr`）、`&[T; N]` 型の式（`p[i]` の自動参照外し、`(*p)[i]`）ならその値を先頭アドレスとする。`N` は型から得られる
-- 要素アドレスは `indexAddr` が `基底 + 添字（期待型 usize）+ IBoundsCheck N + Push size; IMul W64; IAdd W64` で計算する。添字がリテラルならコンパイル時にも範囲を検査する
+- 配列変数の先頭（最下位アドレス）を `off = cursor - stackBytes ty` とし、要素 i は `off + i * stackBytes 要素の型`
+- 配列の配列は、型 `TArray` の入れ子で表す。`stackBytes` は再帰的に求める。コピー・比較・値渡しは、型を末端の値の（先頭からのオフセット, 型）の並びへ平らにした `leaves :: Type -> [Leaf]` の単位で行うので、段数によらない（以下の「要素ごと」は末端の値ごと）
+- 配列リテラル（`compileArrayLit`）は要素ごとに書き込み先へ書き込む。要素が配列なら、書き込み先を `shiftDest` でずらして `compileArrayInto` を呼ぶ。`[e; N]` は e を1回だけ評価して要素0へ格納し、残りはそこからコピーする
+- 添字の基底は `arrayBase` が解決する：配列変数なら `LoadAddr`（static の配列なら `LoadGlobalAddr`）、`&[T; N]` 型の式（`p[i]` の自動参照外し、`(*p)[i]`）ならその値を、要素が配列の `a[i]`（`a[i][j]` の基底）なら `addressOf` で求めた要素のアドレスを先頭アドレスとする。`N` は型から得られる
+- 要素アドレスは `indexAddr` が `基底 + 添字（期待型 usize）+ IBoundsCheck N + Push size; IMul W64; IAdd W64` で計算する（size は `stackBytes 要素の型`）。添字がリテラルならコンパイル時にも範囲を検査する
 - `arrayBase` は長さを `BaseLen`（`StaticLen N` / `DynLen`）で返す。スライスの基底は (先頭ポインタ, 長さ) の2スロットを積み、`indexAddr` は `IBoundsCheckDyn`（積まれた長さと添字を比べ、添字だけを積み直す）で検査する
-- 配列どうしの `==`・`!=`（`compileArrayCompare`）は、要素ごとに両辺の要素を読んで `ICmpNe` し、`IAdd W64` で足し合わせ、最後に `Push 0; ICmpEq`（`!=` は `ICmpNe`）で bool にする（分岐なしの展開）。両辺の準備と要素の読み出しは `arrayOperand` が作る：配列変数は要素へ直接（ローカルは `Load`、static は `LoadGlobalAddr` からの `LoadInd`）、`*e` は e を1回評価して先頭アドレスを cursor の下の一時スロットへ退避し、配列リテラルは cursor の下の一時領域へ格納する。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
-- 配列のコピー（`compileArrayCopy`）は、コピー元の型を検査し（配列リテラル・ブロック・if 以外は `inferMaybeType` で求めてコピー先と比べる）、コピー元の準備（`arrayOperand`）、コピー先の準備（`arrayDest`）の順に命令を並べ、要素ごとに「コピー元の要素を読む → コピー先の要素へ書く」を展開する。`arrayDest` はローカルの配列変数なら要素へ直接 `Store`、static なら `LoadGlobalAddr` からの `StoreInd`、`*p` なら p を1回評価して先頭アドレスをコピー元の一時領域の下の一時スロットへ退避し、そこからの `StoreInd` を作る。let の初期化（`compileLetInit`）は `compileArrayInto` で変数の領域へ直接書き込む。配列全体への代入（`SAssign`、`SAssignPlace` の `*p`）は常に `compileArrayCopy` で、右辺の配列リテラルは一時領域へ格納してから写す。`SAssignPlace` の `*p` は、右辺を先に評価するため `addressOf` を使わない
+- 配列どうしの `==`・`!=`（`compileArrayCompare`）は、要素ごとに両辺の要素を読んで `ICmpNe` し、`IAdd W64` で足し合わせ、最後に `Push 0; ICmpEq`（`!=` は `ICmpNe`）で bool にする（分岐なしの展開）。両辺の準備と要素の読み出しは `arrayOperand` が作る：配列変数は要素へ直接（ローカルは `Load`、static は `LoadGlobalAddr` からの `LoadInd`）、場所の式（`*e`・要素が配列の `a[i]`）は `addressOf` でアドレスを1回だけ計算して cursor の下の一時スロットへ退避し、配列リテラルは cursor の下の一時領域へ格納する。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
+- 配列のコピー（`compileArrayCopy`）は、コピー元の型を検査し（配列リテラル・ブロック・if 以外は `inferMaybeType` で求めてコピー先と比べる）、コピー元の準備（`arrayOperand`）、コピー先の準備（`arrayDest`）の順に命令を並べ、要素ごとに「コピー元の要素を読む → コピー先の要素へ書く」を展開する。`arrayDest` はローカルの配列変数なら要素へ直接 `Store`、static なら `LoadGlobalAddr` からの `StoreInd`、場所の式（`*p`・`a[i]`。`DestPlace`）ならアドレスを1回だけ計算してコピー元の一時領域の下の一時スロットへ退避し、そこからの `StoreInd` を作る。let の初期化（`compileLetInit`）は `compileArrayInto` で変数の領域へ直接書き込む。配列全体への代入（`SAssign`、左辺の型が配列の `SAssignPlace`）は常に `compileArrayCopy` で、右辺の配列リテラルは一時領域へ格納してから写す。左辺の型は `placeType` で求め、アドレスの計算は右辺の後に置く。左辺に関数呼び出し・ブロックなどを含む（`mayHaveEffects`）なら、左辺の評価が右辺の変数を書き換えうるので、`arrayTemp` で右辺を一時領域へ写し終えてから左辺を評価する
 - 配列の式の値を書き込み先（宣言中の let の変数か名前の無い一時領域 `DestLocal`、または配列を返す fn の戻り先 `DestIndirect`）へ書き込むのは `compileArrayInto`：配列リテラルは `compileArrayLit`、関数呼び出しは `compileArrayCall`、ブロックは文をコンパイルしてから末尾式を再帰で同じ書き込み先へ、if は `compileIf` の各分岐をブロックとして同じ書き込み先へ、それ以外は `compileArrayCopy`。ブロックの変数は書き込み先の下に置く。末尾式ごとにコピー先の型で検査するので、ブロック・if そのものの型は事前に検査しない。`arrayOperand` は配列リテラルとブロック・if を cursor の下の一時領域へ `compileArrayInto` で書き込むので、代入のコピー元と比較のオペランドの両方でブロック・if が使える
-- 比較の被演算子の型（`operandType`）は、片方が配列リテラルなら他方の型に合わせる（両方なら要素の型を単一化し、決まらなければ i64）。どちらも直接の配列リテラルでなければ、`inferTyOf` で求めて `unifyInferTy` で単一化する（ブロック・if の中のリテラルも他方に合わせる）。`inferMaybeType` の `Eq`・`Neq` も同じ判定を使う
-- `e.len()`（`MethodCall`）は、受け手が配列なら `Push N`、配列へのポインタなら式を評価して捨ててから `Push N`、スライスの変数なら長さのスロットを `Load`、それ以外のスライスの式なら評価して `INip`（2段目の先頭ポインタを捨てる）。受け手の型の検査は `methodRecvType`
+- 比較の被演算子の型（`operandType`）は、片方が配列リテラルなら他方の型に合わせる（両方なら要素の型を `InferTy` のまま単一化し、決まらなければ i64）。どちらも直接の配列リテラルでなければ、`inferTyOf` で求めて `unifyInferTy` で単一化する（ブロック・if の中のリテラルも他方に合わせる）。`inferMaybeType` の `Eq`・`Neq` も同じ判定を使う
+- `e.len()`（`MethodCall`）は、受け手が配列なら `Push N`、配列へのポインタなら式を、要素が配列の `a[i]` ならアドレスを（範囲の検査を含めて）評価して捨ててから `Push N`、スライスの変数なら長さのスロットを `Load`、それ以外のスライスの式なら評価して `INip`（2段目の先頭ポインタを捨てる）。受け手の型の検査は `methodRecvType`
 
 ### 5.7 複数スロットの値とスライス
 
@@ -162,7 +163,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - ローカル変数の読み書きは `loadLocal` / `storeLocal` がスロットごとの `Load` / `Store` に展開する（書き込みは最上段の最後のスロットから）。式文はスロット数だけ `IPop` する
 - 仮引数のスピル（`StoreArg i`）の i はスロットの通し番号で、スライスは2つの引数の位置を使う。レジスタとスタックにまたがって分かれてもよい（Rust と同じ）
 - 配列の値渡し：呼び出し側は、配列の実引数ごとに cursor の下の一時領域へ `compileArrayInto` で写しを作り、`LoadAddr 一時領域` を積む（1スロット）。後の実引数はその下を cursor にしてコンパイルする。呼ばれる側（`compileFnDecl`）は、配列の仮引数の先頭アドレスを仮引数の領域の下の一時スロット（仮引数ごとに別）へ `StoreArg i W64` し、すべての引数をスピルした後に、要素ごとに `Load W64 一時スロット`（+ オフセット）・`LoadInd`・`Store` で仮引数の領域へ写す（写す命令列が引数レジスタを壊しうるため）。仮引数はローカルの配列変数（`LLocal`）になり、本体の変数は仮引数の領域の直下から置く（一時スロットは再利用される）
-- 配列の値返し（sret）：配列を返す fn は、呼び出し側が用意した戻り先のアドレスを隠し引数（第1引数、スロット 0）で受け取り、通常の引数は1つずつ後ろへずれる。呼ばれる側（`compileFnDecl`）は戻り先のアドレスを仮引数の領域の下の戻り先スロットへ `StoreArg 0 W64` し（本体の変数はその下から置く）、末尾式・`return` の式（`compileReturnValue`）を `compileArrayInto` で `DestIndirect 戻り先スロット` へ書き込んでから `Load W64 戻り先スロット` を積む（1スロットの値として `epilogueRet` が `%rax` で返す。codegen は変えない）。`ReturnCtx` は戻り先スロットを持つ。呼び出し（`compileArrayCall`。`compileArrayInto` が関数呼び出しのときに呼ぶ）は、書き込み先のアドレス（`LoadAddr off` か `Load W64 戻り先スロット`）・通常の実引数の順に積み、`ICall sym (n + 1) 1` の後に戻ってきたアドレスを `IPop` で捨てる。書き込み先は名前から触れない領域に限るので、`let a = f();` は a の領域、代入・比較・実引数・式文（`SExpr` の値が配列なら一時領域へ `compileArrayInto` して捨てる）は一時領域（`arrayOperand`）を戻り先にする
+- 配列の値返し（sret）：配列を返す fn は、呼び出し側が用意した戻り先のアドレスを隠し引数（第1引数、スロット 0）で受け取り、通常の引数は1つずつ後ろへずれる。呼ばれる側（`compileFnDecl`）は戻り先のアドレスを仮引数の領域の下の戻り先スロットへ `StoreArg 0 W64` し（本体の変数はその下から置く）、末尾式・`return` の式（`compileReturnValue`）を `compileArrayInto` で `DestIndirect 戻り先スロット 0`（2つ目は戻り先の先頭からのオフセット）へ書き込んでから `Load W64 戻り先スロット` を積む（1スロットの値として `epilogueRet` が `%rax` で返す。codegen は変えない）。`ReturnCtx` は戻り先スロットを持つ。呼び出し（`compileArrayCall`。`compileArrayInto` が関数呼び出しのときに呼ぶ）は、書き込み先のアドレス（`LoadAddr off` か `Load W64 戻り先スロット`）・通常の実引数の順に積み、`ICall sym (n + 1) 1` の後に戻ってきたアドレスを `IPop` で捨てる。書き込み先は名前から触れない領域に限るので、`let a = f();` は a の領域、代入・比較・実引数・式文（`SExpr` の値が配列なら一時領域へ `compileArrayInto` して捨てる）は一時領域（`arrayOperand`）を戻り先にする
 - 呼び出しは `ICall 名前 引数のスロット数 戻り値のスロット数`。fn の命令列は戻り値の型と一緒に codegen へ渡す（`cmFns`）
 - 期待型が `TSlice T` で、式の推論型が `TPtr (TArray T N)` なら、`compileExprTyped` の入口で式を配列へのポインタとしてコンパイルし `Push N` を続ける（unsized coercion。型推論 `inferMaybeType` では変換しない）
 - スライスへのポインタ（`&s`）は `checkNotSlicePointee` でエラー、スライスどうしの比較は `compileCompare` でエラー、main の戻り値のスライスは `buildFnSigs` でエラーにする
@@ -187,8 +188,8 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 定数式は `checkConstExpr` が AST で検査する（リテラル・変数参照・単項/二項演算・キャストのみ。static の参照は不可）
 - const は `evalConst` が依存する const を深さ優先で先に評価する（評価中の const に戻ってきたら循環エラー）。参照できるのは同じソースの const だけ
 - 評価は、評価済みの const だけを含む Env で `compileExprTyped` にかけて命令列にし、VM（`run`、→ 8）で実行する。型検査・ラップアラウンドは通常の式と同じになる。結果は型の正規形（i32 は符号拡張、u8・u32 はゼロ拡張）に揃える
-- static の配列は要素ごとに評価する（`[e; N]` は e を1回評価して N 個並べる）
-- ポインタ型の要素は `evalAddrConst` がアドレスの定数として評価する。受け付けるのは同じソースの static の `&X`（`SAddr X 0`）と `&T[i]`（`SAddr T (i × 要素の格納幅)`。i は `evalConstExpr` で usize として評価し、範囲を検査する）。アドレスはロード時まで決まらないので VM は使わない
+- static の配列は要素ごとに評価する（`[e; N]` は e を1回評価して N 個並べる。配列の配列は末端の値の並びへ平らにする）
+- ポインタ型の要素は `evalAddrConst` がアドレスの定数として評価する。受け付けるのは同じソースの static の `&X`（`SAddr X 0`）と `&T[i]`・`&T[i][j]`（`SAddr T (i × 要素のバイト数)`。段ごとに足す。i は `evalConstExpr` で usize として評価し、範囲を検査する）。アドレスはロード時まで決まらないので VM は使わない
 - const の型はスカラーだけなので長さを含まない（`traverse (const Nothing)` で変換できなければ `invalid type for constant`）。static の型と `[e; N]` の長さは、const を評価した後に同じソースの const（と、長さに書けば「定数でない」とするための static）だけの Env で解決する
 
 ### 5.10 配列の長さの解決
