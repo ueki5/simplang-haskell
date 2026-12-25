@@ -15,7 +15,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Lazy qualified as TL
 import GHC.IO.Encoding (setFileSystemEncoding, setForeignEncoding, setLocaleEncoding)
-import Parser (FnDecl (..), Program (..), Type, parse, tokenize)
+import Parser (FnDecl (..), Program (..), StructDecl (..), Type, parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath (normalise, replaceExtension, takeBaseName, takeDirectory, takeExtension, (</>))
@@ -231,9 +231,10 @@ importedSigs m = do
   perFile <- forM imported $ \im -> do
     -- 呼び出し・参照のシンボル名は、import 先のモジュール名でマングリングしたもの
     modName <- inFile (modPath im) (moduleNameOf im)
+    let structNames = [name | StructDecl name _ <- progStructs (modProgram im)]
     -- シグネチャの配列の長さは import 先自身の const で解決するので、グローバルを先に作る
-    (globals, _) <- inFile (modPath im) (buildGlobals modName (progGlobals (modProgram im)))
-    sigs <- inFile (modPath im) (buildFnSigs modName globals (progFns (modProgram im)) (progExterns (modProgram im)))
+    (globals, _) <- inFile (modPath im) (buildGlobals modName structNames (progGlobals (modProgram im)))
+    sigs <- inFile (modPath im) (buildFnSigs modName structNames globals (progFns (modProgram im)) (progExterns (modProgram im)))
     let pubNames = Map.fromList [(name, ()) | name <- publicNames (modProgram im)]
     pure (modPath im, Map.delete "main" (Map.intersection sigs pubNames), Map.intersection globals pubNames)
   -- fn・const・static は同じ名前空間を共有するため、まとめて衝突を検査する

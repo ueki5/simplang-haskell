@@ -35,19 +35,20 @@ fn main() -> i64 {
 ```
 program     ::= import-decl* item*
 import-decl ::= 'import' STRING ';'
-item        ::= 'pub'? (fn-decl | const-decl | static-decl) | extern-block
+item        ::= 'pub'? (fn-decl | const-decl | static-decl) | extern-block | struct-decl
 fn-decl     ::= 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')' ('->' type)? block
 block       ::= '{' stmt* expr? '}'
 const-decl  ::= 'const' IDENT ':' type '=' expr ';'
 static-decl ::= 'static' IDENT ':' type '=' expr ';'
 extern-block ::= 'extern' STRING '{' extern-fn* '}'
+struct-decl ::= 'struct' IDENT '{' IDENT ':' type (',' IDENT ':' type)* ','? '}'
 extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')' ('->' type)? ';'
 ```
 
-- トップレベルには `import`、`fn` 定義、`const`/`static` の定義、`extern "C"` ブロック（→ 9）だけを書ける（文・式は書けない）。`import` は他の定義より前に書く
+- トップレベルには `import`、`fn` 定義、`const`/`static` の定義、`struct` の定義（→ 6.3）、`extern "C"` ブロック（→ 9）だけを書ける（文・式は書けない）。`import` は他の定義より前に書く
 - fn・const・static の定義には `pub` を付けられる。`pub` の定義だけを import したソースから使える（→ 8）
 - `fn main()` がプログラムの入口。リンクする全ソースを通してちょうど1つ必要（→ 5.3）
-- fn・const・static の宣言順に意味は無い（後で定義した fn も、相互再帰も呼べる。後で定義した const も参照できる）
+- fn・const・static・struct の宣言順に意味は無い（後で定義した fn も、相互再帰も呼べる。後で定義した const も参照できる）
 - コメント構文は無い
 
 ## 2. 字句
@@ -58,7 +59,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 
 | 種類 | 内容 |
 |---|---|
-| キーワード | `fn` `let` `if` `else` `while` `break` `continue` `return` `true` `false` `as` `import` `const` `static` `pub` `extern` |
+| キーワード | `fn` `let` `if` `else` `while` `break` `continue` `return` `true` `false` `as` `import` `const` `static` `pub` `extern` `struct` |
 | 識別子 | ASCII の英字で始まり、ASCII の英数字と `_` が続く |
 | 整数リテラル | 10進のみ。`42`（型なし）、`42i32` `42i64` `42u8` `42u32` `42u64` `42usize`（型サフィックス付き。空白を挟まない） |
 | バイトリテラル | `b'a'`。型は `u8` で、値は文字のコード（`b'a'` は `97u8` と同じ）。ASCII の文字1つか、エスケープ `\n` `\r` `\t` `\\` `\'` `\"` `\0` `\xHH`（`\x00`〜`\xFF`）を書く |
@@ -78,9 +79,10 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 | `[T; N]` | 要素型 `T`、要素数 `N`（値が1以上の usize の定数式。→ 6）の配列。`[[i64; 3]; 2]` のように任意段数ネストできる | N × T の格納サイズ |
 | `&[T]` | スライス。要素型 `T` の任意の長さの配列を指す（先頭ポインタと長さ `usize` の組） | 16 バイト |
 | `&str` | 文字列。UTF-8 のバイト列を指す（先頭ポインタとバイト長 `usize` の組。→ 6.2） | 16 バイト |
+| 構造体名 | `struct` で定義した構造体（→ 6.3） | フィールドの並びで決まる |
 
 - **暗黙の型変換は行わない**。整数型どうしでも符号・幅が違えば型エラーで、変換は `as` で明示する（→ 4.4）。唯一の例外は、期待型が `&[T]` の箇所での `&[T; N]` から `&[T]` への変換（Rust と同じ。→ 6.1）
-- 配列・スライスの要素型はスカラー型（整数・bool・()）、ポインタ型（配列へのポインタを含む）、配列型（→ 6 の「配列の配列」）。スライス・`&str` は配列・スライスの要素にできない
+- 配列・スライスの要素型はスカラー型（整数・bool・()）、ポインタ型（配列へのポインタを含む）、配列型（→ 6 の「配列の配列」）、構造体（→ 6.3）。スライス・`&str` は配列・スライスの要素にできない
 - 配列はローカル変数と static としてのみ存在できる（→ 6、7）
 - スライスはローカル変数・仮引数・戻り値としてのみ使える。`[T]` 単独の型、スライスへのポインタ `&&[T]`、static のスライスは使えない（→ 6.1）。`&str` も同じ（→ 6.2）
 
@@ -92,15 +94,15 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 
 | 優先順位 | 演算子 | 被演算子 | 結果 |
 |---|---|---|---|
-| 1（最弱） | `==` `!=` | 同じ型どうし（整数・bool・()・ポインタ・配列（→ 6）。スライス・`&str` は不可） | bool |
+| 1（最弱） | `==` `!=` | 同じ型どうし（整数・bool・()・ポインタ・配列（→ 6）。スライス・`&str`・構造体は不可） | bool |
 | 2 | `<` `<=` `>` `>=` | 同じ型どうし（整数・ポインタ。bool・()・配列は不可） | bool |
 | 3 | `+` `-` | 同じ整数型どうし | 同じ整数型 |
 | 4 | `*` `/` | 同じ整数型どうし | 同じ整数型 |
 | 5 | `as` 型（後置） | 整数型 | キャスト先の整数型 |
 | 6 | `-` `!` `&` `*`（前置の単項演算子） | → 4.3 | |
-| 7（最強） | `a[i]`（後置の添字）、`e.len()` `e.as_ptr()`（後置のメソッド呼び出し） | 配列 / 配列へのポインタ / スライス（`as_ptr` は `&str`） | 要素型 / usize / `&u8` |
+| 7（最強） | `a[i]`（後置の添字）、`e.len()` `e.as_ptr()`（後置のメソッド呼び出し）、`s.x`（フィールドの参照。→ 6.3） | 配列 / 配列へのポインタ / スライス（`as_ptr` は `&str`。`s.x` は構造体 / 構造体へのポインタ） | 要素型 / usize / `&u8` / フィールドの型 |
 
-- `-x as i32` は `(-x) as i32`、`-a[0]` は `-(a[0])`、`&a[i]` は `&(a[i])`、`&a.len()` は `&(a.len())`
+- `-x as i32` は `(-x) as i32`、`-a[0]` は `-(a[0])`、`&a[i]` は `&(a[i])`、`&a.len()` は `&(a.len())`、`&s.x` は `&(s.x)`、`*s.p` は `*(s.p)`
 - `a < b < c` は `(a < b) < c` と解釈され、bool どうしの大小比較として型エラーになる
 
 ### 4.2 整数演算
@@ -184,7 +186,7 @@ let t: &[i64] = if c { &a } else { &b };   // 分岐ごとに &[T; N] から &[T
 - 仮引数の型注釈は必須。`->` を省略した戻り値型は `()`（推論はしない）
 - 本体（ブロック）の末尾式が戻り値になる。末尾式を省略すると `()` を返す
 - 仮引数・戻り値に配列型 `[T; N]` を書ける（値渡し・値返し。→ 6）
-- ローカル変数を指すポインタ（`&x`、`&a[i]`、`&a[i][j]`。ローカルの配列から作るスライス `&a` を含む）を直接 `return` / 末尾式にするとエラー（ダングリングポインタの簡易検出。ブロックの末尾式 `{ let y = 1; &y }`・if の各分岐の末尾式もたどる。中間変数を経由した場合は検出しない）
+- ローカル変数を指すポインタ（`&x`、`&a[i]`、`&a[i][j]`、`&s.x`。ローカルの配列から作るスライス `&a` を含む）を直接 `return` / 末尾式にするとエラー（ダングリングポインタの簡易検出。ブロックの末尾式 `{ let y = 1; &y }`・if の各分岐の末尾式もたどる。中間変数を経由した場合は検出しない）
 
 ### 5.4 main
 
@@ -296,6 +298,35 @@ s.len()                    // 15（UTF-8 のバイト数）
 - ローカル変数・仮引数・戻り値・ブロックや if 式の値に使え、変数には別の文字列を代入できる
 - 書けないもの：添字 `s[i]`（読み書きとも。`cannot index into a value of type &str`）、比較（`cannot compare strings`）、`as` によるキャスト、`&s`・`&&str`（`pointer to str is not supported`）、配列の要素（`[&str; N]`・`let a = ["a", "b"];`。`array of str is not supported`）、スライスの要素（`&[&str]`）、static・const の型、extern の仮引数・戻り値の型
 - `s.as_ptr()` の指す先へ書き込むと（`*s.as_ptr() = 65;`）、型検査は通るが実行時に Segmentation fault になる（`&` と `&mut` の区別が無いため）
+
+### 6.3 構造体
+
+```
+struct Point { x: i64, y: i64 }
+struct Rect { min: Point, max: Point, tag: u8 }
+
+fn shift(p: &Point, d: i64) { p.x = p.x + d; }   // p.x は (*p).x と同じ
+
+let a = Point { x: 1, y: 2 };
+let r = Rect { min: a, max: Point { x: 4, y: 6 }, tag: b'R' };   // a は写される
+r.max.x = 5;
+shift(&r.min, 1);
+let rs = [r, r];                    // 構造体の配列
+rs[1].min = rs[0].max;
+```
+
+- **定義**：トップレベルに書く。フィールドは1つ以上で、末尾の `,` を書ける。構造体名は型の名前空間に置き、fn・変数と同名でもよい。組み込みの型名は使えない（`cannot redefine built-in type: i64`）
+  - フィールドの型は、整数・bool・`()`・ポインタ・配列・構造体。スライス・`&str` は書けない。配列の長さには同じソースの const を使える
+  - 自分自身を値として含む型はエラー（`recursive struct has infinite size: A`）。`struct Node { v: i64, next: &Node }` のようにポインタを経由すれば書ける。ただし「何も指さない」ポインタの値は無いので、最初の1個は `extern "C"` の `malloc` などで用意する
+- **リテラル** `Point { x: 1, y: 2 }`：すべてのフィールドを1回ずつ書く。順序は自由で、書いた順に評価する。`Point { x, y }` は `Point { x: x, y: y }` と同じ
+  - if・while の条件式では、括弧 `( )`・`[ ]`・実引数・ブロックの外に書けない（`struct literal is not allowed in condition (surround it with parentheses)`。Rust と同じ）
+- **フィールドの参照** `s.x`：s は構造体がある場所（変数・`*p`・`a[i]`・`s.f`）か、`&Point` 型の任意の式（自動で1段だけ参照外しする。`&&Point` は `(*pp).x` と書く）。リテラル・ブロック・if の値への直接の参照は書けない（`Point { x: 1, y: 2 }.x`）
+- **代入・コピー**：`s.x = e;`、`s = t;`、`*p = e;`、`a[i] = e;`、`s.f = e;`。構造体は常にコピーする（Rust で `Copy` を付けた構造体と同じ。ムーブは無い）。評価順・一時領域の規則は配列のコピーと同じ（→ 6）。構造体を返すブロック・if も書ける
+- **比較**はできない（`cannot compare structs`。構造体を要素に持つ配列も同じ。`&Point` どうしの比較はアドレスの比較）
+- **メモリの配置**：フィールドを宣言順に、アラインメント（u8 は 1、i32・u32・bool・`()` は 4、それ以外のスカラー・ポインタは 8、配列は要素と同じ、構造体はフィールドの最大値）に揃えて並べ、全体の大きさを構造体のアラインメントの倍数に切り上げる（C・Rust の `#[repr(C)]` と同じ）。`Rect` は 40 バイト
+  - `extern "C"` の関数に `&Point` を渡せる。ただし bool は 4 バイトなので、C の `_Bool` を含む構造体とは配置が一致しない
+- **関数とは `&Point` で受け渡す**。値渡し・値返しは書けない（`struct type is not allowed in function signature (pass &Point instead)`）
+- 構造体は定義したソースの中だけで使える。`pub struct` は書けず、`pub` の fn・extern 宣言のシグネチャには（`&Point` の形でも）書けない（`struct type is not allowed in pub function signature: Point (f)`）。static・const の型にも（`&Point` の形でも）使えない
 
 ## 7. 定数（const）とグローバル変数（static）
 

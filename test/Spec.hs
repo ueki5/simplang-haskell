@@ -12,7 +12,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Lazy qualified as TL
 import Driver (BuildOpts (BuildOpts), CodegenInput (CodegenInput), Mode (..), Module (Module), build, setUtf8Encoding)
-import Parser (Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
+import Parser (Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), StructDecl (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
@@ -243,9 +243,9 @@ main = (setUtf8Encoding >>) . hspec $ do
           ([], [SLet "a" (TyInt Signed W32) (Lit 1), SLetInferred "b" (Var "a")], Var "b")
     it "let宣言（型注釈省略）で=が無ければエラー" $
       parseMain [TLet, TIdent "x", TInt 1, TSemicolon, TIdent "x"] `shouldSatisfy` isLeft
-    it "let宣言で型がi32/i64/bool以外ならエラー" $
+    it "let宣言で組み込みの型名以外は構造体名とみなす（未定義ならcompileでエラー）" $
       parseMain [TLet, TIdent "x", TColon, TIdent "i16", TAssign, TInt 1, TSemicolon, TIdent "x"]
-        `shouldBe` Left "unsupported type: i16"
+        `shouldBe` Right ([], [SLet "x" (TStruct "i16") (Lit 1)], Var "x")
     it "let宣言で=が無ければエラー" $
       parseMain [TLet, TIdent "x", TColon, TIdent "i64", TInt 1, TSemicolon, TIdent "x"]
         `shouldSatisfy` isLeft
@@ -322,7 +322,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       parseMain [TIdent "x", TAs, TAmp, TIdent "i64"]
         `shouldBe` Left "invalid cast target: only integer types (i32/i64/u32/u64/usize) are allowed"
     it "未知の型へのキャストはエラー" $
-      parseMain [TIdent "x", TAs, TIdent "foo"] `shouldBe` Left "unsupported type: foo"
+      parseMain [TIdent "x", TAs, TIdent "foo"] `shouldBe` Left "invalid cast target: only integer types (i32/i64/u32/u64/usize) are allowed"
     it "as u32キャスト" $
       parseMain [TIdent "x", TAs, TIdent "u32"] `shouldBe` Right ([], [], Cast (Var "x") (TyInt Unsigned W32))
     it "as u64キャスト" $
@@ -1918,13 +1918,13 @@ main = (setUtf8Encoding >>) . hspec $ do
     let parseProgram src = tokenize src >>= parse
     it "トップレベルはfn定義の列" $
       parseProgram "fn f() -> i64 { 1 }\nfn main() -> i64 { f() }"
-        `shouldBe` Right (Program [] [] [FnDecl Private "f" [] (TyInt Signed W64) ([], Lit 1), FnDecl Private "main" [] (TyInt Signed W64) ([], Call "f" [])] [])
+        `shouldBe` Right (Program [] [] [FnDecl Private "f" [] (TyInt Signed W64) ([], Lit 1), FnDecl Private "main" [] (TyInt Signed W64) ([], Call "f" [])] [] [])
     it "空のプログラムはfn定義0個（mainの有無はcompile側で検査）" $
-      parseProgram "" `shouldBe` Right (Program [] [] [] [])
+      parseProgram "" `shouldBe` Right (Program [] [] [] [] [])
     it "トップレベルの文はエラー" $
-      parseProgram "let x = 1;\nfn main() { x }" `shouldBe` Left "expected 'fn', 'const', 'static' or 'extern' at top level, got: TLet"
+      parseProgram "let x = 1;\nfn main() { x }" `shouldBe` Left "expected 'fn', 'const', 'static', 'struct' or 'extern' at top level, got: TLet"
     it "トップレベルの式はエラー" $
-      parseProgram "fn main() { 1 }\n2" `shouldBe` Left "expected 'fn', 'const', 'static' or 'extern' at top level, got: TInt 2"
+      parseProgram "fn main() { 1 }\n2" `shouldBe` Left "expected 'fn', 'const', 'static', 'struct' or 'extern' at top level, got: TInt 2"
 
   describe "明示的なmain（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
@@ -1994,7 +1994,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       tokenize "import \"lib\n\";" `shouldBe` Left "unterminated string literal"
     it "importの列とfn定義の列をパースする" $
       parseProgram "import \"a.sl\";\nimport \"lib/b.sl\";\nfn main() {}"
-        `shouldBe` Right (Program ["a.sl", "lib/b.sl"] [] [FnDecl Private "main" [] TUnit ([], UnitLit)] [])
+        `shouldBe` Right (Program ["a.sl", "lib/b.sl"] [] [FnDecl Private "main" [] TUnit ([], UnitLit)] [] [])
     it "importの後に;が無いとエラー" $
       parseProgram "import \"a.sl\"\nfn main() {}" `shouldBe` Left "expected ';' after import"
     it "importのパスが文字列リテラルでないとエラー" $
@@ -2578,10 +2578,11 @@ main = (setUtf8Encoding >>) . hspec $ do
               [GlobalDecl Public GConst "N" (TyInt Signed W64) (Lit 1), GlobalDecl Private GStatic "X" (TyInt Signed W64) (Lit 2)]
               [FnDecl Public "f" [] TUnit ([], UnitLit), FnDecl Private "main" [] TUnit ([], UnitLit)]
               []
+              []
           )
     it "pub staticもPublic" $
       (tokenize "pub static X: i64 = 2;" >>= parse)
-        `shouldBe` Right (Program [] [GlobalDecl Public GStatic "X" (TyInt Signed W64) (Lit 2)] [] [])
+        `shouldBe` Right (Program [] [GlobalDecl Public GStatic "X" (TyInt Signed W64) (Lit 2)] [] [] [])
     it "pubのあとにfn・const・static以外が続くとエラー" $
       (tokenize "pub let x = 1;" >>= parse) `shouldBe` Left "expected 'fn', 'const' or 'static' after pub"
     it "pub importはエラー" $
@@ -2923,8 +2924,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       parseSource "fn main() -> i64 {\nlet p: [&[i64]; 2] = a;\n0\n}" `shouldBe` Left "array of slices is not supported"
     it "要素が配列のスライス &[[T; N]]" $
       parseSource "fn main() -> i64 {\nlet p: &[[i64; 2]] = a;\n0\n}" `shouldBe` Right ([], [SLet "p" (TSlice (TArray (TyInt Signed W64) (Lit 2))) (Var "a")], Lit 0)
-    it "'.'の後にメソッド呼び出しが無ければエラー" $
-      parseSource "fn main() {\na.len\n}" `shouldBe` Left "expected method call after '.'"
+    it "'.'の後に名前が無ければエラー" $
+      parseSource "fn main() {\na.\n}" `shouldBe` Left "expected field name or method call after '.'"
 
   describe "スライス（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
@@ -4516,6 +4517,153 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRunExit "fn main() -> i64 {\nlet m = [[1, 2], [3, 4]];\nlet i: usize = 2;\n{ m[i] = [0, 0]; 0 }\n}" `shouldReturn` (ExitFailure 1, "index out of bounds")
       compileSourceAndRunExit "fn main() -> i64 {\nlet m = [[1, 2], [3, 4]];\nlet i: usize = 2;\n{ let r = m[i]; r[0] }\n}" `shouldReturn` (ExitFailure 1, "index out of bounds")
 
+  describe "構造体（tokenize/parse）" $ do
+    let parseSource src = tokenize src >>= parse
+        parseBody src = splitMain <$> parseSource src
+        point = StructLit "Point"
+    it "定義（末尾の , は任意）" $ do
+      fmap progStructs (parseSource "struct P { x: i64, q: &P, a: [Q; 2], }\nstruct Q { b: u8 }")
+        `shouldBe` Right
+          [ StructDecl "P" [("x", TyInt Signed W64), ("q", TPtr (TStruct "P")), ("a", TArray (TStruct "Q") (Lit 2))],
+            StructDecl "Q" [("b", TyInt Unsigned W8)]
+          ]
+    it "リテラル（省略記法 { x } は { x: x }）" $
+      parseBody "fn main() {\nlet p = Point { x: 1, y, };\n}"
+        `shouldBe` Right ([], [SLetInferred "p" (point [("x", Lit 1), ("y", Var "y")])], UnitLit)
+    it "フィールドの参照・代入は添字・メソッド呼び出しと同じ優先順位" $
+      parseBody "fn main() {\na[0].p.x = -s.x;\n&s.items.len()\n}"
+        `shouldBe` Right
+          ( [],
+            [SAssignPlace (Field (Field (Index (Var "a") (Lit 0)) "p") "x") (Neg (Field (Var "s") "x"))],
+            AddrOf (MethodCall (Field (Var "s") "items") "len" [])
+          )
+    it "条件式の 名前 { は本体の始まりとみなす" $ do
+      parseBody "fn main() {\nif x { y }\n}" `shouldBe` Right ([], [], If [(Var "x", ([], Var "y"))] Nothing)
+      parseBody "fn main() {\nwhile a < b { c = 1; }\n}" `shouldBe` Right ([], [], While (Lt (Var "a") (Var "b")) ([SAssign "c" (Lit 1)], UnitLit))
+    it "条件式の中のリテラルは、括弧の中にだけ書ける" $ do
+      parseBody "fn main() {\nif p == Point { x: 1, y: 2 } { 1 }\n}" `shouldBe` Left "struct literal is not allowed in condition (surround it with parentheses)"
+      parseBody "fn main() {\nif p == (Point { x: 1 }) { 1 }\n}" `shouldBe` Right ([], [], If [(Eq (Var "p") (point [("x", Lit 1)]), ([], Lit 1))] Nothing)
+      parseBody "fn main() {\nif f(Point { x: 1 }) { 1 }\n}" `shouldBe` Right ([], [], If [(Call "f" [point [("x", Lit 1)]], ([], Lit 1))] Nothing)
+    it "構文エラー" $ do
+      parseSource "struct E {}" `shouldBe` Left "empty struct is not supported: E"
+      parseSource "struct i64 { x: u8 }" `shouldBe` Left "cannot redefine built-in type: i64"
+      parseSource "struct str { x: u8 }" `shouldBe` Left "cannot redefine built-in type: str"
+      parseSource "struct P { x }" `shouldBe` Left "expected ':' and type after field name: x"
+      parseSource "pub struct P { x: i64 }" `shouldBe` Left "pub struct is not supported"
+
+  describe "構造体（compile）" $ do
+    let mainInstrs src = (\(_, _, is) -> is) <$> (tokenize src >>= parse >>= compileMain)
+    it "フィールドをアラインメントに揃えて並べ、書いた順に格納する" $
+      mainInstrs "struct M { a: u8, b: i64, c: u8, d: i32, e: bool }\nfn main() { let m = M { b: 2, a: 1, c: 3, d: 4, e: true }; }"
+        `shouldBe` Right
+          [Push 2, Store W64 (-24), Push 1, Store W8 (-32), Push 3, Store W8 (-16), Push 4, Store W32 (-12), Push 1, Store W32 (-8), Push 0, Label ".Lfn_end0"]
+    it "ローカルの構造体のフィールドは直接、ポインタの先はアドレスから読む" $ do
+      fmap (drop 4) (mainInstrs "struct P { x: i64, y: i64 }\nfn main() -> i64 { let p = P { x: 1, y: 2 }; p.y }")
+        `shouldBe` Right [Load W64 (-8), Label ".Lfn_end0"]
+      fmap (drop 6) (mainInstrs "struct P { x: i64, y: i64 }\nfn main() -> i64 { let p = P { x: 1, y: 2 }; let q = &p; q.y }")
+        `shouldBe` Right [Load W64 (-24), Push 8, IAdd W64, LoadInd W64, Label ".Lfn_end0"]
+
+  describe "構造体（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+        inMain body = compileSource ("struct Point { x: i64, y: i64 }\nfn main() {\nlet p = Point { x: 1, y: 2 };\n" ++ body ++ "\n}")
+    it "定義の誤り" $ do
+      compileSource "struct A { x: i64 }\nstruct A { y: i64 }\nfn main() {}" `shouldBe` Left "struct already declared: A"
+      compileSource "struct A { x: i64, x: u8 }\nfn main() {}" `shouldBe` Left "field already declared: x (A)"
+      compileSource "struct A { x: Foo }\nfn main() {}" `shouldBe` Left "unsupported type: Foo"
+      compileSource "struct A { s: &str }\nfn main() {}" `shouldBe` Left "struct field of type &str is not supported: s (A)"
+      compileSource "struct A { s: &[i64] }\nfn main() {}" `shouldBe` Left "struct field of type &[i64] is not supported: s (A)"
+    it "自分自身を値として含む型" $ do
+      compileSource "struct A { a: A }\nfn main() {}" `shouldBe` Left "recursive struct has infinite size: A"
+      compileSource "struct A { b: [B; 2] }\nstruct B { a: A }\nfn main() {}" `shouldBe` Left "recursive struct has infinite size: A"
+      compileSource "struct A { a: &A, b: &B }\nstruct B { a: A }\nfn main() {}" `shouldBe` Right ()
+    it "未定義の型名" $ do
+      compileSource "fn main() { let x: Foo = 1; }" `shouldBe` Left "unsupported type: Foo"
+      compileSource "fn f(x: &Foo) {}\nfn main() {}" `shouldBe` Left "unsupported type: Foo"
+      compileSource "static S: Foo = 1;\nfn main() {}" `shouldBe` Left "unsupported type: Foo"
+      compileSource "extern \"C\" { fn f(x: &Foo); }\nfn main() {}" `shouldBe` Left "unsupported type: Foo"
+      inMain "let q = Foo { x: 1 };" `shouldBe` Left "undeclared struct: Foo"
+    it "リテラルのフィールドの過不足" $ do
+      inMain "p = Point { x: 1 };" `shouldBe` Left "missing field in Point: y"
+      inMain "p = Point { x: 1, y: 2, x: 3 };" `shouldBe` Left "field specified more than once: x (Point)"
+      inMain "p = Point { x: 1, y: 2, z: 3 };" `shouldBe` Left "no field named z in Point"
+      inMain "p = Point { x: 1, y: true };" `shouldBe` Left "type mismatch: expected i64, found bool"
+      inMain "p = Point { x: 1, y: [1, 2] };" `shouldBe` Left "type mismatch: expected i64, found [i64; 2]"
+    it "フィールドの参照" $ do
+      inMain "p.z;" `shouldBe` Left "no field named z in Point"
+      inMain "p.x.y;" `shouldBe` Left "no field named y for type i64"
+      inMain "let q = &p; let r = &q; r.x;" `shouldBe` Left "no field named x for type &&Point"
+      inMain "Point { x: 1, y: 2 }.x;" `shouldBe` Left "cannot access field of a temporary struct value: x"
+      inMain "let b: bool = p.x;" `shouldBe` Left "type mismatch: expected bool, found i64"
+    it "構造体の型の不一致・値としての使用" $ do
+      inMain "let n: i64 = p;" `shouldBe` Left "type mismatch: expected i64, found Point"
+      inMain "p = 5;" `shouldBe` Left "type mismatch: expected Point, found integer literal"
+      inMain "p = [1, 2];" `shouldBe` Left "type mismatch: expected Point, found [i64; 2]"
+      inMain "let n: i64 = Point { x: 1, y: 2 };" `shouldBe` Left "type mismatch: expected i64, found Point"
+      compileSource "struct Point { x: i64, y: i64 }\nstruct Q { x: i64, y: i64 }\nfn main() { let p = Point { x: 1, y: 2 }; let q: Q = p; }" `shouldBe` Left "type mismatch: expected Q, found Point"
+      inMain "let n = p + p;" `shouldBe` Left "type mismatch: expected Point, found arithmetic expression"
+    it "比較はできない（構造体の配列も）" $ do
+      inMain "p == p;" `shouldBe` Left "cannot compare structs"
+      inMain "p < p;" `shouldBe` Left "cannot compare structs"
+      inMain "let a = [p, p]; a == a;" `shouldBe` Left "cannot compare structs"
+      inMain "&p == &p;" `shouldBe` Right ()
+    it "値渡し・値返し・static・const・pubのシグネチャ" $ do
+      compileSource "struct Point { x: i64, y: i64 }\nfn f(p: Point) {}\nfn main() {}" `shouldBe` Left "struct type is not allowed in function signature (pass &Point instead)"
+      compileSource "struct Point { x: i64, y: i64 }\nfn f() -> [Point; 2] { 0 }\nfn main() {}" `shouldBe` Left "struct type is not allowed in function signature (pass &[Point; 2] instead)"
+      compileSource "struct Point { x: i64, y: i64 }\nstatic S: Point = Point { x: 1, y: 2 };\nfn main() {}" `shouldBe` Left "invalid type for static: S"
+      compileSource "struct Point { x: i64, y: i64 }\nstatic S: &Point = 0;\nfn main() {}" `shouldBe` Left "invalid type for static: S"
+      compileSource "struct Point { x: i64, y: i64 }\nconst C: Point = 0;\nfn main() {}" `shouldBe` Left "invalid type for constant: C"
+      compileSource "struct Point { x: i64, y: i64 }\npub fn f(p: &Point) {}\nfn main() {}" `shouldBe` Left "struct type is not allowed in pub function signature: Point (f)"
+      compileSource "struct Point { x: i64, y: i64 }\nextern \"C\" { pub fn f(p: &Point); }\nfn main() {}" `shouldBe` Left "struct type is not allowed in pub function signature: Point (f)"
+      compileSource "struct Point { x: i64, y: i64 }\nextern \"C\" { fn f(p: Point); }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: Point (f)"
+    it "ローカルの構造体のフィールドを指すポインタを返す" $ do
+      compileSource "struct Point { x: i64, y: i64 }\nfn f() -> &i64 { let p = Point { x: 1, y: 2 }; &p.x }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: p"
+      compileSource "struct Point { x: i64, y: i64 }\nfn f() -> &i64 { let p = [Point { x: 1, y: 2 }]; &p[0].y }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: p"
+      compileSource "struct Point { x: i64, y: i64 }\nfn f(p: &Point) -> &i64 { &p.x }\nfn main() {}" `shouldBe` Right ()
+
+  describe "compile + codegen + gcc（構造体の結合テスト）" $ do
+    it "入れ子・ポインタ経由の書き換え・構造体の配列（sample/samp053-0.sl）" $
+      compileSourceAndRun
+        "struct Point { x: i64, y: i64 }\n\nstruct Rect {\n    min: Point,\n    max: Point,\n    tag: u8,\n}\n\nfn area(r: &Rect) -> i64 { (r.max.x - r.min.x) * (r.max.y - r.min.y) }\nfn shift(p: &Point, d: i64) { p.x = p.x + d; }\n\nfn main() -> i64 {\n    let a = Point { x: 1, y: 2 };\n    let r = Rect { min: a, max: Point { x: 4, y: 6 }, tag: b'R' };\n    r.max.x = 5;\n    shift(&r.min, 1);\n    let rs = [r, r];\n    rs[1].min = rs[0].max;\n    area(&rs[0]) * 10 + area(&rs[1]) + a.x\n}\n"
+        `shouldReturn` "121"
+    it "幅の混在とパディング（隣の要素・フィールドを壊さない）" $
+      compileSourceAndRun
+        "struct M { a: u8, b: i64, c: u8, d: i32, e: bool, f: () }\nfn main() -> i64 {\nlet m = M { a: 1, b: 2, c: 3, d: -4, e: true, f: () };\nlet ms = [m; 3];\nms[1] = M { a: 255, b: -1, c: 254, d: -1, e: false, f: () };\nms[1].d = 7;\nlet s = 0;\nlet i: usize = 0;\nwhile i < 3 { if ms[i].e { s = s + ms[i].a as i64 + ms[i].b + ms[i].c as i64 + ms[i].d as i64; } i = i + 1; }\ns * 1000 + ms[1].a as i64 + ms[1].b + ms[1].c as i64 + ms[1].d as i64\n}"
+        `shouldReturn` "4515"
+    it "Cの構造体と配置が一致する（gmtime_r に struct tm を渡す）" $
+      compileSourceAndRun
+        "struct Tm { sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32, wday: i32, yday: i32, isdst: i32, gmtoff: i64, zone: &u8 }\nextern \"C\" { fn gmtime_r(t: &i64, out: &Tm) -> &Tm; }\nfn main() -> i64 {\nlet t = 86400 * 365 + 3661;\nlet tm = Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 9, year: 0, wday: 0, yday: 9, isdst: 9, gmtoff: 9, zone: \"x\".as_ptr() };\nlet r = gmtime_r(&t, &tm);\nif *tm.zone == b'G' { tm.gmtoff + (r.year * 10000 + tm.mday * 1000 + tm.wday * 100 + tm.hour * 10 + tm.sec + tm.min + tm.mon + tm.yday + tm.isdst) as i64 } else { 0 }\n}"
+        `shouldReturn` "711512"
+    it "自分を指すポインタ（mallocした連結リスト）" $
+      compileSourceAndRun
+        "struct Node { v: i64, next: &Node }\nextern \"C\" { fn malloc(n: usize) -> &Node; }\nfn main() -> i64 {\nlet end = malloc(16);\nlet head = end;\nlet i = 1;\nwhile i < 5 { let n = malloc(16); *n = Node { v: i, next: head }; head = n; i = i + 1; }\nlet s = 0;\nwhile head != end { s = s * 10 + head.v; head = head.next; }\ns\n}"
+        `shouldReturn` "4321"
+    it "配列のフィールド・構造体のスライス" $
+      compileSourceAndRun
+        "const N: usize = 3;\nstruct Row { id: u8, items: [i32; N] }\nfn total(rows: &[Row]) -> i64 {\nlet t = 0;\nlet i: usize = 0;\nwhile i < rows.len() {\nlet j: usize = 0;\nwhile j < rows[i].items.len() { t = t + rows[i].items[j] as i64; j = j + 1; }\ni = i + 1;\n}\nrows[0].items = [7, 8, 9];\nt\n}\nfn first(s: &[i32]) -> i32 { s[0] }\nfn main() -> i64 {\nlet r = Row { id: 1, items: [1, 2, 3] };\nlet rows = [r, Row { items: [0; N], id: 2 }];\nrows[1].items[2] = 40;\nlet t = total(&rows);\nlet c = rows[0].items;\nt * 100 + first(&rows[0].items) as i64 * 10 + c[2] as i64 + r.items[0] as i64\n}"
+        `shouldReturn` "4680"
+    it "ブロック・ifの値、省略記法、右辺のリテラルでの入れ替え" $
+      compileSourceAndRun
+        "struct Point { x: i64, y: i64 }\nfn main() -> i64 {\nlet x = 1;\nlet y = 2;\nlet p = if x < y { Point { x, y } } else { Point { x: 0, y: 0 } };\np = Point { x: p.y, y: p.x };\nlet q = { let t = p; t.x = t.x + 5; t };\nq;\nif { let c = Point { x: 1, y: 2 }; c.x == 1 } { p.x * 1000 + p.y * 100 + q.x * 10 + q.y } else { 0 }\n}"
+        `shouldReturn` "2171"
+    it "リテラルは書いた順に評価し、左辺が右辺の変数を書き換えても元の値を写す" $
+      compileSourceAndRun
+        "struct Point { x: i64, y: i64 }\nstatic C: i64 = 0;\nfn next() -> i64 { C = C + 1; C }\nfn at(p: &Point) -> usize { p.x = 9; 1 }\nfn main() -> i64 {\nlet p = Point { y: next(), x: next() };\nlet a = [p, p];\nlet b = Point { x: 3, y: 4 };\na[at(&b)] = b;\np.x * 1000 + p.y * 100 + a[1].x * 10 + b.x\n}"
+        `shouldReturn` "2139"
+    it "構造体の配列の範囲外の添字" $
+      compileSourceAndRunExit
+        "struct Point { x: i64, y: i64 }\nfn main() -> i64 {\nlet a = [Point { x: 1, y: 2 }];\nlet i: usize = 1;\na[i].y\n}"
+        `shouldReturn` (ExitFailure 1, "index out of bounds")
+
+  describe "構造体（Driver）" $ do
+    it "構造体は定義したソースの中だけで使え、同名の構造体があってもよい"
+      $ withSources
+        [ ("main.sl", "import \"lib.sl\";\nstruct P { a: u8, b: i64 }\nfn main() -> i64 { let p = P { a: 1, b: 2 }; p.b * 10 + f() }"),
+          ("lib.sl", "struct P { v: i64 }\nfn g(p: &P) -> i64 { p.v }\npub fn f() -> i64 { let p = P { v: 3 }; g(&p) }")
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "23\n"
+
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"
@@ -4540,7 +4688,7 @@ codegenMain fns finalType mainInstrs = codegen [] [] fns (Just (finalType, mainI
 
 -- パース結果を (main以外のfn定義, mainの文の列, mainの末尾式) に分解する（main が無ければテスト失敗）
 splitMain :: Program -> ([FnDecl], [Stmt], Expr)
-splitMain (Program _ _ prog _) =
+splitMain (Program _ _ prog _ _) =
   case [body | FnDecl _ "main" _ _ body <- prog] of
     [(stmts, e)] -> ([d | d@(FnDecl _ name _ _ _) <- prog, name /= "main"], stmts, e)
     _ -> error "splitMain: expected exactly one main"
@@ -4554,7 +4702,7 @@ compileAndRun retTy expr =
   withSystemTempDirectory "hs006" $ \tmpDir -> do
     let asmPath = tmpDir </> "out.s"
         binPath = tmpDir </> "out"
-    case compileMain (Program [] [] [FnDecl Private "main" [] retTy ([], expr)] []) of
+    case compileMain (Program [] [] [FnDecl Private "main" [] retTy ([], expr)] [] []) of
       Left err -> error ("compile failed: " ++ err)
       Right (fns, finalType, instrs) -> do
         writeFile asmPath (codegenMain fns finalType instrs)

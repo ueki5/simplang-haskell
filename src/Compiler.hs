@@ -9,7 +9,7 @@ import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (listToMaybe, mapMaybe, maybeToList)
 import Data.Word (Word32, Word64)
-import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), intRepr)
+import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), StructDecl (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), intRepr)
 
 -- -- Debug Printサンプル（pTraceShow: 純粋関数内, pTraceShowM: モナド内）
 -- import Debug.Pretty.Simple (pTraceShow, pTraceShowM)
@@ -164,19 +164,73 @@ storageWidth (TArray elemTy _) = storageWidth elemTy
 -- スライスは2スロットとも64bit（先頭ポインタと長さ）
 storageWidth (TSlice _) = W64
 storageWidth TStr = W64
+-- 構造体は幅の異なる値の集まりなので、1つの格納幅を持たない（末端の値 leaves の単位で扱う）
+storageWidth (TStruct name) = error ("storageWidth: struct has no single width: " ++ name)
 
--- 変数がスタック上に占有するバイト数（配列は 要素数 × 要素の占有バイト数）。配列の要素の間隔にも使う
-stackBytes :: Type -> Int
-stackBytes (TArray elemTy n) = n * stackBytes elemTy
-stackBytes ty = slotCount ty * widthBytes (storageWidth ty)
+-- 構造体の配置: フィールドの (名前, 先頭からのオフセット, 型)（宣言順）、全体の大きさ、アラインメント
+data StructDef = StructDef
+  { sdFields :: [(String, Int, Type)],
+    sdSize :: Int,
+    sdAlign :: Int
+  }
+  deriving (Show, Eq)
 
--- 型の値を構成する末端の値の (先頭からのオフセット, 末端の型) の並び。配列のコピー・比較はこの単位で行う
--- （配列の配列も平らにして扱う。docs/step052.md 1.2）
+-- 構造体の表（名前 -> 配置）。FnSigs と同じくコンパイル中は変わらない
+type Structs = Map String StructDef
+
+-- 型推論・コンパイルで参照する宣言の表（fn のシグネチャと構造体）
+data Decls = Decls {dclSigs :: FnSigs, dclStructs :: Structs}
+
+-- 変数がスタック上に占有するバイト数（配列は 要素数 × 要素の占有バイト数。構造体はパディングを含む）。
+-- 配列の要素の間隔にも使う
+stackBytes :: Structs -> Type -> Int
+stackBytes structs (TArray elemTy n) = n * stackBytes structs elemTy
+stackBytes structs (TStruct name) = maybe 0 sdSize (Map.lookup name structs)
+stackBytes _ ty = slotCount ty * widthBytes (storageWidth ty)
+
+-- 構造体のフィールドを置くアラインメント（スカラー・ポインタは格納サイズ、配列は要素、構造体はフィールドの最大値）
+alignOf :: Structs -> Type -> Int
+alignOf structs (TArray elemTy _) = alignOf structs elemTy
+alignOf structs (TStruct name) = maybe 1 sdAlign (Map.lookup name structs)
+alignOf _ ty = widthBytes (storageWidth ty)
+
+-- 型の値を構成する末端の値の (先頭からのオフセット, 末端の型) の並び。配列・構造体のコピー・比較はこの単位で行う
+-- （入れ子も平らにして扱う。構造体のパディングは含まない。docs/step052.md 1.2）
 type Leaf = (Int, Type)
 
-leaves :: Type -> [Leaf]
-leaves (TArray elemTy n) = [(i * stackBytes elemTy + off, ty) | i <- [0 .. n - 1], (off, ty) <- leaves elemTy]
-leaves ty = [(0, ty)]
+leaves :: Structs -> Type -> [Leaf]
+leaves structs (TArray elemTy n) =
+  [(i * stackBytes structs elemTy + off, ty) | i <- [0 .. n - 1], (off, ty) <- leaves structs elemTy]
+leaves structs (TStruct name) =
+  [(fieldOff + off, ty) | (_, fieldOff, fieldTy) <- maybe [] sdFields (Map.lookup name structs), (off, ty) <- leaves structs fieldTy]
+leaves _ ty = [(0, ty)]
+
+-- 操作スタックに載せず、メモリ上の場所として扱う型（配列・構造体）か
+isAggregate :: Type -> Bool
+isAggregate (TArray _ _) = True
+isAggregate (TStruct _) = True
+isAggregate _ = False
+
+-- 値として構造体を含む型か（構造体と、それを要素に持つ配列。ポインタ・スライスの先は含まない）
+containsStruct :: Type -> Bool
+containsStruct (TStruct _) = True
+containsStruct (TArray elemTy _) = containsStruct elemTy
+containsStruct _ = False
+
+-- 型に現れる構造体名（ポインタ・スライスの先を含む）
+structNamesIn :: TypeOf n -> [String]
+structNamesIn ty = case ty of
+  TStruct name -> [name]
+  TPtr t -> structNamesIn t
+  TSlice t -> structNamesIn t
+  TArray t _ -> structNamesIn t
+  _ -> []
+
+-- 型に現れる構造体名がすべて定義されているか検査する
+checkKnownTypes :: [String] -> TypeOf n -> Either String ()
+checkKnownTypes known ty = case filter (`notElem` known) (structNamesIn ty) of
+  (name : _) -> Left ("unsupported type: " ++ name)
+  [] -> Right ()
 
 -- 値が操作スタック・引数の位置で占めるスロット（8バイト）の数。スライスは先頭ポインタと長さの2スロット
 slotCount :: Type -> Int
@@ -200,6 +254,7 @@ storeLocal ty off = [Store (storageWidth ty) o | o <- reverse (slotOffsets ty of
 
 -- エラーメッセージ表示用の型名
 typeName :: Type -> String
+typeName (TStruct name) = name
 typeName (TyInt Unsigned W8) = "u8"
 typeName (TyInt Signed W8) = "i8"
 typeName (TyInt Signed W32) = "i32"
@@ -309,8 +364,10 @@ compile :: String -> FnSigs -> Globals -> Program -> Either String CompiledModul
 compile modName importedSigs0 importedGlobals prog = do
   let fnDecls = progFns prog
   -- シグネチャの配列の長さに同じソースの const を使うため、グローバルを先に作る
-  (ownGlobals, statics) <- buildGlobals modName (progGlobals prog)
-  ownSigs <- buildFnSigs modName ownGlobals fnDecls (progExterns prog)
+  let structNames = [name | StructDecl name _ <- progStructs prog]
+  (ownGlobals, statics) <- buildGlobals modName structNames (progGlobals prog)
+  structs <- buildStructs ownGlobals (progStructs prog)
+  ownSigs <- buildFnSigs modName structNames ownGlobals fnDecls (progExterns prog)
   -- fn・const・static は同じ名前空間を共有する
   case Map.keys (Map.intersection ownSigs ownGlobals) of
     (name : _) -> Left ("name already declared: " ++ name)
@@ -325,13 +382,50 @@ compile modName importedSigs0 importedGlobals prog = do
   case Map.keys (Map.intersection ownNames importedNames) of
     (name : _) -> Left ("name already declared in imported file: " ++ name)
     [] -> Right ()
-  (fns, mainPart) <- evalStateT (compileProgram (Map.union ownSigs importedSigs) (Map.union ownGlobals importedGlobals) fnDecls) 0
+  (fns, mainPart) <- evalStateT (compileProgram (Decls (Map.union ownSigs importedSigs) structs) (Map.union ownGlobals importedGlobals) fnDecls) 0
   -- fn・static は、アセンブリ上はマングリングしたシンボル名で定義・公開する
   let symbol name = mangle modName name
       public =
         [symbol name | FnDecl Public name _ _ _ <- fnDecls, name /= "main"]
           ++ [symbol name | GlobalDecl Public GStatic name _ _ <- progGlobals prog]
   Right (CompiledModule statics [(symbol name, retTy, instrs) | (name, retTy, instrs) <- fns] mainPart public)
+
+-- 構造体の定義から表を作る。フィールドの配列の長さは、同じソースの const（globals）で解決する。
+-- フィールドは宣言順に、C と同じ規則でアラインメントに揃えて並べる（docs/step053.md 1.2）
+buildStructs :: Globals -> [StructDecl] -> Either String Structs
+buildStructs globals structDecls = do
+  resolved <- foldM resolveDecl Map.empty structDecls
+  foldM (layout resolved []) Map.empty (Map.keys resolved)
+  where
+    known = [name | StructDecl name _ <- structDecls]
+    resolveDecl acc (StructDecl name fields) = do
+      when (Map.member name acc) $ Left ("struct already declared: " ++ name)
+      _ <- foldM (addField name) Map.empty fields
+      tys <- mapM (resolveField name) fields
+      Right (Map.insert name tys acc)
+    addField name seen (field, _)
+      | Map.member field seen = Left ("field already declared: " ++ field ++ " (" ++ name ++ ")")
+      | otherwise = Right (Map.insert field () seen)
+    resolveField name (field, tyExpr) = do
+      ty <- resolveKnownType known [globals] tyExpr
+      -- 2スロットの値はポインタ経由で読み書きできない（配列の要素にできないのと同じ）
+      when (slotCount ty /= 1) $
+        Left ("struct field of type " ++ typeName ty ++ " is not supported: " ++ field ++ " (" ++ name ++ ")")
+      Right (field, ty)
+    -- 値として含む構造体を先に配置する。visiting は配置中の構造体の列で、そこへ戻ってきたら大きさが決まらない
+    layout resolved visiting done name
+      | Map.member name done = Right done
+      | name `elem` visiting = Left ("recursive struct has infinite size: " ++ name)
+      | otherwise = do
+          let fields = Map.findWithDefault [] name resolved
+          done' <- foldM (layout resolved (name : visiting)) done [n | (_, ty) <- fields, containsStruct ty, n <- structNamesIn ty]
+          let place (off, acc) (field, ty) =
+                let fieldOff = alignUp (alignOf done' ty) off
+                 in (fieldOff + stackBytes done' ty, acc ++ [(field, fieldOff, ty)])
+              (end, placed) = foldl place (0, []) fields
+              align = maximum (1 : [alignOf done' ty | (_, ty) <- fields])
+          Right (Map.insert name (StructDef placed (alignUp align end) align) done')
+    alignUp a n = (n + a - 1) `div` a * a
 
 -- import したソースから使える（pub を付けた）fn・const・static の名前
 publicNames :: Program -> [String]
@@ -340,9 +434,9 @@ publicNames prog =
     ++ [name | ExternFn Public name _ _ <- progExterns prog]
     ++ [name | GlobalDecl Public _ name _ _ <- progGlobals prog]
 
-compileProgram :: FnSigs -> Globals -> [FnDecl] -> CompileM ([(String, Type, [Instr])], Maybe (Type, [Instr]))
-compileProgram fnSigs globals fnDecls = do
-  fns <- mapM (compileFnDecl fnSigs globals) fnDecls
+compileProgram :: Decls -> Globals -> [FnDecl] -> CompileM ([(String, Type, [Instr])], Maybe (Type, [Instr]))
+compileProgram decls globals fnDecls = do
+  fns <- mapM (compileFnDecl decls globals) fnDecls
   let mainPart = case [(retTy, instrs) | ("main", retTy, instrs) <- fns] of
         (m : _) -> Just m
         [] -> Nothing
@@ -384,13 +478,17 @@ type ReturnCtx = Maybe (String, Type, String, Maybe Int)
 -- 文・式のコンパイルの文脈。ブロック式が文を含むため、式のコンパイルも文と同じ文脈を必要とする
 -- （cursor はブロック内の let の配置、LoopCtx/ReturnCtx はブロック内の break/continue/return に使う）
 data Ctx = Ctx
-  { ctxSigs :: FnSigs,
+  { ctxDecls :: Decls,
     ctxEnv :: Env,
     -- スタック上の次の空き位置（%rbp 相対、負の方向へ伸びる）
     ctxCursor :: Int,
     ctxLoop :: LoopCtx,
     ctxReturn :: ReturnCtx
   }
+
+-- 文脈の構造体の表
+ctxStructs :: Ctx -> Structs
+ctxStructs = dclStructs . ctxDecls
 
 -- コンパイルエラーで中断する
 failC :: String -> CompileM a
@@ -401,7 +499,8 @@ failC = lift . Left
 compileStmtsFrom :: Ctx -> [Stmt] -> CompileM (Env, Int, [Instr])
 compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
   where
-    fnSigs = ctxSigs ctx0
+    decls = ctxDecls ctx0
+    structs = dclStructs decls
     at env cursor = ctx0 {ctxEnv = env, ctxCursor = cursor}
     -- let xxx: 型 = ...
     step (env, cursor, acc) (SLet name tyExpr expr) = do
@@ -409,9 +508,9 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
       when (declaredLocally name env) $ failC ("variable already declared: " ++ name)
       lift (checkNotGlobal name env)
       -- 配列の長さは、文を置いた位置の Env（import した const を含む）で評価する
-      ty <- lift (resolveType env tyExpr)
+      ty <- lift (resolveKnownType (Map.keys (dclStructs decls)) env tyExpr)
       -- 新しく登録する変数のスタック上のアドレスを、型の占有バイト数分だけ詰めて計算
-      let off = cursor - stackBytes ty
+      let off = cursor - stackBytes structs ty
       -- 式の表現から命令を抽出（宣言された型を期待型として渡す）＋変数のストア。
       -- 初期化式の中のブロックの変数は、宣言中の変数の領域より下に置く（配列の要素ごとのストアを壊さないため）
       instrs <- compileLetInit (at env off) ty off expr
@@ -421,8 +520,8 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
     step (env, cursor, acc) (SLetInferred name expr) = do
       when (declaredLocally name env) $ failC ("variable already declared: " ++ name)
       lift (checkNotGlobal name env)
-      ty <- lift (inferType fnSigs env expr)
-      let off = cursor - stackBytes ty
+      ty <- lift (inferType decls env expr)
+      let off = cursor - stackBytes structs ty
       instrs <- compileLetInit (at env off) ty off expr
       pure (insertVar name (LLocal off, ty) env, off, acc ++ instrs)
     -- xxx = ...
@@ -434,26 +533,29 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
         LLocal off -> pure (DestLocal off, storeLocal ty off)
         LStatic sym -> pure (DestStatic sym, [StoreGlobal (storageWidth ty) sym])
         LConst _ -> failC ("cannot assign to constant: " ++ name)
-      lift (checkNoLocalStore fnSigs env name expr)
-      instrs <- case ty of
-        -- 配列全体への代入は要素ごとのコピー（右辺が先。docs/step046.md 1.1）
-        TArray _ _ -> compileArrayCopy (at env cursor) ty dest expr
-        -- 式の表現から命令を抽出（既存の変数の型を期待型として渡す）＋変数のストア
-        _ -> (++ storeInstrs) <$> compileExprTyped (at env cursor) ty expr
+      lift (checkNoLocalStore decls env name expr)
+      instrs <-
+        if isAggregate ty
+          then -- 配列・構造体全体への代入は末端の値ごとのコピー（右辺が先。docs/step046.md 1.1）
+            compileAggregateCopy (at env cursor) ty dest expr
+          else -- 式の表現から命令を抽出（既存の変数の型を期待型として渡す）＋変数のストア
+            (++ storeInstrs) <$> compileExprTyped (at env cursor) ty expr
       pure (env, cursor, acc ++ instrs)
     -- a[i] = ... / p[i] = ... / *p = ...（場所式の型を期待型として値をコンパイルし、値 → 場所式のアドレスの順に積んで間接ストアする）
     step (env, cursor, acc) (SAssignPlace lhs expr) = do
+      let checkStore base = lift (mapM_ (\x -> checkNoLocalStore decls env x expr) (aggregateRoot decls env base))
       case lhs of
-        Index base _ -> lift (mapM_ (\x -> checkNoLocalStore fnSigs env x expr) (arrayRoot fnSigs env base))
+        Index base _ -> checkStore base
+        Field base _ -> checkStore base
         Deref _ -> pure ()
         _ -> failC "invalid left-hand side of assignment"
-      -- 左辺の型が配列なら要素ごとのコピー。右辺を先に評価するため、addressOf で左辺を先に評価しない
-      lhsTy <- lift (placeType fnSigs env lhs)
-      case lhsTy of
-        TArray _ _ -> do
-          instrs <- compileArrayCopy (at env cursor) lhsTy (DestPlace lhs) expr
+      -- 左辺の型が配列・構造体なら末端の値ごとのコピー。右辺を先に評価するため、addressOf で左辺を先に評価しない
+      lhsTy <- lift (placeType decls env lhs)
+      if isAggregate lhsTy
+        then do
+          instrs <- compileAggregateCopy (at env cursor) lhsTy (DestPlace lhs) expr
           pure (env, cursor, acc ++ instrs)
-        _ -> do
+        else do
           -- 左辺の型を期待型にするため addressOf を先に呼ぶが、命令列は右辺 → 左辺のアドレスの順に並べる
           -- （Rust と同じく右辺を先に評価する。docs/step047.md）
           (ty, addrInstrs) <- addressOf (at env cursor) lhs
@@ -474,18 +576,19 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
     -- return expr;（値を積んだまま fn 末尾へ飛ぶ。その下に残った値はエピローグの leave が捨てる）
     step (env, cursor, acc) (SReturn expr) = do
       (fnName, retTy, endLabel, retSlot) <- lift (maybe (Left "return used outside function") Right (ctxReturn ctx0))
-      lift (checkNoLocalRef fnSigs fnName env expr)
+      lift (checkNoLocalRef decls fnName env expr)
       instrs <- compileReturnValue (at env cursor) retTy retSlot expr
       pure (env, cursor, acc ++ instrs ++ [Jmp endLabel])
     -- expr;（letの型注釈省略と同じ規則で型を決めてコンパイルし、値は捨てる）
-    -- 値が配列なら、cursor の下の一時領域へ書き込んで捨てる（docs/step051.md 1.5）
+    -- 値が配列・構造体なら、cursor の下の一時領域へ書き込んで捨てる（docs/step051.md 1.5）
     step (env, cursor, acc) (SExpr expr) = do
-      ty <- lift (inferType fnSigs env expr)
-      instrs <- case ty of
-        TArray _ _ -> do
-          let off = cursor - stackBytes ty
-          compileArrayInto (at env off) ty (DestLocal off) expr
-        _ -> (++ replicate (slotCount ty) IPop) <$> compileExprTyped (at env cursor) ty expr
+      ty <- lift (inferType decls env expr)
+      instrs <-
+        if isAggregate ty
+          then do
+            let off = cursor - stackBytes structs ty
+            compileAggregateInto (at env off) ty (DestLocal off) expr
+          else (++ replicate (slotCount ty) IPop) <$> compileExprTyped (at env cursor) ty expr
       pure (env, cursor, acc ++ instrs)
 
 -- ブロック式 `{ stmts; t }`：新しいスコープで文の列をコンパイルし、その後の Env/cursor で末尾式を期待型でコンパイルする。
@@ -513,9 +616,9 @@ compileUnitExpr ctx (While cond body) = compileWhile ctx cond body
 compileUnitExpr ctx e = (++ [IPop]) <$> compileExprTyped ctx TUnit e
 
 -- let の初期化式をコンパイルし、オフセット off の変数へストアする命令列を返す。
--- 配列型は compileArrayInto で変数の領域へ直接書き込み、それ以外は式を評価して1回ストアする
+-- 配列型は compileAggregateInto で変数の領域へ直接書き込み、それ以外は式を評価して1回ストアする
 compileLetInit :: Ctx -> Type -> Int -> Expr -> CompileM [Instr]
-compileLetInit ctx ty@(TArray _ _) off expr = compileArrayInto ctx ty (DestLocal off) expr
+compileLetInit ctx ty off expr | isAggregate ty = compileAggregateInto ctx ty (DestLocal off) expr
 compileLetInit ctx ty off expr = do
   instrs <- compileExprTyped ctx ty expr
   pure (instrs ++ storeLocal ty off)
@@ -570,27 +673,27 @@ compileWhile ctx cond body = do
 
 -- 仮引数を let と同じ規則でスタックスロットに割り付ける（宣言順どおりに詰める）。
 -- 戻り値: (宣言順の(名前, オフセット, 型)のリスト, 変換後のEnv用スコープ, 最終cursor)
-allocParams :: [(String, Type)] -> ([(String, Int, Type)], Map String (Loc, Type), Int)
-allocParams params = (reverse revAssigned, Map.fromList [(n, (LLocal o, t)) | (n, o, t) <- revAssigned], cursor)
+allocParams :: Structs -> [(String, Type)] -> ([(String, Int, Type)], Map String (Loc, Type), Int)
+allocParams structs params = (reverse revAssigned, Map.fromList [(n, (LLocal o, t)) | (n, o, t) <- revAssigned], cursor)
   where
     (revAssigned, cursor) = foldl step ([], 0) params
     step (acc, c) (name, ty) =
-      let off = c - stackBytes ty
+      let off = c - stackBytes structs ty
        in ((name, off, ty) : acc, off)
 
 -- 関数本体のコンパイル。パラメータのみを含む独立スコープ（他の関数の変数は
 -- 一切参照できない。その外側にグローバルのスコープだけがある）から開始し、パラメータはプロローグ直後に
 -- レジスタからスタックへスピルする（StoreArg）。早期returnと末尾式のフォールスルーは同じ関数末尾ラベルへ合流する
-compileFnDecl :: FnSigs -> Globals -> FnDecl -> CompileM (String, Type, [Instr])
-compileFnDecl fnSigs globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
+compileFnDecl :: Decls -> Globals -> FnDecl -> CompileM (String, Type, [Instr])
+compileFnDecl decls globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
   endLabel <- freshLabel "fn_end"
   lift (mapM_ (\(p, _) -> checkNotGlobal p [globals]) paramDecls)
   -- 仮引数・戻り値の型は、配列の長さを解決済みのシグネチャ（buildFnSigs）から取る
-  (paramTys, retTy) <- case Map.lookup name fnSigs of
+  (paramTys, retTy) <- case Map.lookup name (dclSigs decls) of
     Just sig -> pure (fsParams sig, fsRet sig)
     Nothing -> failC ("undeclared function: " ++ name)
   let params = zip (map fst paramDecls) paramTys
-      (assigned, paramEnv, paramCursor) = allocParams params
+      (assigned, paramEnv, paramCursor) = allocParams (dclStructs decls) params
       env0 = [paramEnv, globals]
       -- 配列を返す fn は、隠し引数（第1引数）の戻り先のアドレスを置く戻り先スロットを仮引数の領域の下に取る。
       -- 本体の間ずっと使うので、本体の変数はその下から置く（docs/step051.md 1.3）
@@ -612,18 +715,18 @@ compileFnDecl fnSigs globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
           [ Load W64 slot : addOffset o ++ [LoadInd (storageWidth leafTy), Store (storageWidth leafTy) (off + o)]
           | (n, off, ty) <- assigned,
             Just slot <- [Map.lookup n arraySlots],
-            (o, leafTy) <- leaves ty
+            (o, leafTy) <- leaves (dclStructs decls) ty
           ]
-      ctx0 = Ctx fnSigs env0 bodyCursor Nothing (Just (name, retTy, endLabel, retSlot))
+      ctx0 = Ctx decls env0 bodyCursor Nothing (Just (name, retTy, endLabel, retSlot))
   (env1, cursor1, stmtInstrs) <- compileStmtsFrom ctx0 stmts
-  lift (checkNoLocalRef fnSigs name env1 tailExpr)
+  lift (checkNoLocalRef decls name env1 tailExpr)
   tailInstrs <- compileReturnValue ctx0 {ctxEnv = env1, ctxCursor = cursor1} retTy retSlot tailExpr
   pure (name, retTy, spillInstrs ++ copyInstrs ++ stmtInstrs ++ tailInstrs ++ [Label endLabel])
 
 -- fn から返す値（return の式・末尾式）を積む命令列。配列を返す fn では、戻り値を戻り先スロットが指す先
 -- （呼び出し側が用意した戻り先）へ書き込み、戻り先のアドレスを積む（epilogue が %rax で返す。docs/step051.md 1.3）
 compileReturnValue :: Ctx -> Type -> Maybe Int -> Expr -> CompileM [Instr]
-compileReturnValue ctx retTy@(TArray _ _) (Just slot) e = (++ [Load W64 slot]) <$> compileArrayInto ctx retTy (DestIndirect slot 0) e
+compileReturnValue ctx retTy@(TArray _ _) (Just slot) e = (++ [Load W64 slot]) <$> compileAggregateInto ctx retTy (DestIndirect slot 0) e
 compileReturnValue ctx retTy _ e = compileExprTyped ctx retTy e
 
 -- 関数から返す式（return式・末尾式）が、直接その関数のローカル変数（仮引数を含む）を指すポインタで
@@ -631,9 +734,9 @@ compileReturnValue ctx retTy _ e = compileExprTyped ctx retTy e
 -- 検出するのは `&x` と `&a[i]`（aがローカルの配列）を直接返す形（ブロックの末尾式を含む）のみの簡易検査で、中間変数を経由する
 -- `let p = &x; p` などは検出しない。`&*p` や `&p[i]`（pがポインタ）は呼び出し元のデータを指すため許可する。
 -- main は対象外（main の戻り値は main 自身のスタックフレーム上で表示してから終了するため、ダングリングにならない）
-checkNoLocalRef :: FnSigs -> String -> Env -> Expr -> Either String ()
+checkNoLocalRef :: Decls -> String -> Env -> Expr -> Either String ()
 checkNoLocalRef _ "main" _ _ = Right ()
-checkNoLocalRef fnSigs _ env expr = case isLocalRef fnSigs env expr of
+checkNoLocalRef decls _ env expr = case isLocalRef decls env expr of
   Just name -> Left ("cannot return reference to local variable: " ++ name)
   Nothing -> Right ()
 
@@ -641,47 +744,55 @@ checkNoLocalRef fnSigs _ env expr = case isLocalRef fnSigs env expr of
 -- （static はプログラムの終了まで残るため、関数から戻るとダングリングポインタになる）。
 -- checkNoLocalRef と同じ簡易検査で、中間変数を経由する形やポインタ経由の代入は検出しない。
 -- main も対象とする（main では実害は無いが、例外を設けず規則を単純にする）
-checkNoLocalStore :: FnSigs -> Env -> String -> Expr -> Either String ()
-checkNoLocalStore fnSigs env target expr = case lookupVar target env of
-  Just (LStatic _, _) | Just _ <- isLocalRef fnSigs env expr -> Left ("cannot store reference to local variable in static: " ++ target)
+checkNoLocalStore :: Decls -> Env -> String -> Expr -> Either String ()
+checkNoLocalStore decls env target expr = case lookupVar target env of
+  Just (LStatic _, _) | Just _ <- isLocalRef decls env expr -> Left ("cannot store reference to local variable in static: " ++ target)
   _ -> Right ()
 
--- 添字の基底を、配列である限りたどって行き着く変数（`a` / `a[i]` / `a[i][j]` … の a）。途中にポインタ・スライスの
--- 要素があれば、その先は別の場所なので Nothing（docs/step052.md 1.7）
-arrayRoot :: FnSigs -> Env -> Expr -> Maybe String
-arrayRoot _ _ (Var name) = Just name
-arrayRoot fnSigs env e@(Index base _)
-  | Right (Just (TArray _ _)) <- inferMaybeType fnSigs env e = arrayRoot fnSigs env base
-arrayRoot _ _ _ = Nothing
+-- 添字・フィールドの基底を、配列・構造体である限りたどって行き着く変数（`a` / `a[i]` / `a[i].x` … の a）。
+-- 途中にポインタ・スライスがあれば、その先は別の場所なので Nothing（docs/step052.md 1.7）
+aggregateRoot :: Decls -> Env -> Expr -> Maybe String
+aggregateRoot _ _ (Var name) = Just name
+aggregateRoot decls env e
+  | Just base <- placeBase e, Right (Just ty) <- inferMaybeType decls env e, isAggregate ty = aggregateRoot decls env base
+  | otherwise = Nothing
 
--- 式が直接ローカル変数（仮引数を含む）を指すポインタ（`&x` / `&a[i]` / `&a[i][j]`。a はローカルの配列）であれば、その変数名を返す。
+-- 添字・フィールドの参照の基底
+placeBase :: Expr -> Maybe Expr
+placeBase (Index base _) = Just base
+placeBase (Field base _) = Just base
+placeBase _ = Nothing
+
+-- 式が直接ローカル変数（仮引数を含む）を指すポインタ（`&x` / `&a[i]` / `&s.x` / `&a[i].x` など。a・s はローカルの配列・構造体）であれば、その変数名を返す。
 -- ブロック・if はその末尾式をたどる（ブロック内で宣言した変数もローカル変数として見る）
-isLocalRef :: FnSigs -> Env -> Expr -> Maybe String
-isLocalRef fnSigs env (AddrOf place) =
+isLocalRef :: Decls -> Env -> Expr -> Maybe String
+isLocalRef decls env (AddrOf place) =
   case place of
     Var name | Just (LLocal _, _) <- lookupVar name env -> Just name
-    Index base _
-      | Just name <- arrayRoot fnSigs env base,
-        Just (LLocal _, TArray _ _) <- lookupVar name env ->
+    _
+      | Just base <- placeBase place,
+        Just name <- aggregateRoot decls env base,
+        Just (LLocal _, ty) <- lookupVar name env,
+        isAggregate ty ->
           Just name
     _ -> Nothing
-isLocalRef fnSigs env (Block (stmts, tailExpr)) =
-  either (const Nothing) (\env' -> isLocalRef fnSigs env' tailExpr) (blockEnv fnSigs env stmts)
+isLocalRef decls env (Block (stmts, tailExpr)) =
+  either (const Nothing) (\env' -> isLocalRef decls env' tailExpr) (blockEnv decls env stmts)
 -- if は各分岐の本体をブロックと同じくたどる
-isLocalRef fnSigs env (If branches maybeElse) =
-  listToMaybe (mapMaybe (isLocalRef fnSigs env . Block) (map snd branches ++ maybeToList maybeElse))
+isLocalRef decls env (If branches maybeElse) =
+  listToMaybe (mapMaybe (isLocalRef decls env . Block) (map snd branches ++ maybeToList maybeElse))
 isLocalRef _ _ _ = Nothing
 
 -- ブロック内の宣言だけをたどった Env（型推論・ダングリングの検査用。場所はダミーのローカル変数とする）。
 -- 文の検査は行わない（コンパイル時に compileStmtsFrom が行う）
-blockEnv :: FnSigs -> Env -> [Stmt] -> Either String Env
-blockEnv fnSigs env0 = foldM declare (Map.empty : env0)
+blockEnv :: Decls -> Env -> [Stmt] -> Either String Env
+blockEnv decls env0 = foldM declare (Map.empty : env0)
   where
     declare env (SLet name tyExpr _) = do
-      ty <- resolveType env tyExpr
+      ty <- resolveKnownType (Map.keys (dclStructs decls)) env tyExpr
       Right (insertVar name (LLocal 0, ty) env)
     declare env (SLetInferred name e) = do
-      ty <- inferType fnSigs env e
+      ty <- inferType decls env e
       Right (insertVar name (LLocal 0, ty) env)
     declare env _ = Right env
 
@@ -733,12 +844,12 @@ arrayInferTy n elemTy = ITArray elemTy n
 
 -- 式中の変数参照・関数呼び出しから型を推論する（整数リテラルのみの部分木は Nothing = 未確定のまま単一化する）。
 -- bool リテラルは曖昧さがないため常に Just TBool。要素の型の決まらない配列は既定の型（[i64; N]）にする
-inferMaybeType :: FnSigs -> Env -> Expr -> Either String (Maybe Type)
-inferMaybeType fnSigs env expr = inferTyToMaybe <$> inferTyOf fnSigs env expr
+inferMaybeType :: Decls -> Env -> Expr -> Either String (Maybe Type)
+inferMaybeType decls env expr = inferTyToMaybe <$> inferTyOf decls env expr
 
 -- 式の型を、未確定の部分（整数リテラル・要素の型の決まらない配列）を残したまま推論する
-inferTyOf :: FnSigs -> Env -> Expr -> Either String InferTy
-inferTyOf fnSigs env expr = go expr
+inferTyOf :: Decls -> Env -> Expr -> Either String InferTy
+inferTyOf decls env expr = go expr
   where
     go (Lit _) = Right ITIntLit
     -- サフィックス付きリテラルは Var と同様、常に確定した型を持つ（expectedとは無関係）
@@ -761,8 +872,8 @@ inferTyOf fnSigs env expr = go expr
     -- Eq/Neq は被演算子同士の型を単一化するが、ノード自体の型は常に TBool
     -- （算術演算と異なり、被演算子の型と結果の型が一致しない）
     -- 配列リテラルとの比較では、リテラルの要素の型を他方に合わせるため operandType で検査する
-    go (Eq a b) = operandType fnSigs env a b >> Right (ITKnown TBool)
-    go (Neq a b) = operandType fnSigs env a b >> Right (ITKnown TBool)
+    go (Eq a b) = operandType decls env a b >> Right (ITKnown TBool)
+    go (Neq a b) = operandType decls env a b >> Right (ITKnown TBool)
     go (Lt a b) = combine a b >> Right (ITKnown TBool)
     go (Le a b) = combine a b >> Right (ITKnown TBool)
     go (Gt a b) = combine a b >> Right (ITKnown TBool)
@@ -788,9 +899,16 @@ inferTyOf fnSigs env expr = go expr
         ITArray elemTy _ -> Right elemTy
         ITKnown other -> Left ("cannot index into a value of type " ++ typeName other)
         ITIntLit -> Left "cannot index into a value of type integer literal"
+    -- s.x の型はフィールドの型（p.x のように構造体へのポインタも自動デリファレンスする）
+    go (Field base field) = do
+      t <- go base
+      (_, ty) <- fieldOfType decls (inferTyToMaybe t) field
+      Right (ITKnown ty)
+    -- 構造体リテラルの型は書かれた名前で決まる（フィールドの検査は命令列を作るときに行う）
+    go (StructLit name _) = ITKnown (TStruct name) <$ lookupStruct decls name
     -- &lvalue の型は lvalue 自身の型を TPtr で包んだもの（placeType に委譲する）
     go (AddrOf e) = do
-      pointeeTy <- placeType fnSigs env e
+      pointeeTy <- placeType decls env e
       checkNotSlicePointee pointeeTy
       Right (ITKnown (TPtr pointeeTy))
     -- e.len() の型は usize（受け手の型の検査は methodRecvType に委譲する）
@@ -809,7 +927,7 @@ inferTyOf fnSigs env expr = go expr
     -- 単一化する必要はない。各引数の型検査はcompileExprTyped側で行う）
     go (Call "main" _) = Left "cannot call main"
     go (Call name args) =
-      case Map.lookup name fnSigs of
+      case Map.lookup name (dclSigs decls) of
         Nothing -> Left ("undeclared function: " ++ name)
         Just (FnSig paramTys retTy _ _)
           | length paramTys /= length args ->
@@ -831,12 +949,30 @@ inferTyOf fnSigs env expr = go expr
     -- while の値は常に ()
     go (While _ _) = Right (ITKnown TUnit)
     bodyType (stmts, tailExpr) = do
-      env' <- blockEnv fnSigs env stmts
-      inferTyOf fnSigs env' tailExpr
+      env' <- blockEnv decls env stmts
+      inferTyOf decls env' tailExpr
     combine a b = do
       ta <- go a
       tb <- go b
       unifyInferTy ta tb
+
+-- 構造体の定義を引く
+lookupStruct :: Decls -> String -> Either String StructDef
+lookupStruct decls name = maybe (Left ("undeclared struct: " ++ name)) Right (Map.lookup name (dclStructs decls))
+
+-- 型 ty の値（構造体か、構造体へのポインタ）のフィールドの (オフセット, 型)
+fieldOfType :: Decls -> Maybe Type -> String -> Either String (Int, Type)
+fieldOfType decls mty field = case mty of
+  Just (TStruct name) -> find name
+  Just (TPtr (TStruct name)) -> find name
+  Just ty -> Left ("no field named " ++ field ++ " for type " ++ typeName ty)
+  Nothing -> Left ("no field named " ++ field ++ " for type integer literal")
+  where
+    find name = do
+      def <- lookupStruct decls name
+      case [(off, ty) | (f, off, ty) <- sdFields def, f == field] of
+        (hit : _) -> Right hit
+        [] -> Left ("no field named " ++ field ++ " in " ++ name)
 
 -- メソッド呼び出しの受け手の型を検査して返す。受け付けるのは配列・配列へのポインタ・スライス・&str の len() と、
 -- &str の as_ptr() だけ
@@ -870,24 +1006,24 @@ checkNotSlicePointee TStr = Left "pointer to str is not supported"
 checkNotSlicePointee _ = Right ()
 
 -- 最後まで未確定なら i64 をデフォルトとする。
-inferType :: FnSigs -> Env -> Expr -> Either String Type
-inferType fnSigs env expr = defaultInferTy <$> inferTyOf fnSigs env expr
+inferType :: Decls -> Env -> Expr -> Either String Type
+inferType decls env expr = defaultInferTy <$> inferTyOf decls env expr
 
 -- 比較演算の被演算子同士の共通の型を決定する（外側の expected とは独立に推論する）。
 -- 片方が配列リテラルなら、リテラルの要素の型は他方の型に合わせる（無型の配列リテラルを [i64; N] と推論しないため）。
 -- 両方が配列リテラルなら要素の型を単一化し、長さは左辺のものとする（右辺の長さは格納するときに検査する）
-operandType :: FnSigs -> Env -> Expr -> Expr -> Either String Type
-operandType fnSigs env a b = case (isArrayLiteral a, isArrayLiteral b) of
+operandType :: Decls -> Env -> Expr -> Expr -> Either String Type
+operandType decls env a b = case (isArrayLiteral a, isArrayLiteral b) of
   (True, False) -> do
-    tb <- inferType fnSigs env b
+    tb <- inferType decls env b
     case tb of
       TArray _ _ -> Right tb
-      _ -> inferType fnSigs env a >>= \ta -> mismatch ta tb
+      _ -> inferType decls env a >>= \ta -> mismatch ta tb
   (False, True) -> do
-    ta <- inferType fnSigs env a
+    ta <- inferType decls env a
     case ta of
       TArray _ _ -> Right ta
-      _ -> inferType fnSigs env b >>= \tb -> mismatch ta tb
+      _ -> inferType decls env b >>= \tb -> mismatch ta tb
   (True, True) -> do
     ea <- literalElemType a
     eb <- literalElemType b
@@ -896,14 +1032,14 @@ operandType fnSigs env a b = case (isArrayLiteral a, isArrayLiteral b) of
     Right (TArray (defaultInferTy elemTy) n)
   -- ブロック・if の中の配列リテラルも他方に合わせる（要素の型の決まらない配列のまま単一化する。docs/step049.md 1.3）
   (False, False) -> do
-    ta <- inferTyOf fnSigs env a
-    tb <- inferTyOf fnSigs env b
+    ta <- inferTyOf decls env a
+    tb <- inferTyOf decls env b
     defaultInferTy <$> unifyInferTy ta tb
   where
     mismatch ta tb = Left ("type mismatch: " ++ typeName ta ++ " and " ++ typeName tb)
     -- 配列リテラルの要素の型（要素が無型リテラルだけなら ITIntLit）
-    literalElemType (ArrayLit es) = foldM (\acc e -> inferTyOf fnSigs env e >>= unifyInferTy acc) ITIntLit es
-    literalElemType (ArrayRepeat e _) = inferTyOf fnSigs env e
+    literalElemType (ArrayLit es) = foldM (\acc e -> inferTyOf decls env e >>= unifyInferTy acc) ITIntLit es
+    literalElemType (ArrayRepeat e _) = inferTyOf decls env e
     literalElemType _ = Right ITIntLit
     literalLen (ArrayLit es) = Right (length es)
     literalLen (ArrayRepeat _ lenExpr) = evalArrayLen env lenExpr
@@ -917,30 +1053,32 @@ isArrayLiteral _ = False
 
 -- lvalue（&の対象・代入の左辺になれる式）の参照先の型を返す（addressOf の型だけを求める版。型推論で使う）。
 -- 添字の範囲など、命令列を作るときの検査は addressOf 側で行う
-placeType :: FnSigs -> Env -> Expr -> Either String Type
+placeType :: Decls -> Env -> Expr -> Either String Type
 placeType _ env (Var name) =
   case lookupVar name env of
     Nothing -> Left ("undeclared variable: " ++ name)
     Just (LConst _, _) -> Left ("cannot take address of constant: " ++ name)
     Just (_, ty) -> Right ty
-placeType fnSigs env e@(Index _ _) =
-  inferMaybeType fnSigs env e >>= maybe (Left "cannot index into a value of type integer literal") Right
-placeType fnSigs env (Deref e) = do
-  t <- derefTarget fnSigs env e
+placeType decls env e@(Index _ _) =
+  inferMaybeType decls env e >>= maybe (Left "cannot index into a value of type integer literal") Right
+placeType decls env e@(Field _ _) =
+  inferMaybeType decls env e >>= maybe (Left "type mismatch: expected struct, found integer literal") Right
+placeType decls env (Deref e) = do
+  t <- derefTarget decls env e
   case t of
     TPtr inner -> Right inner
     other -> Left ("type mismatch: expected pointer, found " ++ typeName other)
 placeType _ _ e = Left ("invalid operand for &: not an lvalue: " ++ show e)
 
 -- `*e` の場所式で、e の（確定した）型を求める
-derefTarget :: FnSigs -> Env -> Expr -> Either String Type
-derefTarget fnSigs env e =
-  inferMaybeType fnSigs env e
+derefTarget :: Decls -> Env -> Expr -> Either String Type
+derefTarget decls env e =
+  inferMaybeType decls env e
     >>= maybe (Left "type mismatch: cannot take address of a dereferenced untyped literal") Right
 
 -- lvalue（&の対象・代入の左辺になれる式）の実効アドレスを計算する命令列と、その参照先の型を返す。
 -- lvalueとして認めるのは変数参照（配列を含む）、ポインタのデリファレンス（&*p は p 自身の値が
--- 既にアドレスそのものなので LoadAddr/LoadInd を使わず p を普通にコンパイルするだけでよい）、配列要素の3種のみ。
+-- 既にアドレスそのものなので LoadAddr/LoadInd を使わず p を普通にコンパイルするだけでよい）、配列要素、フィールドの4種のみ。
 -- それ以外（リテラル・算術式・関数呼び出し・&式自身 等）は意味論エラーとする。
 addressOf :: Ctx -> Expr -> CompileM (Type, [Instr])
 addressOf ctx (Var name) =
@@ -952,12 +1090,33 @@ addressOf ctx (Var name) =
     Just (LConst _, _) -> failC ("cannot take address of constant: " ++ name)
 -- &a[i] は要素の実効アドレス
 addressOf ctx (Index base idx) = indexAddr ctx base idx
+-- &s.x は構造体の先頭アドレス（p.x なら p の値）にフィールドのオフセットを足したもの
+addressOf ctx (Field base field) = do
+  mty <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) base)
+  (off, fieldTy) <- lift (fieldOfType (ctxDecls ctx) mty field)
+  baseInstrs <- case (base, mty) of
+    (_, Just ty@(TPtr _)) -> compileExprTyped ctx ty base
+    _
+      | isPlaceExpr base -> snd <$> addressOf ctx base
+      -- アドレスを持たない構造体の値（リテラル・ブロック・if）
+      | otherwise -> failC ("cannot access field of a temporary struct value: " ++ field)
+  pure (fieldTy, addToAddr baseInstrs off)
+  where
+    -- ローカル変数のアドレスなら、オフセットをコンパイル時に足す
+    addToAddr [LoadAddr base'] off = [LoadAddr (base' + off)]
+    addToAddr instrs off = instrs ++ addOffset off
 addressOf ctx (Deref e) = do
-  t <- lift (derefTarget (ctxSigs ctx) (ctxEnv ctx) e)
+  t <- lift (derefTarget (ctxDecls ctx) (ctxEnv ctx) e)
   case t of
     TPtr inner -> (,) inner <$> compileExprTyped ctx t e
     other -> failC ("type mismatch: expected pointer, found " ++ typeName other)
 addressOf _ e = failC ("invalid operand for &: not an lvalue: " ++ show e)
+
+-- 場所の式（変数・*p・a[i]・s.x）か
+isPlaceExpr :: Expr -> Bool
+isPlaceExpr (Var _) = True
+isPlaceExpr (Deref _) = True
+isPlaceExpr e = maybe False (const True) (placeBase e)
 
 -- 構造検証: 重複定義・mainの引数なし（型の中身は見ない。mainの存在は検査しない）
 validateFnShapes :: [FnDecl] -> Either String ()
@@ -972,11 +1131,18 @@ validateFnShapes fnDecls = do
       | name == "main" && not (null params) = Left "main function must not take parameters"
       | otherwise = Right (Map.insert name () seen)
 
+-- 構造体は定義したソースの中だけで使えるので、pub の fn のシグネチャには（ポインタの先にも）書けない。
+-- 型を名前で区別するため、別のソースにある同名の構造体と取り違える（docs/step053.md 1.6）
+checkNoPubStruct :: String -> Type -> Either String ()
+checkNoPubStruct fnName ty = case structNamesIn ty of
+  (name : _) -> Left ("struct type is not allowed in pub function signature: " ++ name ++ " (" ++ fnName ++ ")")
+  [] -> Right ()
+
 -- extern "C" の宣言を検査してシグネチャを作る。名前は fn 定義とも他の宣言とも重複できず、main は宣言できない。
 -- 型は C に対応するもの（仮引数は整数型・bool・ポインタ、戻り値はそれらと ()）に限る。
 -- 型の配列の長さは env（同じソースのグローバル）で解決する
-validateExterns :: Env -> [FnDecl] -> [ExternFn] -> Either String [(String, FnSig)]
-validateExterns env fnDecls externs = do
+validateExterns :: [String] -> Env -> [FnDecl] -> [ExternFn] -> Either String [(String, FnSig)]
+validateExterns structNames env fnDecls externs = do
   _ <- foldM addName (Map.fromList [(name, ()) | FnDecl _ name _ _ _ <- fnDecls]) externs
   mapM sig externs
   where
@@ -984,11 +1150,12 @@ validateExterns env fnDecls externs = do
       | name == "main" = Left "cannot declare main in extern block"
       | Map.member name seen = Left ("function already declared: " ++ name)
       | otherwise = Right (Map.insert name () seen)
-    sig (ExternFn _ name paramDecls retDecl) = do
-      params <- mapM (\(p, tyExpr) -> (p,) <$> resolveType env tyExpr) paramDecls
-      retTy <- resolveType env retDecl
+    sig (ExternFn vis name paramDecls retDecl) = do
+      params <- mapM (\(p, tyExpr) -> (p,) <$> resolveKnownType structNames env tyExpr) paramDecls
+      retTy <- resolveKnownType structNames env retDecl
       mapM_ (check name isParamType . snd) params
       check name (\t -> isParamType t || t == TUnit) retTy
+      when (vis == Public) $ mapM_ (checkNoPubStruct name) (retTy : map snd params)
       Right (name, FnSig (map snd params) retTy name True)
     check name ok ty
       | ok ty = Right ()
@@ -1004,15 +1171,17 @@ validateExterns env fnDecls externs = do
 -- extern "C" の宣言（externs）も同じ表に入れ、宣言どおりの名前で呼び出す
 -- 型の配列の長さは、同じソースのグローバル globals（buildGlobals の結果）の const で解決する
 -- （import したソースの const は使えない。import 先のシグネチャを、その先の import を読まずに作れるようにするため）
-buildFnSigs :: String -> Globals -> [FnDecl] -> [ExternFn] -> Either String FnSigs
-buildFnSigs modName globals fnDecls externs = do
+buildFnSigs :: String -> [String] -> Globals -> [FnDecl] -> [ExternFn] -> Either String FnSigs
+buildFnSigs modName structNames globals fnDecls externs = do
   validateFnShapes fnDecls
-  externSigs <- validateExterns env fnDecls externs
+  externSigs <- validateExterns structNames env fnDecls externs
   sigs <-
     mapM
-      ( \(FnDecl _ name params retTy _) -> do
-          paramTys <- mapM (resolveType env . snd) params
-          retTy' <- resolveType env retTy
+      ( \(FnDecl vis name params retTy _) -> do
+          paramTys <- mapM (resolveKnownType structNames env . snd) params
+          retTy' <- resolveKnownType structNames env retTy
+          mapM_ checkNoStructValue (retTy' : paramTys)
+          when (vis == Public) $ mapM_ (checkNoPubStruct name) (retTy' : paramTys)
           Right (name, (paramTys, retTy'))
       )
       fnDecls
@@ -1029,6 +1198,10 @@ buildFnSigs modName globals fnDecls externs = do
     env = [globals]
     symbol "main" = "main"
     symbol name = mangle modName name
+    -- 構造体の値渡し・値返しは扱わない（docs/step053.md 1.6）
+    checkNoStructValue ty =
+      when (containsStruct ty) $
+        Left ("struct type is not allowed in function signature (pass " ++ typeName (TPtr ty) ++ " instead)")
     checkArrayElem (TArray (TSlice _) _) = Left "array of slices is not supported"
     checkArrayElem (TArray TStr _) = Left "array of str is not supported"
     checkArrayElem (TArray elemTy _) = checkArrayElem elemTy
@@ -1038,8 +1211,9 @@ buildFnSigs modName globals fnDecls externs = do
 -- 型を検査し、初期値（定数式）をコンパイル時に評価する。定数式から参照できるのは同じソースの const だけで
 -- （import したソースの const は参照できない）、宣言順によらず参照できるよう依存する const を先に評価する
 -- static のシンボル名（場所・初期値・アドレスの定数）は、モジュール名 modName でマングリングする
-buildGlobals :: String -> [GlobalDecl] -> Either String (Globals, [StaticData])
-buildGlobals modName decls = do
+buildGlobals :: String -> [String] -> [GlobalDecl] -> Either String (Globals, [StaticData])
+buildGlobals modName structNames decls = do
+  mapM_ (\(GlobalDecl _ _ _ ty _) -> checkKnownTypes structNames ty) decls
   _ <- foldM addName Map.empty decls
   constDecls <- Map.fromList <$> mapM constDecl [(name, ty, e) | GlobalDecl _ GConst name ty e <- decls]
   let staticNames = [name | GlobalDecl _ GStatic name _ _ <- decls]
@@ -1068,7 +1242,8 @@ buildGlobals modName decls = do
     isScalar ty = isIntType ty || ty == TBool || ty == TUnit
     isStaticType (TArray elemTy _) = isStaticType elemTy
     isStaticType ty = isScalar ty || isPtrType ty
-    isPtrType (TPtr _) = True
+    -- 構造体を指すアドレスの定数は作れない（構造体の static が無い。docs/step053.md 1.6）
+    isPtrType (TPtr t) = null (structNamesIn t)
     isPtrType _ = False
     -- const の型はスカラーだけなので、配列の長さを含まない（解決に const の値を必要としない）
     constDecl (name, tyExpr, e) = case traverse (const Nothing) tyExpr of
@@ -1138,7 +1313,7 @@ evalAddrConst consts staticTypes name pointeeTy expr = case expr of
           i <- evalConstExpr consts name TUsize idx
           when (toU64 i >= fromIntegral len) $
             Left ("index out of bounds: the length is " ++ show len ++ " but the index is " ++ show (toU64 i))
-          Right (x, off + i * stackBytes elemTy, elemTy)
+          Right (x, off + i * stackBytes Map.empty elemTy, elemTy)
         _ -> notConst
     evalPlace _ = notConst
     lookupTarget x = case Map.lookup x staticTypes of
@@ -1206,7 +1381,7 @@ exprVars _ = []
 -- ブロックは checkConstExpr で拒否済みなので、ラベル番号・cursor・ループ・関数の文脈は使われない
 evalConstExpr :: Map String (Int, Type) -> String -> Type -> Expr -> Either String Int
 evalConstExpr consts name ty e = do
-  let ctx = Ctx Map.empty [Map.map (\(v, t) -> (LConst v, t)) consts] 0 Nothing Nothing
+  let ctx = Ctx (Decls Map.empty Map.empty) [Map.map (\(v, t) -> (LConst v, t)) consts] 0 Nothing Nothing
   instrs <- evalStateT (compileExprTyped ctx ty e) 0
   case run instrs of
     Left "division by zero" -> Left ("division by zero in constant expression: " ++ name)
@@ -1238,15 +1413,19 @@ evalArrayLen env e = do
 resolveType :: Env -> TypeExpr -> Either String Type
 resolveType env = traverse (evalArrayLen env)
 
+-- 型に現れる構造体名が known にあることも検査する resolveType
+resolveKnownType :: [String] -> Env -> TypeExpr -> Either String Type
+resolveKnownType known env tyExpr = checkKnownTypes known tyExpr >> resolveType env tyExpr
+
 -- 期待する型（expected）を一様に伝播させながら命令を抽出する。
 -- Var の実際の型が expected と食い違えば型不一致エラーとする。
 -- 算術演算・整数リテラルは整数型（intRepr が Just を返す型）専用、Not/BoolLit/Eq/Neq は TBool 専用であり、
--- expected と食い違えばその場でエラーとする。配列型は値として扱えない（配列の書き込みは compileArrayInto が担う）。
+-- expected と食い違えばその場でエラーとする。配列型は値として扱えない（配列の書き込みは compileAggregateInto が担う）。
 compileExprTyped :: Ctx -> Type -> Expr -> CompileM [Instr]
 -- 期待型がスライスの箇所では、&[T; N] 型の式を &[T] へ変換する（Rust の unsized coercion）。
 -- 式を配列へのポインタとしてコンパイルし、長さ N を積んで (先頭ポインタ, 長さ) の2スロットにする
 compileExprTyped ctx (TSlice elemTy) e
-  | Right (Just (TPtr (TArray elemTy' n))) <- inferMaybeType (ctxSigs ctx) (ctxEnv ctx) e,
+  | Right (Just (TPtr (TArray elemTy' n))) <- inferMaybeType (ctxDecls ctx) (ctxEnv ctx) e,
     elemTy' == elemTy = do
       instrs <- compileExprTyped ctx (TPtr (TArray elemTy n)) e
       pure (instrs ++ [Push n])
@@ -1284,6 +1463,7 @@ compileExprTyped ctx expected (Var name) =
     Just (loc, ty)
       | ty /= expected ->
           failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
+      | isAggregate ty -> failC ("struct cannot be used as a value: " ++ name)
       | otherwise -> pure $ case loc of
           LLocal off -> loadLocal ty off
           LStatic sym -> LoadGlobal (storageWidth ty) sym : loadFixup ty
@@ -1330,7 +1510,7 @@ compileExprTyped ctx expected (Cast e dstTy)
   | expected /= dstTy =
       failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName dstTy)
   | otherwise = do
-      srcTy <- lift (inferType (ctxSigs ctx) (ctxEnv ctx) e)
+      srcTy <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
       case (intRepr srcTy, intRepr dstTy) of
         (Just (srcSg, srcW), Just (dstSg, dstW)) -> do
           ei <- compileExprTyped ctx srcTy e
@@ -1340,7 +1520,7 @@ compileExprTyped ctx expected (Cast e dstTy)
 -- main は戻り値を表示して終了する特別な関数のため、呼び出し元へは戻れない（呼び出し不可）
 compileExprTyped _ _ (Call "main" _) = failC "cannot call main"
 compileExprTyped ctx expected (Call name args) =
-  case Map.lookup name (ctxSigs ctx) of
+  case Map.lookup name (dclSigs (ctxDecls ctx)) of
     Nothing -> failC ("undeclared function: " ++ name)
     Just (FnSig paramTys retTy sym isExtern)
       | retTy /= expected ->
@@ -1354,7 +1534,7 @@ compileExprTyped ctx expected (Call name args) =
                 ++ ", found "
                 ++ show (length args)
             )
-      -- 配列を返す fn の呼び出しは、戻り先を渡す compileArrayInto（compileArrayCall）だけが扱う
+      -- 配列を返す fn の呼び出しは、戻り先を渡す compileAggregateInto（compileArrayCall）だけが扱う
       | TArray _ _ <- retTy -> failC "array cannot be used as a value: function call"
       | otherwise -> do
           argInstrs <- compileCallArgs ctx paramTys args
@@ -1373,6 +1553,7 @@ compileExprTyped ctx expected (AddrOf e) = do
     else failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName (TPtr pointeeTy))
 -- [let ]xxx = *ptr;（expectedをそのまま子へ TPtr expected として伝播する。Castと異なり一様伝播を崩さない）
 compileExprTyped _ (TArray _ _) (Deref _) = failC "array cannot be used as a value: dereferenced array pointer"
+compileExprTyped _ (TStruct _) (Deref _) = failC "struct cannot be used as a value: dereferenced pointer"
 compileExprTyped ctx expected (Deref e) = do
   ei <- compileExprTyped ctx (TPtr expected) e
   pure (ei ++ [LoadInd (storageWidth expected)] ++ loadFixup expected)
@@ -1383,10 +1564,27 @@ compileExprTyped ctx expected (Index base idx) = do
     failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName elemTy)
   case elemTy of
     TArray _ _ -> failC "array cannot be used as a value: array element"
+    TStruct _ -> failC "struct cannot be used as a value: array element"
     _ -> pure (addrInstrs ++ [LoadInd (storageWidth elemTy)] ++ loadFixup elemTy)
+-- [let ]xxx = s.x;（フィールドのアドレスを計算し、その型の幅でロードする）
+compileExprTyped ctx expected (Field base field) = do
+  (fieldTy, addrInstrs) <- addressOf ctx (Field base field)
+  when (fieldTy /= expected) $
+    failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName fieldTy)
+  when (isAggregate fieldTy) $ failC ("aggregate field cannot be used as a value: " ++ field)
+  pure $ case addrInstrs of
+    -- ローカルの構造体のフィールドは、ローカル変数と同じく直接読む
+    [LoadAddr off] -> loadLocal fieldTy off
+    _ -> addrInstrs ++ [LoadInd (storageWidth fieldTy)] ++ loadFixup fieldTy
+-- 構造体リテラルは構造体の書き込み（compileAggregateInto）でのみ使える
+compileExprTyped ctx expected e@(StructLit name _) = do
+  ty <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
+  if ty == expected
+    then failC ("struct cannot be used as a value: " ++ name)
+    else failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
 -- [let ]xxx = e.len();（配列・配列へのポインタは型の要素数 N、スライスは2スロット目の長さ）
 compileExprTyped ctx expected (MethodCall recv name args) = do
-  recvTy <- lift (inferMaybeType (ctxSigs ctx) (ctxEnv ctx) recv >>= \t -> methodRecvType t name args)
+  recvTy <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) recv >>= \t -> methodRecvType t name args)
   let resultTy = methodResultType name recvTy
   when (expected /= resultTy) $
     failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName resultTy)
@@ -1400,11 +1598,13 @@ compileExprTyped ctx expected (MethodCall recv name args) = do
     (_, _) | slotCount recvTy == 2 -> (++ [INip]) <$> compileExprTyped ctx recvTy recv
     -- \*p（p: &[T; N]）は p を評価する
     (Deref e, TArray elemTy n) -> (++ [IPop, Push n]) <$> compileExprTyped ctx (TPtr (TArray elemTy n)) e
+    -- 配列のフィールド s.x はアドレスを計算して捨てる（途中の式の評価・添字の範囲の検査のため）
+    (Field _ _, TArray _ n) -> (++ [IPop, Push n]) . snd <$> addressOf ctx recv
     -- a[i]（要素が配列）は添字を評価し、範囲を検査する
     (Index _ _, TArray _ n) -> (++ [IPop, Push n]) . snd <$> addressOf ctx recv
     (_, TPtr (TArray _ n)) -> (++ [IPop, Push n]) <$> compileExprTyped ctx recvTy recv
     _ -> failC ("no method named " ++ name ++ " for type " ++ typeName recvTy)
--- 配列リテラルは配列の書き込み（compileArrayInto）でのみ使える
+-- 配列リテラルは配列の書き込み（compileAggregateInto）でのみ使える
 compileExprTyped _ _ (ArrayLit _) = failC "array literal can only be used to initialize a let variable"
 compileExprTyped _ _ (ArrayRepeat _ _) = failC "array literal can only be used to initialize a let variable"
 -- [let ]xxx = { stmts; e };（値は末尾式。期待型はそのまま末尾式へ伝播する）
@@ -1469,13 +1669,15 @@ compileCompare :: Ctx -> Type -> Expr -> Expr -> Bool -> (Type -> Instr) -> Comp
 compileCompare ctx expected l r allowBool cmp
   | expected /= TBool = failC ("type mismatch: expected " ++ typeName expected ++ ", found bool")
   | otherwise = do
-      opTy <- lift (operandType (ctxSigs ctx) (ctxEnv ctx) l r)
+      opTy <- lift (operandType (ctxDecls ctx) (ctxEnv ctx) l r)
       case opTy of
         TBool | not allowBool -> failC "type mismatch: expected i32 or i64, found bool"
         TUnit | not allowBool -> failC "type mismatch: expected i32 or i64, found ()"
         -- Rust のスライスの比較は要素どうしの比較になるため、先頭ポインタの比較と混同しないよう禁止する
         TSlice _ -> failC "cannot compare slices"
         TStr -> failC "cannot compare strings"
+        -- Rust で #[derive(PartialEq)] を付けない構造体と同じく比べられない（構造体を要素に持つ配列も）
+        _ | containsStruct opTy -> failC "cannot compare structs"
         -- 配列は要素ごとに比べる（== と != だけ。Rust の辞書式の大小比較は扱わない）
         TArray _ _
           | not allowBool -> failC "arrays can only be compared with == and !="
@@ -1490,21 +1692,21 @@ compileCompare ctx expected l r allowBool cmp
 -- 要素の読み出しに副作用は無いので、短絡しない展開でも結果は同じ（docs/step045.md 1.1）
 compileArrayCompare :: Ctx -> Type -> Expr -> Expr -> Instr -> CompileM [Instr]
 compileArrayCompare ctx arrTy l r finalCmp = do
-  (setupL, readL, cursorL) <- arrayOperand ctx arrTy l
+  (setupL, readL, cursorL) <- aggregateOperand ctx arrTy l
   -- 右辺は左辺の一時領域の下でコンパイルし、左辺の一時領域を壊さない
-  (setupR, readR, _) <- arrayOperand ctx {ctxCursor = cursorL} arrTy r
+  (setupR, readR, _) <- aggregateOperand ctx {ctxCursor = cursorL} arrTy r
   let compareAt i leaf = readL leaf ++ readR leaf ++ [ICmpNe] ++ [IAdd W64 | i > (0 :: Int)]
-  pure (setupL ++ setupR ++ concat (zipWith compareAt [0 ..] (leaves arrTy)) ++ [Push 0, finalCmp])
+  pure (setupL ++ setupR ++ concat (zipWith compareAt [0 ..] (leaves (ctxStructs ctx) arrTy)) ++ [Push 0, finalCmp])
 
 -- 配列の比較のオペランド・コピー元の (準備の命令列, 末端の値を積む命令列, 後に使う cursor) を返す。
 --   a  （配列型の変数）  → 準備なし。ローカルは値へ直接 Load、static は LoadGlobalAddr からの LoadInd
---   *e・a[i]（配列がある場所）
+--   *e・a[i]・s.x（配列・構造体がある場所）
 --                         → アドレスを1回だけ計算して一時スロットへ退避し、値ごとにそこから LoadInd
---   [..]（配列リテラル）・配列を返すブロック・if・関数呼び出し
---                         → 一時領域へ書き込み（arrayTemp）、ローカルの配列変数と同じく読む
+--   配列・構造体のリテラル、配列・構造体を返すブロック・if、関数呼び出し
+--                         → 一時領域へ書き込み（aggregateTemp）、ローカルの配列変数と同じく読む
 -- それ以外は compileExprTyped に渡し、従来のエラーにする
-arrayOperand :: Ctx -> Type -> Expr -> CompileM ([Instr], Leaf -> [Instr], Int)
-arrayOperand ctx ty e = case e of
+aggregateOperand :: Ctx -> Type -> Expr -> CompileM ([Instr], Leaf -> [Instr], Int)
+aggregateOperand ctx ty e = case e of
   Var name
     | Just (LLocal off, varTy) <- lookupVar name (ctxEnv ctx),
       varTy == ty ->
@@ -1514,7 +1716,8 @@ arrayOperand ctx ty e = case e of
         pure ([], loadLeafInd [LoadGlobalAddr sym], cursor)
   Deref _ -> viaAddress
   Index _ _ -> viaAddress
-  _ | isArrayLiteral e || isBlockOrIf e || isCall e -> arrayTemp ctx ty e
+  Field _ _ -> viaAddress
+  _ | isAggregateLiteral e || isBlockOrIf e || isCall e -> aggregateTemp ctx ty e
   _ -> compileExprTyped ctx ty e >> failC ("array cannot be used as a value: " ++ show e)
   where
     cursor = ctxCursor ctx
@@ -1523,14 +1726,14 @@ arrayOperand ctx ty e = case e of
       instrs <- compilePlaceAddr ctx {ctxCursor = slot} ty e
       pure (instrs ++ [Store W64 slot], loadLeafInd [Load W64 slot], slot)
 
--- 配列の式の値を cursor の下の一時領域へ書き込む。戻り値は arrayOperand と同じ
-arrayTemp :: Ctx -> Type -> Expr -> CompileM ([Instr], Leaf -> [Instr], Int)
-arrayTemp ctx ty e = do
-  let off = ctxCursor ctx - stackBytes ty
-  instrs <- compileArrayInto ctx {ctxCursor = off} ty (DestLocal off) e
+-- 配列の式の値を cursor の下の一時領域へ書き込む。戻り値は aggregateOperand と同じ
+aggregateTemp :: Ctx -> Type -> Expr -> CompileM ([Instr], Leaf -> [Instr], Int)
+aggregateTemp ctx ty e = do
+  let off = ctxCursor ctx - stackBytes (ctxStructs ctx) ty
+  instrs <- compileAggregateInto ctx {ctxCursor = off} ty (DestLocal off) e
   pure (instrs, loadLeaf off, off)
 
--- 型 ty の値がある場所（*e・a[i]）のアドレスを積む命令列
+-- 型 ty の値がある場所（*e・a[i]・s.x）のアドレスを積む命令列
 compilePlaceAddr :: Ctx -> Type -> Expr -> CompileM [Instr]
 compilePlaceAddr ctx ty place = do
   (placeTy, instrs) <- addressOf ctx place
@@ -1549,41 +1752,44 @@ loadLeafInd base (o, ty) = base ++ addOffset o ++ [LoadInd (storageWidth ty)]
 compileCallArgs :: Ctx -> [Type] -> [Expr] -> CompileM [Instr]
 compileCallArgs ctx paramTys args = snd <$> foldM compileArg (ctxCursor ctx, []) (zip paramTys args)
   where
+    structs = ctxStructs ctx
     compileArg (cursor, acc) (ty, arg) = case ty of
       TArray _ _ -> do
-        let off = cursor - stackBytes ty
-        instrs <- compileArrayInto ctx {ctxCursor = off} ty (DestLocal off) arg
+        let off = cursor - stackBytes structs ty
+        instrs <- compileAggregateInto ctx {ctxCursor = off} ty (DestLocal off) arg
         pure (off, acc ++ instrs ++ [LoadAddr off])
       _ -> do
         instrs <- compileExprTyped ctx {ctxCursor = cursor} ty arg
         pure (cursor, acc ++ instrs)
 
--- 配列の式の値を、書き込み先 dest へ書き込む命令列を作る（docs/step048.md 1.1・step051.md 1.3）。
+-- 配列・構造体の式の値を、書き込み先 dest へ書き込む命令列を作る（docs/step048.md 1.1・step051.md 1.3）。
 -- 書き込み先は、ソース上の名前から読み書きされない領域に限る：ローカルの領域 DestLocal off（宣言中の let の変数・
 -- 名前の無い一時領域。ctx の cursor は off 以下でなければならない）か、配列を返す fn の戻り先 DestIndirect。
 --   配列リテラル         → 要素ごとに書き込み先へ格納（compileArrayLit）
 --   ブロック { stmts; e } → 新しいスコープで stmts をコンパイルし、末尾式 e を書き込み先へ書き込む
 --   if                   → 各分岐の本体をブロックとして書き込み先へ書き込む（else が無ければ () なので型エラー）
+--   構造体リテラル       → フィールドごとに書き込み先へ格納（compileStructLit）
 --   配列を返す fn の呼び出し → 書き込み先を戻り先として渡して呼ぶ（compileArrayCall）
---   それ以外             → 配列のコピー（compileArrayCopy）で書き込み先へ写す
-compileArrayInto :: Ctx -> Type -> ArrayDest -> Expr -> CompileM [Instr]
-compileArrayInto _ (TArray (TSlice _) _) _ _ = failC "array of slices is not supported"
-compileArrayInto _ (TArray TStr _) _ _ = failC "array of str is not supported"
-compileArrayInto ctx ty dest e = case e of
+--   それ以外             → コピー（compileAggregateCopy）で書き込み先へ写す
+compileAggregateInto :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
+compileAggregateInto _ (TArray (TSlice _) _) _ _ = failC "array of slices is not supported"
+compileAggregateInto _ (TArray TStr _) _ _ = failC "array of str is not supported"
+compileAggregateInto ctx ty dest e = case e of
   Block (stmts, tailExpr) -> do
     (env', cursor', instrs) <- compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
-    tailInstrs <- compileArrayInto ctx {ctxEnv = env', ctxCursor = cursor'} ty dest tailExpr
+    tailInstrs <- compileAggregateInto ctx {ctxEnv = env', ctxCursor = cursor'} ty dest tailExpr
     pure (instrs ++ tailInstrs)
-  If branches maybeElse -> compileIf ctx (compileArrayInto ctx ty dest . Block) branches maybeElse
+  If branches maybeElse -> compileIf ctx (compileAggregateInto ctx ty dest . Block) branches maybeElse
   Call name args -> compileArrayCall ctx ty dest name args
+  StructLit name inits -> compileStructLit ctx ty dest name inits
   _ | isArrayLiteral e -> compileArrayLit ctx ty dest e
-  _ -> compileArrayCopy ctx ty dest e
+  _ -> compileAggregateCopy ctx ty dest e
 
 -- 配列を返す fn の呼び出し。書き込み先のアドレスを隠し引数（第1引数）として積み、通常の実引数を続けて呼ぶ。
 -- 戻ってきた戻り先のアドレス（%rax）は使わずに捨てる（docs/step051.md 1.1）
-compileArrayCall :: Ctx -> Type -> ArrayDest -> String -> [Expr] -> CompileM [Instr]
+compileArrayCall :: Ctx -> Type -> AggregateDest -> String -> [Expr] -> CompileM [Instr]
 compileArrayCall ctx ty dest name args = do
-  FnSig paramTys retTy sym _ <- lift (maybe (Left ("undeclared function: " ++ name)) Right (Map.lookup name (ctxSigs ctx)))
+  FnSig paramTys retTy sym _ <- lift (maybe (Left ("undeclared function: " ++ name)) Right (Map.lookup name (dclSigs (ctxDecls ctx))))
   when (name == "main") $ failC "cannot call main"
   when (retTy /= ty) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName retTy)
   when (length paramTys /= length args) $
@@ -1595,43 +1801,71 @@ compileArrayCall ctx ty dest name args = do
   argInstrs <- compileCallArgs ctx paramTys args
   pure (destAddr ++ argInstrs ++ [ICall sym (1 + sum (map slotCount paramTys)) 1, IPop])
 
--- 配列リテラルを要素ごとに書き込み先へ格納する。要素が配列なら、書き込み先をずらして compileArrayInto で書き込む。
+-- 配列リテラルを要素ごとに書き込み先へ格納する。要素が配列なら、書き込み先をずらして compileAggregateInto で書き込む。
 -- [e; N] は e を1回だけ評価して要素0へ格納し、残りの要素へはそれをコピーする（副作用は1回のみ）
-compileArrayLit :: Ctx -> Type -> ArrayDest -> Expr -> CompileM [Instr]
+compileArrayLit :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
 compileArrayLit ctx ty dest initExpr = do
-  (_, write) <- arrayDest ctx ty dest
+  (_, write) <- aggregateDest ctx ty dest
+  (elemTy, len) <- case ty of
+    TArray t n -> pure (t, n)
+    _ -> do
+      found <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) initExpr)
+      failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName found)
+  let structs = ctxStructs ctx
+      size = stackBytes structs elemTy
   case initExpr of
     ArrayLit es
-      | length es /= len -> lengthMismatch (length es)
-      | otherwise -> concat <$> zipWithM (writeElem write) [0 ..] es
+      | length es /= len -> lengthMismatch len (length es)
+      | otherwise -> concat <$> zipWithM (\i -> writeValue ctx dest (i * size) elemTy) [0 ..] es
     ArrayRepeat e kExpr -> do
       k <- lift (evalArrayLen (ctxEnv ctx) kExpr)
-      when (k /= len) $ lengthMismatch k
-      first <- writeElem write 0 e
-      pure (first ++ concat [write (i * size + o, t) (readFirst (o, t)) | i <- [1 .. len - 1], (o, t) <- leaves elemTy])
+      when (k /= len) $ lengthMismatch len k
+      first <- writeValue ctx dest 0 elemTy e
+      pure (first ++ concat [write (i * size + o, t) (readFirst (o, t)) | i <- [1 .. len - 1], (o, t) <- leaves structs elemTy])
     _ -> failC "array must be initialized with an array literal"
   where
-    (elemTy, len) = case ty of
-      TArray t n -> (t, n)
-      _ -> (ty, 0)
-    size = stackBytes elemTy
-    writeElem :: (Leaf -> [Instr] -> [Instr]) -> Int -> Expr -> CompileM [Instr]
-    writeElem write i e = case elemTy of
-      TArray _ _ -> compileArrayInto ctx elemTy (shiftDest (i * size) dest) e
-      _
-        -- 要素がスカラーなのに配列リテラルが書かれていれば、型の違いとして伝える
-        | isArrayLiteral e -> do
-            found <- lift (inferType (ctxSigs ctx) (ctxEnv ctx) e)
-            failC ("type mismatch: expected " ++ typeName elemTy ++ ", found " ++ typeName found)
-        | otherwise -> write (i * size, elemTy) <$> compileExprTyped ctx elemTy e
     -- 書き込み済みの要素0の末端の値を読む命令列
     readFirst = case dest of
       DestIndirect slot off -> \(o, t) -> loadLeafInd [Load W64 slot] (off + o, t)
       DestLocal off -> loadLeaf off
       _ -> const []
-    lengthMismatch :: Int -> CompileM a
-    lengthMismatch found =
+    lengthMismatch :: Int -> Int -> CompileM a
+    lengthMismatch len found =
       failC ("array length mismatch: expected " ++ show len ++ ", found " ++ show found)
+
+-- 構造体リテラルを、フィールドを書いた順に書き込み先へ格納する（docs/step053.md 0）
+compileStructLit :: Ctx -> Type -> AggregateDest -> String -> [(String, Expr)] -> CompileM [Instr]
+compileStructLit ctx ty dest name inits = do
+  def <- lift (lookupStruct (ctxDecls ctx) name)
+  when (ty /= TStruct name) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ name)
+  _ <- lift (foldM addInit Map.empty inits)
+  offsets <- lift (mapM (fieldOfType (ctxDecls ctx) (Just ty) . fst) inits)
+  case [f | (f, _, _) <- sdFields def, f `notElem` map fst inits] of
+    (f : _) -> failC ("missing field in " ++ name ++ ": " ++ f)
+    [] -> pure ()
+  concat <$> zipWithM (\(off, fieldTy) (_, e) -> writeValue ctx dest off fieldTy e) offsets inits
+  where
+    addInit seen (field, _)
+      | Map.member field seen = Left ("field specified more than once: " ++ field ++ " (" ++ name ++ ")")
+      | otherwise = Right (Map.insert field () seen)
+
+-- 配列の要素・構造体のフィールドの値 e（型 ty）を、書き込み先の先頭から off バイトの位置へ書き込む。
+-- 配列・構造体なら、書き込み先をずらして compileAggregateInto で書き込む
+writeValue :: Ctx -> AggregateDest -> Int -> Type -> Expr -> CompileM [Instr]
+writeValue ctx dest off ty e
+  | isAggregate ty = compileAggregateInto ctx ty (shiftDest off dest) e
+  -- スカラーの位置に配列リテラルが書かれていれば、型の違いとして伝える
+  | isArrayLiteral e = do
+      found <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
+      failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName found)
+  | otherwise = do
+      (_, write) <- aggregateDest ctx ty dest
+      write (off, ty) <$> compileExprTyped ctx ty e
+
+-- 配列・構造体のリテラルか
+isAggregateLiteral :: Expr -> Bool
+isAggregateLiteral (StructLit _ _) = True
+isAggregateLiteral e = isArrayLiteral e
 
 -- ブロックか if か（配列を返しうる with-block 式）
 isBlockOrIf :: Expr -> Bool
@@ -1651,11 +1885,11 @@ addOffset n = [Push n, IAdd W64]
 
 -- 配列のコピー先・書き込み先（ローカルの領域・static の配列変数・場所の式（*p・a[i]）・
 -- 配列を返す fn の戻り先スロットが指す先からのオフセット）
-data ArrayDest = DestLocal Int | DestStatic String | DestPlace Expr | DestIndirect Int Int
+data AggregateDest = DestLocal Int | DestStatic String | DestPlace Expr | DestIndirect Int Int
 
 -- 書き込み先を n バイト後ろへずらす（配列リテラルの要素の書き込み先）。
 -- リテラルを直接書き込む先は、名前から触れない領域（DestLocal・DestIndirect）に限られる
-shiftDest :: Int -> ArrayDest -> ArrayDest
+shiftDest :: Int -> AggregateDest -> AggregateDest
 shiftDest n (DestLocal off) = DestLocal (off + n)
 shiftDest n (DestIndirect slot off) = DestIndirect slot (off + n)
 shiftDest _ dest = dest
@@ -1673,6 +1907,8 @@ mayHaveEffects e = case e of
   AddrOf a -> mayHaveEffects a
   Cast a _ -> mayHaveEffects a
   Index a b -> any mayHaveEffects [a, b]
+  Field a _ -> mayHaveEffects a
+  StructLit _ inits -> any (mayHaveEffects . snd) inits
   Add a b -> any mayHaveEffects [a, b]
   Sub a b -> any mayHaveEffects [a, b]
   Mul a b -> any mayHaveEffects [a, b]
@@ -1695,32 +1931,32 @@ mayHaveEffects e = case e of
 
 -- 配列のコピー（let の初期化・配列全体への代入）。コピー元の型を検査し、右辺（コピー元）の準備、
 -- 左辺（コピー先）の準備の順に命令を並べ、末端の値ごとに読み出して書き込む命令列を展開する（docs/step046.md）。
--- コピー元の準備は arrayOperand が担い、代入の右辺の配列リテラルは一時領域へ格納してから写す
-compileArrayCopy :: Ctx -> Type -> ArrayDest -> Expr -> CompileM [Instr]
-compileArrayCopy ctx ty dest src = do
-  -- 配列リテラルは格納するとき（compileArrayLit）に、ブロック・if は末尾式ごとに（compileArrayInto）、
+-- コピー元の準備は aggregateOperand が担い、代入の右辺の配列リテラルは一時領域へ格納してから写す
+compileAggregateCopy :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
+compileAggregateCopy ctx ty dest src = do
+  -- 配列リテラルは格納するとき（compileArrayLit）に、ブロック・if は末尾式ごとに（compileAggregateInto）、
   -- コピー先の型で検査する（ブロックの中のリテラルを [i64; N] と推論しないため。docs/step048.md 1.3）
   unless (isArrayLiteral src || isBlockOrIf src) $ do
-    srcTy <- lift (inferMaybeType (ctxSigs ctx) (ctxEnv ctx) src)
+    srcTy <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) src)
     case srcTy of
       Just t | t == ty -> pure ()
       Just t -> failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName t)
       Nothing -> failC ("type mismatch: expected " ++ typeName ty ++ ", found integer literal")
   -- コピー先のアドレスの計算に副作用がありうれば、コピー元を書き換えうるので、先に一時領域へ写し終える（docs/step052.md 1.4）
   (setupSrc, readSrc, cursorSrc) <- case dest of
-    DestPlace place | mayHaveEffects place -> arrayTemp ctx ty src
-    _ -> arrayOperand ctx ty src
+    DestPlace place | mayHaveEffects place -> aggregateTemp ctx ty src
+    _ -> aggregateOperand ctx ty src
   -- コピー先の一時スロットは、コピー元の一時領域の下に取る
-  (setupDst, writeDst) <- arrayDest ctx {ctxCursor = cursorSrc} ty dest
-  pure (setupSrc ++ setupDst ++ concat [writeDst leaf (readSrc leaf) | leaf <- leaves ty])
+  (setupDst, writeDst) <- aggregateDest ctx {ctxCursor = cursorSrc} ty dest
+  pure (setupSrc ++ setupDst ++ concat [writeDst leaf (readSrc leaf) | leaf <- leaves (ctxStructs ctx) ty])
 
 -- 配列のコピー先の (準備の命令列, 末端の値（値を積む命令列）を書き込む命令列を作る関数) を返す。
 --   ローカルの配列変数 → 直接 Store
 --   static の配列変数  → 値を積んでから LoadGlobalAddr からのオフセットを積み、StoreInd
 --   *p・a[i]           → アドレスを1回だけ計算して一時スロットへ退避し、値を積んでからそこからのアドレスを積み、StoreInd
 --   戻り先スロット     → 値を積んでから、戻り先スロットのアドレスからのオフセットを積み、StoreInd
-arrayDest :: Ctx -> Type -> ArrayDest -> CompileM ([Instr], Leaf -> [Instr] -> [Instr])
-arrayDest ctx ty dest = case dest of
+aggregateDest :: Ctx -> Type -> AggregateDest -> CompileM ([Instr], Leaf -> [Instr] -> [Instr])
+aggregateDest ctx ty dest = case dest of
   DestLocal off -> pure ([], \(o, t) v -> v ++ [Store (storageWidth t) (off + o)])
   DestStatic sym -> pure ([], storeVia [LoadGlobalAddr sym] 0)
   DestPlace place -> do
@@ -1747,7 +1983,7 @@ indexAddr ctx base idx = do
           failC ("index out of bounds: the length is " ++ show len ++ " but the index is " ++ show (toU64 n))
     _ -> pure ()
   idxInstrs <- compileExprTyped ctx TUsize idx
-  let elemSize = stackBytes elemTy
+  let elemSize = stackBytes (ctxStructs ctx) elemTy
       check = case baseLen of
         StaticLen len -> IBoundsCheck len
         DynLen -> IBoundsCheckDyn
@@ -1760,7 +1996,7 @@ indexAddr ctx base idx = do
 -- 添字アクセスの基底の (要素型, 長さ, 先頭アドレス（スライスなら続けて長さ）を積む命令列) を返す。
 --   a      （配列のローカル変数）    → LoadAddr で変数自身のアドレス（static の配列なら LoadGlobalAddr）
 --   ( *p ) （p: &[T; N]）            → p の値がそのまま先頭アドレス
---   a[i]   （要素が配列）            → 要素のアドレス（docs/step052.md 1.3）
+--   a[i]・s.x（要素・フィールドが配列） → 要素・フィールドのアドレス（docs/step052.md 1.3）
 --   p      （&[T; N] 型の任意の式）  → 自動デリファレンス（式の値がそのまま先頭アドレス）
 --   s      （&[T] 型の任意の式）     → 式の値（先頭ポインタと長さの2スロット）
 arrayBase :: Ctx -> Expr -> CompileM (Type, BaseLen, [Instr])
@@ -1768,11 +2004,12 @@ arrayBase ctx (Var name)
   | Just (LLocal off, TArray elemTy len) <- lookupVar name (ctxEnv ctx) = pure (elemTy, StaticLen len, [LoadAddr off])
   | Just (LStatic sym, TArray elemTy len) <- lookupVar name (ctxEnv ctx) = pure (elemTy, StaticLen len, [LoadGlobalAddr sym])
 arrayBase ctx base = do
-  mty <- lift (inferMaybeType (ctxSigs ctx) (ctxEnv ctx) base)
+  mty <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) base)
   case (base, mty) of
     (Deref e, Just (TArray elemTy len)) -> do
       instrs <- compileExprTyped ctx (TPtr (TArray elemTy len)) e
       pure (elemTy, StaticLen len, instrs)
+    (Field _ _, Just (TArray elemTy len)) -> (elemTy,StaticLen len,) . snd <$> addressOf ctx base
     (Index _ _, Just (TArray elemTy len)) -> (elemTy,StaticLen len,) . snd <$> addressOf ctx base
     (_, Just ty@(TPtr (TArray elemTy len))) -> do
       instrs <- compileExprTyped ctx ty base
