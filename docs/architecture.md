@@ -42,7 +42,7 @@ type Body       = ([Stmt], Expr)                                        -- 文�
 -- Stmt の SExprWithBlock Expr は、with-block 式を ';' 無しで文の位置に置いたもの（値は () でなければならない）
 -- 型注釈は TypeExpr（SLet String TypeExpr Expr など）。繰り返し配列リテラルは ArrayRepeat Expr Expr（長さが定数式）
 -- キャストの型（Cast Expr Type）は整数型だけなので、解決済みの Type で持つ
-data StructDecl = StructDecl String [(String, TypeExpr)]                -- 構造体の定義：名前, フィールド
+data StructDecl = StructDecl Visibility String [(Visibility, String, TypeExpr)]  -- 構造体の定義：公開範囲, 名前, フィールド（公開範囲, 名前, 型）
 -- 構造体リテラルは StructLit String [(String, Expr)]、フィールドの参照は Field Expr String
 data GlobalDecl = GlobalDecl Visibility GlobalKind String TypeExpr Expr -- 公開範囲, const/static, 名前, 型, 初期値
 data GlobalKind = GConst | GStatic
@@ -64,9 +64,13 @@ type TypeExpr = TypeOf Expr                 -- ソース上の型（長さが定
 -- コンパイラ（src/Compiler.hs）
 data Loc     = LLocal Int | LStatic String | LConst Int   -- %rbp 相対オフセット / static のシンボル名 / const の値
 type Env     = [Map String (Loc, Type)]     -- 変数名 → (場所, 型)。スコープのスタック（先頭が最内側、末尾がグローバル）
-data StructDef = StructDef { sdFields :: [(String, Int, Type)], sdSize :: Int, sdAlign :: Int }  -- 構造体の配置：フィールドの (名前, オフセット, 型), 大きさ, アラインメント
-type Structs = Map String StructDef         -- 構造体名 → 配置
-data Decls   = Decls { dclSigs :: FnSigs, dclStructs :: Structs }  -- 型推論・コンパイルで参照する宣言の表
+data StructDef = StructDef { sdFields :: [(String, Int, Type)], sdSize :: Int, sdAlign :: Int, sdPrivate :: [String] }  -- 構造体の配置：フィールドの (名前, オフセット, 型), 大きさ, アラインメント, 使えない（ほかのソースの非公開の）フィールド
+type Structs = Map String StructDef         -- 構造体の名前（structKey）→ 配置
+type StructFields = Map String [(Visibility, String, Type)]  -- 配置を決める前の、型を解決済みのフィールド
+type StructNames  = Map String String       -- ソースに書かれた構造体名 → structKey の名前
+data StructScope  = StructScope { scNames :: StructNames, scPrivate :: [String] }  -- あるソースから見える構造体と、その中の自分の非公開の構造体
+data Decls   = Decls { dclSigs :: FnSigs, dclStructs :: Structs, dclStructNames :: StructNames }  -- 型推論・コンパイルで参照する宣言の表
+data Imports = Imports { impSigs :: FnSigs, impGlobals :: Globals, impStructNames :: StructNames, impStructFields :: StructFields }  -- ほかのソースから取り込む定義
 data Ctx     = Ctx { ctxDecls :: Decls, ctxEnv :: Env, ctxCursor :: Int, ctxLoop :: LoopCtx, ctxReturn :: ReturnCtx }  -- 文・式のコンパイルの文脈
 data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fsExtern :: Bool }  -- 仮引数の型, 戻り値型, 呼び出すシンボル名, extern "C" の宣言か
 type FnSigs  = Map String FnSig             -- fn 名 → シグネチャ
@@ -102,10 +106,14 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 
 ### 5.1 二パス構成
 
-1. `buildGlobals modName structDecls`：全 const/static と構造体の宣言から、`Globals`・構造体の表 `Structs`・static の初期値を作る（→ 5.9）。構造体の配置は const に（フィールドの配列の長さ）、static は構造体の配置に依存するので、const → 構造体 → static の順に評価する。初期値は元の名前で評価し、static の場所（`LStatic`）・初期値（`StaticData`）・アドレスの定数（`SAddr`）の名前を最後にシンボル名へ置き換える
-   構造体の表は `buildStructs` が作る。フィールドの型の配列の長さを同じソースの const で解決し、値として含む構造体を先に配置する深さ優先でオフセットを決める（配置中の構造体に戻ってきたら `recursive struct has infinite size`）
-2. `buildFnSigs modName structNames ownGlobals`：pub の fn・extern のシグネチャでの構造体の使用（`checkNoPubStruct`）はエラーにする。全 fn の宣言から `FnSigs` を作る。仮引数・戻り値の型の配列の長さは、同じソースのグローバル（1 の結果）で解決する（→ 5.10）。シンボル名は `mangle modName name`（main は `main` のまま。→ 6「シンボル名」）。重複定義・`main` の引数なし（`validateFnShapes`）と、`main` の戻り値のスライス・配列・構造体の禁止を検査する。本体は見ないので宣言順に依存しない。`extern "C"` の宣言（`progExterns`）も同じ表に入れる（`validateExterns`：fn・他の宣言との重複、`main` の禁止、型の制限。`fsSymbol` は宣言した名前そのまま、`fsExtern = True`）
-3. `compile modName importedSigs importedGlobals prog`：自ソースと import 先の fn シグネチャ（`main` を除く）・グローバルをマージし（fn・const・static は同じ名前空間で、同名はエラー）、各 fn の本体を `compileFnDecl` でコンパイルする。仮引数・戻り値の型は AST ではなく `FnSigs`（解決済み）から取る。結果の `CompiledModule` の fn の名前（`cmFns`）と、`.globl` にする pub の fn・static の名前（`cmPublic`）はシンボル名。名前解決・エラーメッセージには元の名前を使う
+0. 構造体の表を作る。構造体の配置は const に（フィールドの配列の長さ）、static は構造体の配置に依存するので、const → 構造体 → static の順に評価する
+   - `structScope`：ソースに書かれた構造体名から、解決済みの型で使う名前（`structKey`）への対応表を作る。コンパイル中のソースの構造体は `Point`、ほかのソースの構造体は `geom::Point` とし、別々のソースの同名の構造体を区別する。型の解決（`resolveKnownType`）と構造体リテラル（`structLitKey`）で引き、それより後は名前の一致で型を比べる
+   - `resolveStructFields`：1ソース分のフィールドの型を解決する。ほかのソースの配置は要らないので、import が循環していても1ソースずつ行える
+   - `layoutStructs owner`：すべてのソースの構造体をまとめて配置を決める。owner（表を使うソース）以外の構造体の非公開のフィールドを `sdPrivate` に入れ、`fieldOfType`・`structLitPlaces` が使用をエラーにする
+1. `buildGlobals modName scope structs`：全 const/static の宣言から、`Globals` と static の初期値を作る（→ 5.9）。const は `evalConsts` が評価する（0 でも使う）。初期値は元の名前で評価し、static の場所（`LStatic`）・初期値（`StaticData`）・アドレスの定数（`SAddr`）の名前を最後にシンボル名へ置き換える
+   `layoutStructs` は、値として含む構造体を先に配置する深さ優先でオフセットを決める（配置中の構造体に戻ってきたら `recursive struct has infinite size`）
+2. `buildFnSigs modName scope ownGlobals`：pub の fn・extern のシグネチャに非公開の構造体があればエラーにする（`checkPublicType`。pub static と、pub の構造体の pub のフィールドでも使う）。全 fn の宣言から `FnSigs` を作る。仮引数・戻り値の型の配列の長さは、同じソースのグローバル（1 の結果）で解決する（→ 5.10）。シンボル名は `mangle modName name`（main は `main` のまま。→ 6「シンボル名」）。重複定義・`main` の引数なし（`validateFnShapes`）と、`main` の戻り値のスライス・配列・構造体の禁止を検査する。本体は見ないので宣言順に依存しない。`extern "C"` の宣言（`progExterns`）も同じ表に入れる（`validateExterns`：fn・他の宣言との重複、`main` の禁止、型の制限。`fsSymbol` は宣言した名前そのまま、`fsExtern = True`）
+3. `compile modName imports prog`：0〜2 の後、自ソースと import 先の fn シグネチャ（`main` を除く）・グローバルをマージし（fn・const・static は同じ名前空間で、同名はエラー）、各 fn の本体を `compileFnDecl` でコンパイルする。仮引数・戻り値の型は AST ではなく `FnSigs`（解決済み）から取る。結果の `CompiledModule` の fn の名前（`cmFns`）と、`.globl` にする pub の fn・static の名前（`cmPublic`）はシンボル名。名前解決・エラーメッセージには元の名前を使う
 
 main の有無は `compile` では検査しない（main の無いソースもある。リンクする全ソースでちょうど1つあるかはドライバが検査する）。
 
@@ -202,7 +210,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 
 ### 5.9 const/static と定数式の評価
 
-- `buildGlobals` が型（const はスカラー、static はスカラー・ポインタ・構造体とその配列。構造体を含む型の pub static はエラー）と名前の重複を検査し、初期値を評価する
+- `buildGlobals` が型（const はスカラー、static はスカラー・ポインタ・構造体とその配列。非公開の構造体を含む型の pub static はエラー）と名前の重複を検査し、初期値を評価する
 - 定数式は `checkConstExpr` が AST で検査する（リテラル・変数参照・単項/二項演算・キャストのみ。static の参照は不可）
 - const は `evalConst` が依存する const を深さ優先で先に評価する（評価中の const に戻ってきたら循環エラー）。参照できるのは同じソースの const だけ
 - 評価は、評価済みの const だけを含む Env で `compileExprTyped` にかけて命令列にし、VM（`run`、→ 8）で実行する。型検査・ラップアラウンドは通常の式と同じになる。結果は型の正規形（i32 は符号拡張、u8・u32 はゼロ拡張）に揃える
@@ -223,7 +231,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 | fn の仮引数・戻り値（`buildFnSigs`）、extern 宣言（`validateExterns`） | 同じソースのグローバルだけ |
 | static の型と初期値の `[e; N]`（`buildGlobals`・`evalStatic`） | 同じソースの const と static だけ |
 
-- const の型は長さを含まないので、「const を評価する → シグネチャ・static の型を解決する」の順で循環なく決まる。`compile` とドライバの `importedSigs` は `buildGlobals` を `buildFnSigs` より先に呼ぶ
+- const の型は長さを含まないので、「const を評価する → シグネチャ・static の型を解決する」の順で循環なく決まる。`compile` とドライバの `importedDecls` は `buildGlobals` を `buildFnSigs` より先に呼ぶ
 
 ## 6. コード生成
 
@@ -253,7 +261,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 文字コード：`app/Main.hs` の `main` は、コマンドライン引数を読む前に `setUtf8Encoding` を呼び、GHC のロケール・ファイル名・C との受け渡し・標準出力・標準エラー出力の文字コードを `UTF-8//ROUNDTRIP` にする。テストの `main` も同じ関数を呼ぶ
 - ソースの読み込み（`loadModule`）：バイト列として読み（`Data.ByteString.readFile`）、`decodeSource` が UTF-8 として解読し（`decodeUtf8'`。誤りは `invalid UTF-8 in source file`）、先頭の BOM を取り除いてからパースし、`Module`（表示用のパス `modPath`・正規化したパス `modCanonical`・AST `modProgram`）を返す。`-p` はこれを `showPretty` で整形して書き出す（import の解決・型検査は行わない）
 - import の解決（`resolveImports`）：import を書いたソースのディレクトリからの相対パス。同一ファイルの判定は `canonicalizePath`
-- 1ソースのコンパイル（`compileIR`）：ソースのモジュール名（`moduleNameOf`）を求め、**直接** import したソースのシグネチャとグローバル（`buildGlobals` で const を評価したもの）のうち、pub の定義（`publicNames`）だけを集めて `compile` に渡す（`importedSigs`。import 先のシグネチャ・グローバルは import 先のモジュール名で作るので、呼ぶ側も定義した側と同じシンボル名を使う。評価はソース全体で行うので、pub の const が非公開の const を参照してもよい。import 先のシグネチャの配列の長さは import 先自身の const で解決する。import 先どうしの pub の同名もここで検査する）。結果は codegen の入力のレコード `CodegenInput`（`public` 公開シンボル・`statics` static の初期値・`fns` main 以外の fn・`mainPart` main）で、`genAsm` がアセンブリに、`showPretty` が `.sli` の中身（pretty-simple の `pShowNoColor` で整形したもの。`.slp` と共通）にする
+- 1ソースのコンパイル（`compileIR`）：ソースのモジュール名（`moduleNameOf`）を求め、**直接** import したソースのシグネチャとグローバル（`buildGlobals` で const を評価したもの）のうち、pub の定義（`publicNames`）だけを集めて `compile` に渡す（`importedDecls`。構造体だけは、import を再帰的にたどった先（`collectSources`）のすべてのソースのものを集める。直接 import していないソースの構造体も、pub の fn の戻り値やフィールドの型として現れるため。名前の対応表には直接 import した pub の構造体だけを入れる。import 先のシグネチャ・グローバルは import 先のモジュール名で作るので、呼ぶ側も定義した側と同じシンボル名を使う。評価はソース全体で行うので、pub の const が非公開の const を参照してもよい。import 先のシグネチャの配列の長さは import 先自身の const で解決する。import 先どうしの pub の同名もここで検査する）。結果は codegen の入力のレコード `CodegenInput`（`public` 公開シンボル・`statics` static の初期値・`fns` main 以外の fn・`mainPart` main）で、`genAsm` がアセンブリに、`showPretty` が `.sli` の中身（pretty-simple の `pShowNoColor` で整形したもの。`.slp` と共通）にする
 - リンクまでの一括処理：入力から import を再帰的にたどって全ソースを集め（`collectSources`、循環可）、main がちょうど1つであることを検査する（`checkLinkUnits`）。fn・static のシンボル名はモジュール名（basename）を含み、basename の一意性は中間ファイル名の検査（`checkIntermediates`）が保証するので、シンボルの重複は検査しない
 - 中間ファイル：`OUTDIR/basename.s` / `.o`、一括処理のソースでは `OUTDIR/basename.slp`・`.sli` も（`.slp` は `collectSources` で読み込んだ `Module` を `toParsed` で書き出し、`.sli` は `toAsm` の引数で作るかを決める。`-c` ではどちらも作らない）。名前の衝突を事前に検査し（`checkIntermediates`）、`-d` が無ければ成功・失敗を問わず `finally` で削除する
 - gcc：`gcc -c X.s -g -o X.o`（アセンブル）、`gcc OBJS... -o OUTPUT`（リンク）を `readProcessWithExitCode` で呼ぶ

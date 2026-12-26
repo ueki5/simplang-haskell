@@ -1,7 +1,7 @@
 module Main where
 
 import CodeGen (codegen)
-import Compiler (CompiledModule (..), FnSig (..), Instr (..), Loc (..), StaticData, StaticInit (..), StaticItem (..), compile, mangle, moduleName, run)
+import Compiler (CompiledModule (..), FnSig (..), Imports (..), Instr (..), Loc (..), StaticData, StaticInit (..), StaticItem (..), compile, mangle, moduleName, noImports, run)
 import Control.Exception (bracket)
 import Control.Monad (when)
 import Data.ByteString qualified as BS
@@ -2004,7 +2004,7 @@ main = (setUtf8Encoding >>) . hspec $ do
 
   describe "import したfnの呼び出し（compile）" $ do
     let importedSigs = Map.fromList [("add", FnSig [TyInt Signed W64, TyInt Signed W64] (TyInt Signed W64) "_SL4util3add" False)]
-        compileWith sigs src = tokenize src >>= parse >>= compile testModule sigs Map.empty
+        compileWith sigs src = tokenize src >>= parse >>= compile testModule noImports {impSigs = sigs}
     it "importしたfnを呼び出せる" $
       fmap fst . cmMain <$> compileWith importedSigs "fn main() -> i64 { add(1, 2) }"
         `shouldBe` Right (Just (TyInt Signed W64))
@@ -2290,7 +2290,7 @@ main = (setUtf8Encoding >>) . hspec $ do
 
   describe "定数・static（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
-        compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule Map.empty Map.empty)
+        compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)
     it "constの参照は値のPushになる" $
       compileSource "const N: i64 = 3;\nfn main() -> i64 { N }" `shouldBe` Right ([], TyInt Signed W64, [Push 3, Label ".Lfn_end0"])
     it "constは定数式をコンパイル時に評価する" $
@@ -2328,12 +2328,12 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileStatics "const N: i32 = 2;\nstatic A: [i32; 3] = [1, -N, 3];\nstatic B: u32 = 4294967295;\nstatic C: bool = true;\nstatic D: [i64; 3] = [7; 3];"
         `shouldBe` Right [flat (sym "A") W32 (map SInt [1, -2, 3]), flat (sym "B") W32 ([SInt 4294967295]), flat (sym "C") W32 ([SInt 1]), flat (sym "D") W64 (map SInt [7, 7, 7])]
     it "importしたconst/staticを参照できる" $
-      (tokenize "fn main() -> i64 { N + X }" >>= parse >>= compile testModule Map.empty (Map.fromList [("N", (LConst 4, TyInt Signed W64)), ("X", (LStatic "X", TyInt Signed W64))]))
+      (tokenize "fn main() -> i64 { N + X }" >>= parse >>= compile testModule noImports {impGlobals = Map.fromList [("N", (LConst 4, TyInt Signed W64)), ("X", (LStatic "X", TyInt Signed W64))]})
         `shouldBe` Right (CompiledModule [] [] (Just (TyInt Signed W64, [Push 4, LoadGlobal W64 "X", IAdd W64, Label ".Lfn_end0"])) [])
 
   describe "定数・static（意味論エラー）" $ do
     let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
-        withImported globals src = fmap (const ()) (tokenize src >>= parse >>= compile testModule Map.empty (Map.fromList globals))
+        withImported globals src = fmap (const ()) (tokenize src >>= parse >>= compile testModule noImports {impGlobals = Map.fromList globals})
     it "constへの代入はエラー" $
       compileSource "const N: i64 = 1;\nfn main() { N = 2; }" `shouldBe` Left "cannot assign to constant: N"
     it "&constはエラー" $
@@ -2468,7 +2468,7 @@ main = (setUtf8Encoding >>) . hspec $ do
         readProcess (dir </> "prog") [] "" `shouldReturn` "3\n"
 
   describe "ポインタ型のstatic（compile）" $ do
-    let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule Map.empty Map.empty)
+    let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)
         compileSource src = tokenize src >>= parse >>= compileMain
     it "&staticとstaticの配列の&T[i]をアドレスの定数にする" $
       compileStatics "static C: i64 = 0;\nstatic T: [i64; 4] = [1, 2, 3, 4];\nstatic P: &i64 = &C;\nstatic Q: &[i64; 4] = &T;\nstatic R: &i64 = &T[2];"
@@ -2586,11 +2586,11 @@ main = (setUtf8Encoding >>) . hspec $ do
       (tokenize "pub static X: i64 = 2;" >>= parse)
         `shouldBe` Right (Program [] [GlobalDecl Public GStatic "X" (TyInt Signed W64) (Lit 2)] [] [] [])
     it "pubのあとにfn・const・static以外が続くとエラー" $
-      (tokenize "pub let x = 1;" >>= parse) `shouldBe` Left "expected 'fn', 'const' or 'static' after pub"
+      (tokenize "pub let x = 1;" >>= parse) `shouldBe` Left "expected 'fn', 'const', 'static' or 'struct' after pub"
     it "pub importはエラー" $
-      (tokenize "pub import \"a.sl\";\nfn main() {}" >>= parse) `shouldBe` Left "expected 'fn', 'const' or 'static' after pub"
+      (tokenize "pub import \"a.sl\";\nfn main() {}" >>= parse) `shouldBe` Left "expected 'fn', 'const', 'static' or 'struct' after pub"
     it "末尾のpubはエラー" $
-      (tokenize "fn main() {}\npub" >>= parse) `shouldBe` Left "expected 'fn', 'const' or 'static' after pub"
+      (tokenize "fn main() {}\npub" >>= parse) `shouldBe` Left "expected 'fn', 'const', 'static' or 'struct' after pub"
 
   describe "pub（codegen）" $ do
     it "公開するfnにだけ.globlを付ける" $ do
@@ -2692,7 +2692,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       moduleName "" `shouldBe` Left "invalid module name:  (file name must consist of letters, digits, '_' and '-')"
 
   describe "名前マングリング（compile）" $ do
-    let compileAs modName src = tokenize src >>= parse >>= compile modName Map.empty Map.empty
+    let compileAs modName src = tokenize src >>= parse >>= compile modName noImports
         libSrc = "pub static X: i64 = 1;\nstatic P: &i64 = &X;\npub fn f() -> i64 { X }\nfn g() -> i64 { f() }\npub fn main() -> i64 { g() }"
     it "fn・staticの公開シンボルはモジュール名でマングリングし、mainは含めない" $
       cmPublic <$> compileAs "util" libSrc `shouldBe` Right ["_SL4util1f", "_SL4util1X"]
@@ -2707,7 +2707,7 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "mainはマングリングしない" $
       fmap fst . cmMain <$> compileAs "util" libSrc `shouldBe` Right (Just (TyInt Signed W64))
     it "importしたfnはシグネチャのシンボル名で呼び出す" $
-      (\m -> fmap snd (cmMain m)) <$> (tokenize "fn main() -> i64 { add(1) }" >>= parse >>= compile "main" (Map.fromList [("add", FnSig [TyInt Signed W64] (TyInt Signed W64) "_SL4util3add" False)]) Map.empty)
+      (\m -> fmap snd (cmMain m)) <$> (tokenize "fn main() -> i64 { add(1) }" >>= parse >>= compile "main" noImports {impSigs = Map.fromList [("add", FnSig [TyInt Signed W64] (TyInt Signed W64) "_SL4util3add" False)]})
         `shouldBe` Right (Just [Push 1, ICall "_SL4util3add" 1 1, Label ".Lfn_end0"])
     it "エラーメッセージには元の名前を使う" $
       compileAs "util" "fn f(x: i64) -> i64 { x }\nfn main() -> i64 { f() }" `shouldBe` Left "wrong number of arguments for f: expected 1, found 0"
@@ -2792,7 +2792,7 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "simplangのfnの呼び出しには正規化を付けない" $
       mainInstrs "fn g() -> i32 { 1i32 }\nfn main() -> i32 { g() }" `shouldBe` Right [ICall (sym "g") 0 1, Label ".Lfn_end1"]
     it "externの宣言はcmFns・cmPublicに入らない" $
-      (\m -> (cmFns m, cmPublic m)) <$> (tokenize "extern \"C\" { pub fn labs(x: i64) -> i64; }" >>= parse >>= compile testModule Map.empty Map.empty)
+      (\m -> (cmFns m, cmPublic m)) <$> (tokenize "extern \"C\" { pub fn labs(x: i64) -> i64; }" >>= parse >>= compile testModule noImports)
         `shouldBe` Right ([], [])
 
   describe "C の関数の呼び出し（意味論エラー）" $ do
@@ -2808,7 +2808,7 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "ポインタ・bool・usizeは使える" $
       compileSource "extern \"C\" { fn f(p: &i64, b: bool, n: usize, q: &[i32; 3]) -> &u32; }\nfn main() {}" `shouldBe` Right ()
     it "mainは宣言できない" $
-      fmap (const ()) (tokenize "extern \"C\" { fn main() -> i32; }" >>= parse >>= compile testModule Map.empty Map.empty)
+      fmap (const ()) (tokenize "extern \"C\" { fn main() -> i32; }" >>= parse >>= compile testModule noImports)
         `shouldBe` Left "cannot declare main in extern block"
     it "fnと同名の宣言はエラー" $
       compileSource "extern \"C\" { fn f(); }\nfn f() {}\nfn main() {}" `shouldBe` Left "function already declared: f"
@@ -3396,7 +3396,7 @@ main = (setUtf8Encoding >>) . hspec $ do
 
   describe "配列の長さの const（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
-        compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule Map.empty Map.empty)
+        compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)
     it "constの長さは同じ値のリテラルの長さと同じ命令列になる" $
       compileSource "const N: usize = 3;\nfn main() -> i64 {\nlet a: [i64; N] = [7; N];\na[1] + a.len() as i64\n}"
         `shouldBe` compileSource "fn main() -> i64 {\nlet a: [i64; 3] = [7; 3];\na[1] + a.len() as i64\n}"
@@ -3594,7 +3594,7 @@ main = (setUtf8Encoding >>) . hspec $ do
 
   describe "u8（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
-        compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule Map.empty Map.empty)
+        compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)
         u8 = TyInt Unsigned W8
     it "u8の加算は32bitで計算し、IZext8で8bitに揃える" $
       compileSource "fn main() -> u8 {\n1u8 + 2u8\n}"
@@ -4526,8 +4526,14 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "定義（末尾の , は任意）" $ do
       fmap progStructs (parseSource "struct P { x: i64, q: &P, a: [Q; 2], }\nstruct Q { b: u8 }")
         `shouldBe` Right
-          [ StructDecl "P" [("x", TyInt Signed W64), ("q", TPtr (TStruct "P")), ("a", TArray (TStruct "Q") (Lit 2))],
-            StructDecl "Q" [("b", TyInt Unsigned W8)]
+          [ StructDecl Private "P" [(Private, "x", TyInt Signed W64), (Private, "q", TPtr (TStruct "P")), (Private, "a", TArray (TStruct "Q") (Lit 2))],
+            StructDecl Private "Q" [(Private, "b", TyInt Unsigned W8)]
+          ]
+    it "構造体とフィールドの公開範囲" $
+      fmap progStructs (parseSource "pub struct P { pub x: i64, y: u8 }\nstruct Q { pub z: i64 }")
+        `shouldBe` Right
+          [ StructDecl Public "P" [(Public, "x", TyInt Signed W64), (Private, "y", TyInt Unsigned W8)],
+            StructDecl Private "Q" [(Public, "z", TyInt Signed W64)]
           ]
     it "リテラル（省略記法 { x } は { x: x }）" $
       parseBody "fn main() {\nlet p = Point { x: 1, y, };\n}"
@@ -4551,7 +4557,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       parseSource "struct i64 { x: u8 }" `shouldBe` Left "cannot redefine built-in type: i64"
       parseSource "struct str { x: u8 }" `shouldBe` Left "cannot redefine built-in type: str"
       parseSource "struct P { x }" `shouldBe` Left "expected ':' and type after field name: x"
-      parseSource "pub struct P { x: i64 }" `shouldBe` Left "pub struct is not supported"
+      parseSource "struct P { pub pub x: i64 }" `shouldSatisfy` isLeft
 
   describe "構造体（compile）" $ do
     let mainInstrs src = (\(_, _, is) -> is) <$> (tokenize src >>= parse >>= compileMain)
@@ -4610,8 +4616,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       inMain "&p == &p;" `shouldBe` Right ()
     it "const・pubとexternのシグネチャ" $ do
       compileSource "struct Point { x: i64, y: i64 }\nconst C: Point = 0;\nfn main() {}" `shouldBe` Left "invalid type for constant: C"
-      compileSource "struct Point { x: i64, y: i64 }\npub fn f(p: &Point) {}\nfn main() {}" `shouldBe` Left "struct type is not allowed in pub function signature: Point (f)"
-      compileSource "struct Point { x: i64, y: i64 }\nextern \"C\" { pub fn f(p: &Point); }\nfn main() {}" `shouldBe` Left "struct type is not allowed in pub function signature: Point (f)"
+      compileSource "struct Point { x: i64, y: i64 }\npub fn f(p: &Point) {}\nfn main() {}" `shouldBe` Left "private struct in public interface: Point (f)"
+      compileSource "struct Point { x: i64, y: i64 }\nextern \"C\" { pub fn f(p: &Point); }\nfn main() {}" `shouldBe` Left "private struct in public interface: Point (f)"
       compileSource "struct Point { x: i64, y: i64 }\nextern \"C\" { fn f(p: Point); }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: Point (f)"
     it "ローカルの構造体のフィールドを指すポインタを返す" $ do
       compileSource "struct Point { x: i64, y: i64 }\nfn f() -> &i64 { let p = Point { x: 1, y: 2 }; &p.x }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: p"
@@ -4683,8 +4689,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "fn main() -> Point { g() }" `shouldBe` Left "invalid return type for main: Point"
       compileSource "fn main() -> [Point; 2] { [g(), g()] }" `shouldBe` Left "invalid return type for main: [Point; 2]"
     it "pub・externのシグネチャには書けない" $ do
-      compileSource "pub fn h(p: Point) {}\nfn main() {}" `shouldBe` Left "struct type is not allowed in pub function signature: Point (h)"
-      compileSource "pub fn h() -> [Point; 2] { [g(), g()] }\nfn main() {}" `shouldBe` Left "struct type is not allowed in pub function signature: Point (h)"
+      compileSource "pub fn h(p: Point) {}\nfn main() {}" `shouldBe` Left "private struct in public interface: Point (h)"
+      compileSource "pub fn h() -> [Point; 2] { [g(), g()] }\nfn main() {}" `shouldBe` Left "private struct in public interface: Point (h)"
       compileSource "extern \"C\" { fn h() -> Point; }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: Point (h)"
     it "戻り値への直接のフィールドの参照・比較" $ do
       compileSource "fn main() { g().x; }" `shouldBe` Left "cannot access field of a temporary struct value: x"
@@ -4715,7 +4721,7 @@ main = (setUtf8Encoding >>) . hspec $ do
         `shouldReturn` "24171"
 
   describe "構造体の static（compile・codegen）" $ do
-    let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule Map.empty Map.empty)
+    let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)
         padded = [SVal W8 (SInt 1), SPad 7, SVal W64 (SInt 2), SVal W8 (SInt 3), SPad 3, SVal W32 (SInt (-4)), SVal W32 (SInt 1), SPad 4]
     it "オフセットの順に並べ、フィールドの間と末尾をパディングで埋める" $ do
       compileStatics "struct M { a: u8, b: i64, c: u8, d: i32, e: bool }\nstatic S: M = M { d: -4, a: 1, e: true, b: 2, c: 3 };\nfn main() {}"
@@ -4755,8 +4761,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "static S: &i64 = &G.x;" `shouldBe` Left "no field named x for type i64"
       compileSource "static T: Point = Point { x: 1, y: 2 };\nstatic P: &Point = &T;\nstatic S: &i64 = &P.x;" `shouldBe` notConst
     it "pub static・const・ローカルを指すポインタの代入" $ do
-      compileSource "pub static S: Point = Point { x: 1, y: 2 };" `shouldBe` Left "struct type is not allowed in pub static: Point (S)"
-      compileSource "static T: Point = Point { x: 1, y: 2 };\npub static S: [&Point; 1] = [&T];" `shouldBe` Left "struct type is not allowed in pub static: Point (S)"
+      compileSource "pub static S: Point = Point { x: 1, y: 2 };" `shouldBe` Left "private struct in public interface: Point (S)"
+      compileSource "static T: Point = Point { x: 1, y: 2 };\npub static S: [&Point; 1] = [&T];" `shouldBe` Left "private struct in public interface: Point (S)"
       compileSource "const S: Point = Point { x: 1, y: 2 };" `shouldBe` Left "invalid type for constant: S"
       compileSource "static S: R = R { p: &G };\nfn f() { let x = 1; S.p = &x; }" `shouldBe` Left "cannot store reference to local variable in static: S"
 
@@ -4781,6 +4787,105 @@ main = (setUtf8Encoding >>) . hspec $ do
       $ \dir -> do
         build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
         readProcess (dir </> "prog") [] "" `shouldReturn` "24\n"
+
+  describe "公開する定義の型（意味論エラー）" $ do
+    let compileSource body = fmap (const ()) (tokenize ("struct S { v: i64 }\n" ++ body ++ "\nfn main() {}") >>= parse >>= compileMain)
+        private place = Left ("private struct in public interface: S (" ++ place ++ ")")
+    it "非公開の構造体は、pubの構造体のpubのフィールドに書けない" $ do
+      compileSource "pub struct P { pub s: S }" `shouldBe` private "P.s"
+      compileSource "pub struct P { pub s: &[S; 2] }" `shouldBe` private "P.s"
+      compileSource "pub struct P { s: S, pub v: i64 }" `shouldBe` Right ()
+      compileSource "struct P { pub s: S }" `shouldBe` Right ()
+    it "pubの構造体は、pubのfn・extern・staticの型に書ける" $ do
+      compileSource "pub struct P { v: i64 }\npub fn f(p: P, q: &P) -> [P; 2] { [p, *q] }" `shouldBe` Right ()
+      compileSource "pub struct P { v: i64 }\npub static X: P = P { v: 1 };\npub static Y: &P = &X;" `shouldBe` Right ()
+      compileSource "pub struct P { v: i64 }\nextern \"C\" { pub fn g(p: &P); }" `shouldBe` Right ()
+
+  describe "ソースをまたぐ構造体（Driver）" $ do
+    let runs files expected = withSources files $ \dir -> do
+          build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+          readProcess (dir </> "prog") [] "" `shouldReturn` expected
+        failsWith files expected = withSources files $ \dir ->
+          build (BuildOpts [dir </> "main.sl"] (dir </> "main.o") ObjOnly Nothing) `shouldReturn` Left (expected dir)
+    it "リテラル・フィールド・static・値渡しと値返し（sample/samp056-0.sl）" $
+      runs
+        [("main.sl", "import \"lib/samp056lib.sl\";\n\nstruct Rect { min: Point, max: Point }\nstatic ORIGIN: Point = Point { x: 1, y: 2 };\n\nfn main() -> i64 {\n    let r = Rect { min: ORIGIN, max: add(ORIGIN, Point { x: 10, y: 20 }) };\n    let c = counter(5);\n    next(&c);\n    c.step = 7;\n    r.max.x * 100 + r.max.y + next(&c)\n}\n"), ("lib/samp056lib.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\n\npub fn add(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y } }\npub fn counter(step: i64) -> Counter { Counter { n: 0, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
+        "1134\n"
+    it "pub static・スライス・別のソースのconstで決まる長さとパディング" $
+      runs
+        [("main.sl", "import \"a.sl\";\nstruct Out { t: u8, p: In, u: u8 }\nfn main() -> i64 {\nPS[1] = In { t: 1, v: [5, 6] };\nlet o = Out { t: 9, p: PS[1], u: 7 };\nlet os = [o; 2];\nos[0].p.v[1] = 8;\nsum(&PS) * 100 + os[1].p.v[1] * 10 + os[0].u as i64\n}"), ("a.sl", "const N: usize = 2;\npub struct In { pub t: u8, pub v: [i64; N] }\npub static PS: [In; 2] = [In { t: 0, v: [1, 2] }; 2];\npub fn sum(s: &[In]) -> i64 { s[0].v[0] + s[1].v[0] }")]
+        "667\n"
+    it "直接importしていないソースの構造体の値を使え、同名の自分の構造体とは区別される" $
+      runs
+        [("main.sl", "import \"b.sl\";\nstruct Point { z: u8 }\nfn main() -> i64 {\nlet p = make();\nlet b = mkbox();\nlet q = Point { z: 3 };\np.x * 100 + b.p.y * 10 + q.z as i64\n}"), ("a.sl", "pub struct Point { pub x: i64, pub y: i64 }"), ("b.sl", "import \"a.sl\";\npub struct Box { pub p: Point, pub tag: u8 }\npub fn make() -> Point { Point { x: 1, y: 2 } }\npub fn mkbox() -> Box { Box { p: make(), tag: 4 } }")]
+        "123\n"
+    it "循環するimportで互いを指す構造体" $
+      runs
+        [("main.sl", "import \"a.sl\";\nimport \"b.sl\";\nstatic X: A = A { v: 1, b: &Y };\nstatic Y: B = B { v: 2, a: &X };\nfn main() -> i64 { X.b.a.b.v * 10 + f(&X) }"), ("a.sl", "import \"b.sl\";\npub struct A { pub v: i64, pub b: &B }\npub fn f(a: &A) -> i64 { g(a.b) }"), ("b.sl", "import \"a.sl\";\npub struct B { pub v: i64, pub a: &A }\npub fn g(b: &B) -> i64 { b.a.v }")]
+        "21\n"
+    it "非公開のフィールドは、定義したソースの外では使えない（コピーはできる）" $ do
+      failsWith
+        [("main.sl", "import \"geom.sl\";\nfn main() {\nlet c = counter(1);\nc.n;\n}"), ("geom.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\nstruct Secret { v: i64 }\npub fn counter(step: i64) -> Counter { let s = Secret { v: 0 }; Counter { n: s.v, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
+        (\dir -> (dir </> "main.sl") ++ ": field n of struct geom::Counter is private")
+      failsWith
+        [("main.sl", "import \"geom.sl\";\nfn main() {\nlet c = counter(1);\nc.n = 5;\n}"), ("geom.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\nstruct Secret { v: i64 }\npub fn counter(step: i64) -> Counter { let s = Secret { v: 0 }; Counter { n: s.v, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
+        (\dir -> (dir </> "main.sl") ++ ": field n of struct geom::Counter is private")
+      failsWith
+        [("main.sl", "import \"geom.sl\";\nfn main() {\nlet c = Counter { n: 0, step: 1 };\n}"), ("geom.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\nstruct Secret { v: i64 }\npub fn counter(step: i64) -> Counter { let s = Secret { v: 0 }; Counter { n: s.v, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
+        (\dir -> (dir </> "main.sl") ++ ": cannot construct geom::Counter: field n is private")
+      failsWith
+        [("main.sl", "import \"geom.sl\";\nfn main() {\nlet c = Counter { step: 1 };\n}"), ("geom.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\nstruct Secret { v: i64 }\npub fn counter(step: i64) -> Counter { let s = Secret { v: 0 }; Counter { n: s.v, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
+        (\dir -> (dir </> "main.sl") ++ ": cannot construct geom::Counter: field n is private")
+      failsWith
+        [("main.sl", "import \"geom.sl\";\nstatic C: Counter = Counter { n: 0, step: 1 };\nfn main() {\n\n}"), ("geom.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\nstruct Secret { v: i64 }\npub fn counter(step: i64) -> Counter { let s = Secret { v: 0 }; Counter { n: s.v, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
+        (\dir -> (dir </> "main.sl") ++ ": cannot construct geom::Counter: field n is private")
+      runs
+        [("main.sl", "import \"geom.sl\";\nfn main() -> i64 { let c = counter(2); next(&c); let d = c; next(&c); let e = [d, c]; next(&e[0]) * 10 + next(&e[1]) }"), ("geom.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\nstruct Secret { v: i64 }\npub fn counter(step: i64) -> Counter { let s = Secret { v: 0 }; Counter { n: s.v, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
+        "46\n"
+    it "import先のstaticの初期値の公開範囲は、import先のソースから見て判定する" $ do
+      runs
+        [("main.sl", "import \"b.sl\";\nfn main() -> i64 { get() * 10 + X.w }"), ("b.sl", "pub struct P { v: i64, pub w: i64 }\npub static X: P = P { v: 1, w: 2 };\npub fn get() -> i64 { X.v }")]
+        "12\n"
+      failsWith
+        [("main.sl", "import \"b.sl\";\nfn main() { X.w; }"), ("a.sl", "pub struct P { v: i64, pub w: i64 }"), ("b.sl", "import \"a.sl\";\npub static X: P = P { v: 1, w: 2 };")]
+        (\dir -> (dir </> "b.sl") ++ ": cannot construct a::P: field v is private")
+    it "見えない名前・別の構造体との取り違え" $ do
+      failsWith
+        [("main.sl", "import \"geom.sl\";\nfn main() {\nlet s: &Secret = 0;\n}"), ("geom.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\nstruct Secret { v: i64 }\npub fn counter(step: i64) -> Counter { let s = Secret { v: 0 }; Counter { n: s.v, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
+        (\dir -> (dir </> "main.sl") ++ ": unsupported type: Secret")
+      failsWith
+        [("main.sl", "import \"geom.sl\";\nfn main() {\nSecret { v: 1 };\n}"), ("geom.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\nstruct Secret { v: i64 }\npub fn counter(step: i64) -> Counter { let s = Secret { v: 0 }; Counter { n: s.v, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
+        (\dir -> (dir </> "main.sl") ++ ": undeclared struct: Secret")
+      failsWith
+        [("main.sl", "import \"b.sl\";\nfn main() { let p: Point = make(); }"), ("a.sl", "pub struct Point { pub x: i64, pub y: i64 }"), ("b.sl", "import \"a.sl\";\npub struct Box { pub p: Point, pub tag: u8 }\npub fn make() -> Point { Point { x: 1, y: 2 } }\npub fn mkbox() -> Box { Box { p: make(), tag: 4 } }")]
+        (\dir -> (dir </> "main.sl") ++ ": unsupported type: Point")
+      failsWith
+        [("main.sl", "import \"b.sl\";\nstruct Point { x: i64, y: i64 }\nfn main() { let p: Point = make(); }"), ("a.sl", "pub struct Point { pub x: i64, pub y: i64 }"), ("b.sl", "import \"a.sl\";\npub struct Box { pub p: Point, pub tag: u8 }\npub fn make() -> Point { Point { x: 1, y: 2 } }\npub fn mkbox() -> Box { Box { p: make(), tag: 4 } }")]
+        (\dir -> (dir </> "main.sl") ++ ": type mismatch: expected Point, found a::Point")
+    it "名前の衝突" $ do
+      failsWith
+        [("main.sl", "import \"geom.sl\";\nstruct Point { z: u8 }\nfn main() {\n\n}"), ("geom.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\nstruct Secret { v: i64 }\npub fn counter(step: i64) -> Counter { let s = Secret { v: 0 }; Counter { n: s.v, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
+        (\dir -> (dir </> "main.sl") ++ ": struct already declared in imported file: Point")
+      failsWith
+        [("main.sl", "import \"a.sl\";\nimport \"geom.sl\";\nfn main() {}"), ("a.sl", "pub struct Point { pub x: i64, pub y: i64 }"), ("geom.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\nstruct Secret { v: i64 }\npub fn counter(step: i64) -> Counter { let s = Secret { v: 0 }; Counter { n: s.v, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
+        (\dir -> (dir </> "main.sl") ++ ": struct Point is defined in both " ++ (dir </> "a.sl") ++ " and " ++ (dir </> "geom.sl"))
+      failsWith
+        [("main.sl", "import \"x/a.sl\";\nimport \"y/a.sl\";\nfn main() {}"), ("x/a.sl", "struct P { v: i64 }"), ("y/a.sl", "struct P { v: u8 }")]
+        (\dir -> (dir </> "main.sl") ++ ": struct a::P is defined in both " ++ (dir </> "x/a.sl") ++ " and " ++ (dir </> "y/a.sl"))
+    it "ソースをまたいで自分自身を値として含む型" $
+      failsWith
+        [("main.sl", "import \"a.sl\";\nfn main() {}"), ("a.sl", "import \"b.sl\";\npub struct A { pub b: B }"), ("b.sl", "import \"a.sl\";\npub struct B { pub a: A }")]
+        (\dir -> (dir </> "main.sl") ++ ": recursive struct has infinite size: a::A")
+    it "-cでも、直接importしていないソースまで読む" $
+      failsWith
+        [("main.sl", "import \"a.sl\";\nfn main() {}"), ("a.sl", "import \"b.sl\";"), ("b.sl", "struct E {}")]
+        (\dir -> (dir </> "b.sl") ++ ": empty struct is not supported: E")
+    it "-cで別々にコンパイルした.oをリンクできる" $
+      withSources [("main.sl", "import \"b.sl\";\nfn main() -> i64 { let b = mkbox(); b.p.x + b.p.y + b.tag as i64 }"), ("a.sl", "pub struct Point { pub x: i64, pub y: i64 }"), ("b.sl", "import \"a.sl\";\npub struct Box { pub p: Point, pub tag: u8 }\npub fn make() -> Point { Point { x: 1, y: 2 } }\npub fn mkbox() -> Box { Box { p: make(), tag: 4 } }")] $ \dir -> do
+        let obj name = build (BuildOpts [dir </> name ++ ".sl"] (dir </> name ++ ".o") ObjOnly Nothing)
+        mapM obj ["main", "a", "b"] `shouldReturn` replicate 3 (Right ())
+        build (BuildOpts [dir </> name ++ ".o" | name <- ["main", "a", "b"]] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "7\n"
 
   describe "構造体（Driver）" $ do
     it "構造体は定義したソースの中だけで使え、同名の構造体があってもよい"
@@ -4809,7 +4914,7 @@ sym = mangle testModule
 compileMain :: Program -> Either String ([(String, Type, [Instr])], Type, [Instr])
 compileMain prog = do
   when (null [() | FnDecl _ "main" _ _ _ <- progFns prog]) $ Left "missing function: main"
-  m <- compile testModule Map.empty Map.empty prog
+  m <- compile testModule noImports prog
   case cmMain m of
     Just (mainType, mainInstrs) -> Right (cmFns m, mainType, mainInstrs)
     Nothing -> Left "missing function: main"
@@ -4848,7 +4953,7 @@ buildAndRun runBinary src =
   withSystemTempDirectory "hs006" $ \tmpDir -> do
     let asmPath = tmpDir </> "out.s"
         binPath = tmpDir </> "out"
-    case tokenize src >>= parse >>= compile testModule Map.empty Map.empty of
+    case tokenize src >>= parse >>= compile testModule noImports of
       Left err -> error ("compile failed: " ++ err)
       Right m -> do
         writeFile asmPath (codegen (cmPublic m) (cmStatics m) (cmFns m) (cmMain m))

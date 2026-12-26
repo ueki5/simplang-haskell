@@ -1,7 +1,7 @@
 module Driver (Mode (..), BuildOpts (..), CodegenInput (..), Module (..), build, setUtf8Encoding) where
 
 import CodeGen (codegen)
-import Compiler (CompiledModule (..), FnSigs, Globals, Instr, StaticData, buildFnSigs, buildGlobals, compile, moduleName, publicNames)
+import Compiler (CompiledModule (..), Imports (..), Instr, StaticData, StructScope, buildFnSigs, buildGlobals, compile, layoutStructs, moduleName, publicNames, resolveStructFields, structKey, structScope)
 import Control.Exception (IOException, finally, try)
 import Control.Monad (foldM, forM, forM_, unless, when, (>=>))
 import Control.Monad.IO.Class (liftIO)
@@ -15,7 +15,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Lazy qualified as TL
 import GHC.IO.Encoding (setFileSystemEncoding, setForeignEncoding, setLocaleEncoding)
-import Parser (FnDecl (..), Program (..), StructDecl (..), Type, parse, tokenize)
+import Parser (FnDecl (..), Program (..), StructDecl (..), Type, Visibility (..), parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath (normalise, replaceExtension, takeBaseName, takeDirectory, takeExtension, (</>))
@@ -160,13 +160,14 @@ checkIntermediates units = do
       Just other | other /= src -> throwE ("intermediate file name conflict: " ++ other ++ " and " ++ src)
       _ -> pure (Map.insert c src seen)
 
--- 1ソースをコンパイルして codegen の入力を返す。直接 import したソースの pub の fn のシグネチャと const/static だけを取り込む
+-- 1ソースをコンパイルして codegen の入力を返す。取り込むのは、直接 import したソースの pub の定義と、
+-- import をたどった先の構造体（importedDecls）
 compileIR :: FilePath -> BuildM CodegenInput
 compileIR path = do
   m <- loadModule path
   modName <- inFile path (moduleNameOf m)
-  (sigs, globals) <- importedSigs m
-  cm <- inFile path (compile modName sigs globals (modProgram m))
+  imports <- importedDecls m
+  cm <- inFile path (compile modName imports (modProgram m))
   pure (CodegenInput (cmPublic cm) (cmStatics cm) (cmFns cm) (cmMain cm))
 
 -- codegen の入力からアセンブリを作る
@@ -221,26 +222,71 @@ resolveImports m =
     unless exists $ throwE (modPath m ++ ": imported file not found: " ++ imp)
     pure path
 
--- 直接 import したソースに定義された pub の fn のシグネチャ（mainを除く）と const/static を集める。
+-- 直接 import したソースに定義された pub の fn のシグネチャ（mainを除く）・const/static・構造体を集める。
 -- 非公開の定義は取り込まない（評価はソース全体で行う。pub の const が非公開の const を参照していてもよい）。
--- importしたソース同士で同名の pub の定義があればエラー（importの再帰的な取り込みは行わない）
-importedSigs :: Module -> BuildM (FnSigs, Globals)
-importedSigs m = do
-  paths <- resolveImports m
-  imported <- dedupeBy modCanonical <$> mapM loadModule paths
-  perFile <- forM imported $ \im -> do
+-- importしたソース同士で同名の pub の定義があればエラー。
+-- 構造体だけは、import を再帰的にたどった先のソースのものも集める。直接 import していないソースの構造体も、
+-- pub の fn の戻り値や構造体のフィールドの型として現れるため（docs/step056.md 1.4）
+importedDecls :: Module -> BuildM Imports
+importedDecls m = do
+  reachable <- collectSources [modPath m]
+  views <- mapM structView reachable
+  -- フィールドの型をソースごとに解決してから、すべての構造体をまとめて配置を決める（import は循環しうる）
+  resolved <- forM views $ \v ->
+    (,) v <$> inFile (viewPath v) (resolveStructFields (viewOwner v) (viewScope v) (progGlobals (viewProgram v)) (progStructs (viewProgram v)))
+  _ <- foldM addStructs Map.empty [(modPath m, viewPath v, Map.keys fields) | (v, fields) <- resolved]
+  direct <- directImports m
+  let isDirect v = modCanonical (viewModule v) `elem` map modCanonical direct
+  perFile <- forM (filter isDirect views) $ \v -> do
+    let im = viewModule v
     -- 呼び出し・参照のシンボル名は、import 先のモジュール名でマングリングしたもの
     modName <- inFile (modPath im) (moduleNameOf im)
-    let structNames = [name | StructDecl name _ <- progStructs (modProgram im)]
+    -- フィールドの公開範囲は import 先のソースから見て判定する（自分の構造体の非公開のフィールドは使える）
+    structs <- inFile (modPath m) (layoutStructs (viewOwner v) (Map.unions (map snd resolved)))
     -- シグネチャの配列の長さは import 先自身の const で解決するので、グローバルを先に作る
-    (globals, _, _) <- inFile (modPath im) (buildGlobals modName (progStructs (modProgram im)) (progGlobals (modProgram im)))
-    sigs <- inFile (modPath im) (buildFnSigs modName structNames globals (progFns (modProgram im)) (progExterns (modProgram im)))
+    (globals, _) <- inFile (modPath im) (buildGlobals modName (viewScope v) structs (progGlobals (modProgram im)))
+    sigs <- inFile (modPath im) (buildFnSigs modName (viewScope v) globals (progFns (modProgram im)) (progExterns (modProgram im)))
     let pubNames = Map.fromList [(name, ()) | name <- publicNames (modProgram im)]
     pure (modPath im, Map.delete "main" (Map.intersection sigs pubNames), Map.intersection globals pubNames)
   -- fn・const・static は同じ名前空間を共有するため、まとめて衝突を検査する
   _ <- foldM addNames Map.empty [(path, [(n, True) | n <- Map.keys sigs] ++ [(n, False) | n <- Map.keys globals]) | (path, sigs, globals) <- perFile]
-  pure (Map.unions [sigs | (_, sigs, _) <- perFile], Map.unions [globals | (_, _, globals) <- perFile])
+  names <- importedStructNames m
+  pure
+    Imports
+      { impSigs = Map.unions [sigs | (_, sigs, _) <- perFile],
+        impGlobals = Map.unions [globals | (_, _, globals) <- perFile],
+        impStructNames = names,
+        -- 自ソースの構造体は compile が解決する
+        impStructFields = Map.unions [fields | (v, fields) <- resolved, isJust (viewOwner v)]
+      }
   where
+    viewPath = modPath . viewModule
+    viewProgram = modProgram . viewModule
+    -- コンパイル中のソース（m）の構造体は名前のまま、ほかのソースの構造体はモジュール名を付けて区別する
+    ownerOf im
+      | modCanonical im == modCanonical m = pure Nothing
+      | otherwise = Just <$> inFile (modPath im) (moduleNameOf im)
+    structView im = do
+      owner <- ownerOf im
+      names <- importedStructNames im
+      scope <- inFile (modPath im) (structScope owner (progStructs (modProgram im)) names)
+      pure (StructView im owner scope)
+    -- im が直接 import したソースの pub の構造体
+    importedStructNames im = do
+      imported <- directImports im
+      entries <- forM imported $ \dep -> do
+        owner <- ownerOf dep
+        pure [(name, (modPath dep, structKey owner name)) | StructDecl Public name _ <- progStructs (modProgram dep)]
+      Map.map snd <$> foldM (addStructName im) Map.empty (concat entries)
+    addStructName im seen (name, entry@(path, _)) = case Map.lookup name seen of
+      Just (other, _) -> throwE (modPath im ++ ": struct " ++ definedInBoth False name other path)
+      Nothing -> pure (Map.insert name entry seen)
+    -- 別ディレクトリの同名のソース（-c でだけ起こる）は、モジュール名では構造体を区別できない
+    addStructs owners (root, path, keys) = foldM add owners keys
+      where
+        add acc key = case Map.lookup key acc of
+          Just other -> throwE (root ++ ": struct " ++ definedInBoth False key other path)
+          Nothing -> pure (Map.insert key path acc)
     addNames owners (path, names) =
       foldM
         ( \acc (name, isFn) -> case Map.lookup name acc of
@@ -249,6 +295,19 @@ importedSigs m = do
         )
         owners
         names
+
+-- 構造体を解決するときの、1つのソースの見え方
+data StructView = StructView
+  { viewModule :: Module,
+    -- 構造体の名前に付けるモジュール名（コンパイル中のソースなら Nothing）
+    viewOwner :: Maybe String,
+    -- そのソースから見える構造体
+    viewScope :: StructScope
+  }
+
+-- 直接 import したソース（同じファイルは1回だけ）
+directImports :: Module -> BuildM [Module]
+directImports m = resolveImports m >>= fmap (dedupeBy modCanonical) . mapM loadModule
 
 -- シンボル名のマングリングに使うモジュール名（ソースファイルの basename から求める）
 moduleNameOf :: Module -> Either String String

@@ -1,11 +1,11 @@
-module Compiler (Instr (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, run) where
+module Compiler (Instr (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, structScope, structKey, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, run) where
 
 import Control.Monad (foldM, unless, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State (StateT, evalStateT, get, put)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int32)
-import Data.List (sortOn)
+import Data.List (isInfixOf, isPrefixOf, sortOn)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (listToMaybe, mapMaybe, maybeToList)
@@ -172,15 +172,44 @@ storageWidth (TStruct name) = error ("storageWidth: struct has no single width: 
 data StructDef = StructDef
   { sdFields :: [(String, Int, Type)],
     sdSize :: Int,
-    sdAlign :: Int
+    sdAlign :: Int,
+    -- この表を使うソースから使えないフィールド（ほかのソースの構造体の、pub の無いフィールド）
+    sdPrivate :: [String]
   }
   deriving (Show, Eq)
 
--- 構造体の表（名前 -> 配置）。FnSigs と同じくコンパイル中は変わらない
+-- 構造体の表（structKey の名前 -> 配置）。FnSigs と同じくコンパイル中は変わらない
 type Structs = Map String StructDef
 
--- 型推論・コンパイルで参照する宣言の表（fn のシグネチャと構造体）
-data Decls = Decls {dclSigs :: FnSigs, dclStructs :: Structs}
+-- 配置を決める前の構造体の表（structKey の名前 -> 型を解決済みのフィールド）
+type StructFields = Map String [(Visibility, String, Type)]
+
+-- ソースに書かれた構造体名 -> 解決済みの型で使う名前（structKey）
+type StructNames = Map String String
+
+-- あるソースから見える構造体（自ソースの構造体と、直接 import した pub の構造体）
+data StructScope = StructScope
+  { scNames :: StructNames,
+    -- 自ソースの非公開の構造体（公開する定義の型には書けない）
+    scPrivate :: [String]
+  }
+
+-- 型推論・コンパイルで参照する宣言の表（fn のシグネチャ・構造体・構造体名の対応表）
+data Decls = Decls {dclSigs :: FnSigs, dclStructs :: Structs, dclStructNames :: StructNames}
+
+-- 解決済みの型で使う構造体の名前。コンパイル中のソースの構造体は名前のまま（Nothing）、ほかのソースの構造体は
+-- モジュール名を付けて `geom::Point` とし、別々のソースの同名の構造体を区別する（docs/step056.md 1.1）
+structKey :: Maybe String -> String -> String
+structKey owner name = maybe name (++ "::" ++ name) owner
+
+-- owner のソースから見える構造体の表を作る。imported は直接 import した pub の構造体の (名前, structKey の名前)
+structScope :: Maybe String -> [StructDecl] -> StructNames -> Either String StructScope
+structScope owner decls imported = do
+  let own = Map.fromList [(name, structKey owner name) | StructDecl _ name _ <- decls]
+  case Map.keys (Map.intersection own imported) of
+    (name : _) -> Left ("struct already declared in imported file: " ++ name)
+    [] -> Right ()
+  Right (StructScope (Map.union own imported) [name | StructDecl Private name _ <- decls])
 
 -- 変数がスタック上に占有するバイト数（配列は 要素数 × 要素の占有バイト数。構造体はパディングを含む）。
 -- 配列の要素の間隔にも使う
@@ -227,9 +256,18 @@ structNamesIn ty = case ty of
   TArray t _ -> structNamesIn t
   _ -> []
 
--- 型に現れる構造体名がすべて定義されているか検査する
-checkKnownTypes :: [String] -> TypeOf n -> Either String ()
-checkKnownTypes known ty = case filter (`notElem` known) (structNamesIn ty) of
+-- 型に現れる構造体名を置き換える
+renameStructs :: (String -> String) -> TypeOf n -> TypeOf n
+renameStructs f ty = case ty of
+  TStruct name -> TStruct (f name)
+  TPtr t -> TPtr (renameStructs f t)
+  TSlice t -> TSlice (renameStructs f t)
+  TArray t n -> TArray (renameStructs f t) n
+  _ -> ty
+
+-- ソース上の型に現れる構造体名がすべて見えているか検査する
+checkKnownTypes :: StructNames -> TypeOf n -> Either String ()
+checkKnownTypes known ty = case filter (`Map.notMember` known) (structNamesIn ty) of
   (name : _) -> Left ("unsupported type: " ++ name)
   [] -> Right ()
 
@@ -356,8 +394,22 @@ data CompiledModule = CompiledModule
   }
   deriving (Show, Eq)
 
+-- ほかのソースから取り込む定義
+data Imports = Imports
+  { -- 直接 import したソースの pub の fn・const/static・構造体（構造体は structKey の名前との対応）
+    impSigs :: FnSigs,
+    impGlobals :: Globals,
+    impStructNames :: StructNames,
+    -- import を再帰的にたどった先のすべての構造体。直接 import していないソースの構造体も、
+    -- pub の fn の戻り値や構造体のフィールドとして現れる（docs/step056.md 1.4）
+    impStructFields :: StructFields
+  }
+
+noImports :: Imports
+noImports = Imports Map.empty Map.empty Map.empty Map.empty
+
 -- 1ソース分の const/static・fn 定義から命令を抽出する（複数ソースからのビルドの単位）。
--- importedSigs/importedGlobals は import したソースに定義された pub の fn のシグネチャと const/static で、
+-- imports は import したソースに定義された pub の fn のシグネチャ・const/static・構造体で、
 -- 自ソースの定義と同様に参照できる（fn の本体や static の実体は別のオブジェクトファイルにあり、
 -- リンク時に解決される）。自ソースの定義と同名ならエラー。
 -- 各fnの本体は他の関数を一切参照しない独立スコープでコンパイルされ、
@@ -365,19 +417,22 @@ data CompiledModule = CompiledModule
 -- （同名ラベルの重複はアセンブル時に壊れるため）。
 -- mainは戻り値を表示して終了する特別な末尾（codegen側のepilogue）を持つため、他のfnとは分けて返す。
 -- main の有無はここでは検査しない（リンクする全ソースでちょうど1つあればよく、それはドライバが検査する）
-compile :: String -> FnSigs -> Globals -> Program -> Either String CompiledModule
-compile modName importedSigs0 importedGlobals prog = do
+compile :: String -> Imports -> Program -> Either String CompiledModule
+compile modName imports prog = do
   let fnDecls = progFns prog
   -- シグネチャの配列の長さに同じソースの const を使うため、グローバルを先に作る
-  let structNames = [name | StructDecl name _ <- progStructs prog]
-  (ownGlobals, structs, statics) <- buildGlobals modName (progStructs prog) (progGlobals prog)
-  ownSigs <- buildFnSigs modName structNames ownGlobals fnDecls (progExterns prog)
+  scope <- structScope Nothing (progStructs prog) (impStructNames imports)
+  ownFields <- resolveStructFields Nothing scope (progGlobals prog) (progStructs prog)
+  structs <- layoutStructs Nothing (Map.union ownFields (impStructFields imports))
+  (ownGlobals, statics) <- buildGlobals modName scope structs (progGlobals prog)
+  ownSigs <- buildFnSigs modName scope ownGlobals fnDecls (progExterns prog)
   -- fn・const・static は同じ名前空間を共有する
   case Map.keys (Map.intersection ownSigs ownGlobals) of
     (name : _) -> Left ("name already declared: " ++ name)
     [] -> Right ()
   -- import先の main は取り込まない（呼び出し不可であり、自ソースの main とも衝突させない）
-  let importedSigs = Map.delete "main" importedSigs0
+  let importedSigs = Map.delete "main" (impSigs imports)
+      importedGlobals = impGlobals imports
   case Map.keys (Map.intersection ownSigs importedSigs) of
     (name : _) -> Left ("function already declared in imported file: " ++ name)
     [] -> Right ()
@@ -386,7 +441,7 @@ compile modName importedSigs0 importedGlobals prog = do
   case Map.keys (Map.intersection ownNames importedNames) of
     (name : _) -> Left ("name already declared in imported file: " ++ name)
     [] -> Right ()
-  (fns, mainPart) <- evalStateT (compileProgram (Decls (Map.union ownSigs importedSigs) structs) (Map.union ownGlobals importedGlobals) fnDecls) 0
+  (fns, mainPart) <- evalStateT (compileProgram (Decls (Map.union ownSigs importedSigs) structs (scNames scope)) (Map.union ownGlobals importedGlobals) fnDecls) 0
   -- fn・static は、アセンブリ上はマングリングしたシンボル名で定義・公開する
   let symbol name = mangle modName name
       public =
@@ -394,41 +449,51 @@ compile modName importedSigs0 importedGlobals prog = do
           ++ [symbol name | GlobalDecl Public GStatic name _ _ <- progGlobals prog]
   Right (CompiledModule statics [(symbol name, retTy, instrs) | (name, retTy, instrs) <- fns] mainPart public)
 
--- 構造体の定義から表を作る。フィールドの配列の長さは、同じソースの const（globals）で解決する。
--- フィールドは宣言順に、C と同じ規則でアラインメントに揃えて並べる（docs/step053.md 1.2）
-buildStructs :: Globals -> [StructDecl] -> Either String Structs
-buildStructs globals structDecls = do
-  resolved <- foldM resolveDecl Map.empty structDecls
-  foldM (layout resolved []) Map.empty (Map.keys resolved)
+-- 1ソース分の構造体の、フィールドの型を解決する（配置は layoutStructs が決める）。
+-- 型の名前は scope（そのソースから見える構造体）で、配列の長さは同じソースの const（globalDecls）で解決する。
+-- ほかのソースの構造体の配置は要らないので、import が循環していても1ソースずつ行える（docs/step056.md 1.5）
+resolveStructFields :: Maybe String -> StructScope -> [GlobalDecl] -> [StructDecl] -> Either String StructFields
+resolveStructFields owner scope globalDecls structDecls = do
+  lenEnv <- lengthEnv globalDecls <$> evalConsts scope globalDecls
+  foldM (resolveDecl lenEnv) Map.empty structDecls
   where
-    known = [name | StructDecl name _ <- structDecls]
-    resolveDecl acc (StructDecl name fields) = do
-      when (Map.member name acc) $ Left ("struct already declared: " ++ name)
+    resolveDecl lenEnv acc (StructDecl vis name fields) = do
+      when (Map.member (structKey owner name) acc) $ Left ("struct already declared: " ++ name)
       _ <- foldM (addField name) Map.empty fields
-      tys <- mapM (resolveField name) fields
-      Right (Map.insert name tys acc)
-    addField name seen (field, _)
+      tys <- mapM (resolveField lenEnv vis name) fields
+      Right (Map.insert (structKey owner name) tys acc)
+    addField name seen (_, field, _)
       | Map.member field seen = Left ("field already declared: " ++ field ++ " (" ++ name ++ ")")
       | otherwise = Right (Map.insert field () seen)
-    resolveField name (field, tyExpr) = do
-      ty <- resolveKnownType known [globals] tyExpr
+    resolveField lenEnv vis name (fieldVis, field, tyExpr) = do
+      ty <- resolveKnownType (scNames scope) lenEnv tyExpr
+      when (vis == Public && fieldVis == Public) $ checkPublicType scope (name ++ "." ++ field) tyExpr
       -- 2スロットの値はポインタ経由で読み書きできない（配列の要素にできないのと同じ）
       when (slotCount ty /= 1) $
         Left ("struct field of type " ++ typeName ty ++ " is not supported: " ++ field ++ " (" ++ name ++ ")")
-      Right (field, ty)
+      Right (fieldVis, field, ty)
+
+-- 構造体の配置を決める。フィールドは宣言順に、C と同じ規則でアラインメントに揃えて並べる（docs/step053.md 1.2）。
+-- 互いに含みうるすべての構造体（ほかのソースのものを含む）を渡す。
+-- owner は表を使うソースで、それ以外のソースの構造体の非公開のフィールドを使えないものとする
+layoutStructs :: Maybe String -> StructFields -> Either String Structs
+layoutStructs owner resolved = foldM (layout []) Map.empty (Map.keys resolved)
+  where
     -- 値として含む構造体を先に配置する。visiting は配置中の構造体の列で、そこへ戻ってきたら大きさが決まらない
-    layout resolved visiting done name
+    layout visiting done name
       | Map.member name done = Right done
       | name `elem` visiting = Left ("recursive struct has infinite size: " ++ name)
       | otherwise = do
           let fields = Map.findWithDefault [] name resolved
-          done' <- foldM (layout resolved (name : visiting)) done [n | (_, ty) <- fields, containsStruct ty, n <- structNamesIn ty]
-          let place (off, acc) (field, ty) =
+          done' <- foldM (layout (name : visiting)) done [n | (_, _, ty) <- fields, containsStruct ty, n <- structNamesIn ty]
+          let place (off, acc) (_, field, ty) =
                 let fieldOff = alignUp (alignOf done' ty) off
                  in (fieldOff + stackBytes done' ty, acc ++ [(field, fieldOff, ty)])
               (end, placed) = foldl place (0, []) fields
-              align = maximum (1 : [alignOf done' ty | (_, ty) <- fields])
-          Right (Map.insert name (StructDef placed (alignUp align end) align) done')
+              align = maximum (1 : [alignOf done' ty | (_, _, ty) <- fields])
+              private = [field | (Private, field, _) <- fields, not (ownStruct name)]
+          Right (Map.insert name (StructDef placed (alignUp align end) align private) done')
+    ownStruct name = maybe (not ("::" `isInfixOf` name)) (\m -> (m ++ "::") `isPrefixOf` name) owner
     alignUp a n = (n + a - 1) `div` a * a
 
 -- import したソースから使える（pub を付けた）fn・const・static の名前
@@ -512,7 +577,7 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
       when (declaredLocally name env) $ failC ("variable already declared: " ++ name)
       lift (checkNotGlobal name env)
       -- 配列の長さは、文を置いた位置の Env（import した const を含む）で評価する
-      ty <- lift (resolveKnownType (Map.keys (dclStructs decls)) env tyExpr)
+      ty <- lift (resolveKnownType (dclStructNames decls) env tyExpr)
       -- 新しく登録する変数のスタック上のアドレスを、型の占有バイト数分だけ詰めて計算
       let off = cursor - stackBytes structs ty
       -- 式の表現から命令を抽出（宣言された型を期待型として渡す）＋変数のストア。
@@ -791,7 +856,7 @@ blockEnv :: Decls -> Env -> [Stmt] -> Either String Env
 blockEnv decls env0 = foldM declare (Map.empty : env0)
   where
     declare env (SLet name tyExpr _) = do
-      ty <- resolveKnownType (Map.keys (dclStructs decls)) env tyExpr
+      ty <- resolveKnownType (dclStructNames decls) env tyExpr
       Right (insertVar name (LLocal 0, ty) env)
     declare env (SLetInferred name e) = do
       ty <- inferType decls env e
@@ -907,7 +972,7 @@ inferTyOf decls env expr = go expr
       (_, ty) <- fieldOfType decls (inferTyToMaybe t) field
       Right (ITKnown ty)
     -- 構造体リテラルの型は書かれた名前で決まる（フィールドの検査は命令列を作るときに行う）
-    go (StructLit name _) = ITKnown (TStruct name) <$ lookupStruct decls name
+    go (StructLit name _) = ITKnown . TStruct <$> structLitKey decls name
     -- &lvalue の型は lvalue 自身の型を TPtr で包んだもの（placeType に委譲する）
     go (AddrOf e) = do
       pointeeTy <- placeType decls env e
@@ -958,7 +1023,11 @@ inferTyOf decls env expr = go expr
       tb <- go b
       unifyInferTy ta tb
 
--- 構造体の定義を引く
+-- 構造体リテラルに書かれた名前を、解決済みの型で使う名前にする
+structLitKey :: Decls -> String -> Either String String
+structLitKey decls name = maybe (Left ("undeclared struct: " ++ name)) Right (Map.lookup name (dclStructNames decls))
+
+-- 構造体の定義を引く（name は解決済みの型の名前）
 lookupStruct :: Decls -> String -> Either String StructDef
 lookupStruct decls name = maybe (Left ("undeclared struct: " ++ name)) Right (Map.lookup name (dclStructs decls))
 
@@ -972,6 +1041,7 @@ fieldOfType decls mty field = case mty of
   where
     find name = do
       def <- lookupStruct decls name
+      when (field `elem` sdPrivate def) $ Left ("field " ++ field ++ " of struct " ++ name ++ " is private")
       case [(off, ty) | (f, off, ty) <- sdFields def, f == field] of
         (hit : _) -> Right hit
         [] -> Left ("no field named " ++ field ++ " in " ++ name)
@@ -1133,18 +1203,18 @@ validateFnShapes fnDecls = do
       | name == "main" && not (null params) = Left "main function must not take parameters"
       | otherwise = Right (Map.insert name () seen)
 
--- 構造体は定義したソースの中だけで使えるので、pub の fn のシグネチャには（ポインタの先にも）書けない。
--- 型を名前で区別するため、別のソースにある同名の構造体と取り違える（docs/step053.md 1.6）
-checkNoPubStruct :: String -> Type -> Either String ()
-checkNoPubStruct fnName ty = case structNamesIn ty of
-  (name : _) -> Left ("struct type is not allowed in pub function signature: " ++ name ++ " (" ++ fnName ++ ")")
+-- 公開する定義（pub の fn・extern・static、pub の構造体の pub のフィールド）の型には、非公開の構造体を
+-- （ポインタの先にも）書けない。使う側がその型の値を作れないため（docs/step056.md 1.3）。ty はソース上の型
+checkPublicType :: StructScope -> String -> TypeExpr -> Either String ()
+checkPublicType scope definedName ty = case filter (`elem` scPrivate scope) (structNamesIn ty) of
+  (name : _) -> Left ("private struct in public interface: " ++ name ++ " (" ++ definedName ++ ")")
   [] -> Right ()
 
 -- extern "C" の宣言を検査してシグネチャを作る。名前は fn 定義とも他の宣言とも重複できず、main は宣言できない。
 -- 型は C に対応するもの（仮引数は整数型・bool・ポインタ、戻り値はそれらと ()）に限る。
 -- 型の配列の長さは env（同じソースのグローバル）で解決する
-validateExterns :: [String] -> Env -> [FnDecl] -> [ExternFn] -> Either String [(String, FnSig)]
-validateExterns structNames env fnDecls externs = do
+validateExterns :: StructScope -> Env -> [FnDecl] -> [ExternFn] -> Either String [(String, FnSig)]
+validateExterns scope env fnDecls externs = do
   _ <- foldM addName (Map.fromList [(name, ()) | FnDecl _ name _ _ _ <- fnDecls]) externs
   mapM sig externs
   where
@@ -1153,11 +1223,11 @@ validateExterns structNames env fnDecls externs = do
       | Map.member name seen = Left ("function already declared: " ++ name)
       | otherwise = Right (Map.insert name () seen)
     sig (ExternFn vis name paramDecls retDecl) = do
-      params <- mapM (\(p, tyExpr) -> (p,) <$> resolveKnownType structNames env tyExpr) paramDecls
-      retTy <- resolveKnownType structNames env retDecl
+      params <- mapM (\(p, tyExpr) -> (p,) <$> resolveKnownType (scNames scope) env tyExpr) paramDecls
+      retTy <- resolveKnownType (scNames scope) env retDecl
       mapM_ (check name isParamType . snd) params
       check name (\t -> isParamType t || t == TUnit) retTy
-      when (vis == Public) $ mapM_ (checkNoPubStruct name) (retTy : map snd params)
+      when (vis == Public) $ mapM_ (checkPublicType scope name) (retDecl : map snd paramDecls)
       Right (name, FnSig (map snd params) retTy name True)
     check name ok ty
       | ok ty = Right ()
@@ -1172,17 +1242,17 @@ validateExterns structNames env fnDecls externs = do
 -- 呼び出しのシンボル名は、定義したソースのモジュール名 modName でマングリングする（main は除く）
 -- extern "C" の宣言（externs）も同じ表に入れ、宣言どおりの名前で呼び出す
 -- 型の配列の長さは、同じソースのグローバル globals（buildGlobals の結果）の const で解決する
--- （import したソースの const は使えない。import 先のシグネチャを、その先の import を読まずに作れるようにするため）
-buildFnSigs :: String -> [String] -> Globals -> [FnDecl] -> [ExternFn] -> Either String FnSigs
-buildFnSigs modName structNames globals fnDecls externs = do
+-- （import したソースの const は使えない）。型の構造体名は、そのソースから見える構造体 scope で解決する
+buildFnSigs :: String -> StructScope -> Globals -> [FnDecl] -> [ExternFn] -> Either String FnSigs
+buildFnSigs modName scope globals fnDecls externs = do
   validateFnShapes fnDecls
-  externSigs <- validateExterns structNames env fnDecls externs
+  externSigs <- validateExterns scope env fnDecls externs
   sigs <-
     mapM
       ( \(FnDecl vis name params retTy _) -> do
-          paramTys <- mapM (resolveKnownType structNames env . snd) params
-          retTy' <- resolveKnownType structNames env retTy
-          when (vis == Public) $ mapM_ (checkNoPubStruct name) (retTy' : paramTys)
+          paramTys <- mapM (resolveKnownType (scNames scope) env . snd) params
+          retTy' <- resolveKnownType (scNames scope) env retTy
+          when (vis == Public) $ mapM_ (checkPublicType scope name) (retTy : map snd params)
           Right (name, (paramTys, retTy'))
       )
       fnDecls
@@ -1204,57 +1274,67 @@ buildFnSigs modName structNames globals fnDecls externs = do
     checkArrayElem (TArray elemTy _) = checkArrayElem elemTy
     checkArrayElem _ = Right ()
 
--- 1ソース分の const/static・構造体の定義から、グローバルの表・構造体の表・static の初期値を作る。
+-- 1ソース分の const/static の定義から、グローバルの表と static の初期値を作る。
 -- 型を検査し、初期値（定数式）をコンパイル時に評価する。定数式から参照できるのは同じソースの const だけで
 -- （import したソースの const は参照できない）、宣言順によらず参照できるよう依存する const を先に評価する
 -- static のシンボル名（場所・初期値・アドレスの定数）は、モジュール名 modName でマングリングする
 -- 構造体の配置は const に（フィールドの配列の長さ）、static の初期値は構造体の配置に依存するので、
--- const → 構造体 → static の順に評価する（docs/step055.md 1.3）
-buildGlobals :: String -> [StructDecl] -> [GlobalDecl] -> Either String (Globals, Structs, [StaticData])
-buildGlobals modName structDecls decls = do
-  mapM_ (\(GlobalDecl _ _ _ ty _) -> checkKnownTypes [name | StructDecl name _ <- structDecls] ty) decls
-  _ <- foldM addName Map.empty decls
-  constDecls <- Map.fromList <$> mapM constDecl [(name, ty, e) | GlobalDecl _ GConst name ty e <- decls]
-  let staticNames = [name | GlobalDecl _ GStatic name _ _ <- decls]
-  consts <- foldM (evalConst constDecls staticNames []) Map.empty (Map.keys constDecls)
-  -- static の型・初期値の配列の長さは、const を評価した後に同じソースの const で解決する
-  -- （const の型は長さを含まないので循環しない）。static も入れておき、長さに書けば「定数でない」とする（型は使わない）
-  let lenEnv = [Map.union (Map.map (\(v, ty) -> (LConst v, ty)) consts) (Map.fromList [(name, (LStatic name, TUnit)) | name <- staticNames])]
-  structs <- buildStructs (Map.unions lenEnv) structDecls
+-- 構造体の表 structs（resolveStructFields・layoutStructs の結果）を先に作って渡す（docs/step055.md 1.3）
+buildGlobals :: String -> StructScope -> Structs -> [GlobalDecl] -> Either String (Globals, [StaticData])
+buildGlobals modName scope structs decls = do
+  consts <- evalConsts scope decls
+  let lenEnv = lengthEnv decls consts
+      structDecls = Decls Map.empty structs (scNames scope)
   staticDecls <- mapM (\(vis, name, tyExpr, e) -> (name,,e) <$> staticType lenEnv vis name tyExpr) [(vis, name, ty, e) | GlobalDecl vis GStatic name ty e <- decls]
   let staticTypes = Map.fromList [(name, ty) | (name, ty, _) <- staticDecls]
-  statics <- mapM (evalStatic structs lenEnv consts staticTypes) staticDecls
+  statics <- mapM (evalStatic structDecls lenEnv consts staticTypes) staticDecls
   let globals =
         Map.union
           (Map.map (\(v, ty) -> (LConst v, ty)) consts)
           (Map.fromList [(name, (LStatic (symbol name), ty)) | (name, ty, _) <- staticDecls])
   -- 初期値の評価は元の名前で行い、最後にシンボル名へ置き換える
-  Right (globals, structs, [(symbol name, align, map symbolItem items) | (name, align, items) <- statics])
+  Right (globals, [(symbol name, align, map symbolItem items) | (name, align, items) <- statics])
   where
     symbol = mangle modName
     symbolItem (SVal w (SAddr x off)) = SVal w (SAddr (symbol x) off)
     symbolItem item = item
-    addName seen (GlobalDecl _ _ name _ _)
-      | Map.member name seen = Left ("name already declared: " ++ name)
-      | otherwise = Right (Map.insert name () seen)
-    -- const はメモリを持たず値を Push 1つで埋め込むためスカラーのみ。static はスカラー・ポインタ・構造体とその配列
-    -- （ポインタの初期値は static のアドレスの定数。evalAddrConst 参照）
-    isScalar ty = isIntType ty || ty == TBool || ty == TUnit
+    -- static の型はスカラー・ポインタ・構造体とその配列（ポインタの初期値は static のアドレスの定数。evalAddrConst 参照）
     isStaticType (TArray elemTy _) = isStaticType elemTy
     isStaticType (TPtr _) = True
     isStaticType (TStruct _) = True
     isStaticType ty = isScalar ty
+    staticType env vis name tyExpr = do
+      ty <- resolveKnownType (scNames scope) env tyExpr
+      unless (isStaticType ty) $ Left ("invalid type for static: " ++ name)
+      when (vis == Public) $ checkPublicType scope name tyExpr
+      Right ty
+
+-- 整数・bool・()
+isScalar :: Type -> Bool
+isScalar ty = isIntType ty || ty == TBool || ty == TUnit
+
+-- 1ソース分の const を評価する（const/static の名前の重複と、型に現れる構造体名も検査する）。
+-- const はメモリを持たず値を Push 1つで埋め込むためスカラーのみ
+evalConsts :: StructScope -> [GlobalDecl] -> Either String (Map String (Int, Type))
+evalConsts scope decls = do
+  mapM_ (\(GlobalDecl _ _ _ ty _) -> checkKnownTypes (scNames scope) ty) decls
+  _ <- foldM addName Map.empty decls
+  constDecls <- Map.fromList <$> mapM constDecl [(name, ty, e) | GlobalDecl _ GConst name ty e <- decls]
+  foldM (evalConst constDecls [name | GlobalDecl _ GStatic name _ _ <- decls] []) Map.empty (Map.keys constDecls)
+  where
+    addName seen (GlobalDecl _ _ name _ _)
+      | Map.member name seen = Left ("name already declared: " ++ name)
+      | otherwise = Right (Map.insert name () seen)
     -- const の型はスカラーだけなので、配列の長さを含まない（解決に const の値を必要としない）
     constDecl (name, tyExpr, e) = case traverse (const Nothing) tyExpr of
       Just ty | isScalar ty -> Right (name, (ty, e))
       _ -> Left ("invalid type for constant: " ++ name)
-    staticType env vis name tyExpr = do
-      ty <- resolveType env tyExpr
-      unless (isStaticType ty) $ Left ("invalid type for static: " ++ name)
-      -- 型を名前で区別するため、別のソースにある同名の構造体と取り違える（checkNoPubStruct と同じ）
-      case structNamesIn ty of
-        (s : _) | vis == Public -> Left ("struct type is not allowed in pub static: " ++ s ++ " (" ++ name ++ ")")
-        _ -> Right ty
+
+-- static の型・初期値と構造体のフィールドの、配列の長さの評価に使う Env（同じソースの評価済みの const）。
+-- static も入れておき、長さに書けば「定数でない」とする（型は使わない）
+lengthEnv :: [GlobalDecl] -> Map String (Int, Type) -> Env
+lengthEnv decls consts =
+  [Map.union (Map.map (\(v, ty) -> (LConst v, ty)) consts) (Map.fromList [(name, (LStatic name, TUnit)) | GlobalDecl _ GStatic name _ _ <- decls])]
 
 -- const name を（依存する const を先に評価してから）評価し、評価済みの表へ加える。
 -- visiting は評価中の const の列で、そこへ戻ってきたら循環とする
@@ -1275,9 +1355,10 @@ evalConst constDecls staticNames visiting done name
 -- 末端の値を（先頭からのオフセット, 格納サイズ, 値）の並びとして求め、オフセットの隙間をパディングで埋める（docs/step055.md 1.2）。
 -- staticTypes は同じソースの static の型の表（定数式からの参照の禁止と、アドレスの定数の解決に使う）。
 -- lenEnv は `[e; N]` の長さの評価に使う Env（同じソースの const と static）
-evalStatic :: Structs -> Env -> Map String (Int, Type) -> Map String Type -> (String, Type, Expr) -> Either String StaticData
-evalStatic structs lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs ty,) . fillPadding 0 . sortOn (\(off, _, _) -> off) <$> evalInit ty e
+evalStatic :: Decls -> Env -> Map String (Int, Type) -> Map String Type -> (String, Type, Expr) -> Either String StaticData
+evalStatic decls lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs ty,) . fillPadding 0 . sortOn (\(off, _, _) -> off) <$> evalInit ty e
   where
+    structs = dclStructs decls
     -- フィールドは任意の順に書けるので、オフセットの順に並べてから隙間を埋める（末尾は全体の大きさまで）
     fillPadding pos [] = pad (stackBytes structs ty - pos)
     fillPadding pos ((off, size, item) : rest) = pad (off - pos) ++ item : fillPadding (off + size) rest
@@ -1295,12 +1376,12 @@ evalStatic structs lenEnv consts staticTypes (name, ty, e) = (name,alignOf struc
       _ -> Left "array must be initialized with an array literal"
     evalInit structTy@(TStruct _) e1 = case e1 of
       StructLit litName inits -> do
-        places <- structLitPlaces (Decls Map.empty structs) structTy litName inits
+        places <- structLitPlaces decls structTy litName inits
         concat <$> zipWithM (\(off, fieldTy) (_, e2) -> shift off <$> evalInit fieldTy e2) places inits
       _ -> Left ("initializer of " ++ name ++ " is not a constant expression")
     evalInit elemTy e1 = (\v -> [(0, stackBytes structs elemTy, SVal (storageWidth elemTy) v)]) <$> evalElem elemTy e1
     -- ポインタ型の要素はアドレスの定数、それ以外は定数式として評価する
-    evalElem (TPtr pointeeTy) e1 = evalAddrConst structs consts staticTypes name pointeeTy e1
+    evalElem (TPtr pointeeTy) e1 = evalAddrConst decls consts staticTypes name pointeeTy e1
     evalElem elemTy e1 = do
       checkConstExpr (Map.keys staticTypes) name e1
       SInt <$> evalConstExpr consts name elemTy e1
@@ -1310,8 +1391,8 @@ evalStatic structs lenEnv consts staticTypes (name, ty, e) = (name,alignOf struc
 -- ポインタ型の static の初期値（アドレスの定数）を評価する。書けるのは同じソースの static の
 -- `&X` と、そこから添字（定数式）・フィールドをたどった `&T[i]`・`&S.x`・`&T[i].x` などだけ。アドレスはリンク時（PIEならロード時）まで決まらないため、
 -- VM では評価せずシンボル名とバイトオフセットの組にする
-evalAddrConst :: Structs -> Map String (Int, Type) -> Map String Type -> String -> Type -> Expr -> Either String StaticInit
-evalAddrConst structs consts staticTypes name pointeeTy expr = case expr of
+evalAddrConst :: Decls -> Map String (Int, Type) -> Map String Type -> String -> Type -> Expr -> Either String StaticInit
+evalAddrConst decls consts staticTypes name pointeeTy expr = case expr of
   AddrOf place -> do
     (x, off, ty) <- evalPlace place
     expectPointee ty
@@ -1328,7 +1409,7 @@ evalAddrConst structs consts staticTypes name pointeeTy expr = case expr of
           i <- evalConstExpr consts name TUsize idx
           when (toU64 i >= fromIntegral len) $
             Left ("index out of bounds: the length is " ++ show len ++ " but the index is " ++ show (toU64 i))
-          Right (x, off + i * stackBytes structs elemTy, elemTy)
+          Right (x, off + i * stackBytes (dclStructs decls) elemTy, elemTy)
         _ -> notConst
     evalPlace (Field base field) = do
       (x, off, baseTy) <- evalPlace base
@@ -1336,7 +1417,7 @@ evalAddrConst structs consts staticTypes name pointeeTy expr = case expr of
         -- p.x（p はポインタの static）は p の値を読むので定数でない
         TPtr _ -> notConst
         _ -> do
-          (fieldOff, fieldTy) <- fieldOfType (Decls Map.empty structs) (Just baseTy) field
+          (fieldOff, fieldTy) <- fieldOfType decls (Just baseTy) field
           Right (x, off + fieldOff, fieldTy)
     evalPlace _ = notConst
     lookupTarget x = case Map.lookup x staticTypes of
@@ -1404,7 +1485,7 @@ exprVars _ = []
 -- ブロックは checkConstExpr で拒否済みなので、ラベル番号・cursor・ループ・関数の文脈は使われない
 evalConstExpr :: Map String (Int, Type) -> String -> Type -> Expr -> Either String Int
 evalConstExpr consts name ty e = do
-  let ctx = Ctx (Decls Map.empty Map.empty) [Map.map (\(v, t) -> (LConst v, t)) consts] 0 Nothing Nothing
+  let ctx = Ctx (Decls Map.empty Map.empty Map.empty) [Map.map (\(v, t) -> (LConst v, t)) consts] 0 Nothing Nothing
   instrs <- evalStateT (compileExprTyped ctx ty e) 0
   case run instrs of
     Left "division by zero" -> Left ("division by zero in constant expression: " ++ name)
@@ -1436,9 +1517,11 @@ evalArrayLen env e = do
 resolveType :: Env -> TypeExpr -> Either String Type
 resolveType env = traverse (evalArrayLen env)
 
--- 型に現れる構造体名が known にあることも検査する resolveType
-resolveKnownType :: [String] -> Env -> TypeExpr -> Either String Type
-resolveKnownType known env tyExpr = checkKnownTypes known tyExpr >> resolveType env tyExpr
+-- 型に現れる構造体名も解決する resolveType（names に無ければエラー）
+resolveKnownType :: StructNames -> Env -> TypeExpr -> Either String Type
+resolveKnownType names env tyExpr = do
+  checkKnownTypes names tyExpr
+  renameStructs (\name -> Map.findWithDefault name name names) <$> resolveType env tyExpr
 
 -- 期待する型（expected）を一様に伝播させながら命令を抽出する。
 -- Var の実際の型が expected と食い違えば型不一致エラーとする。
@@ -1866,16 +1949,20 @@ compileStructLit ctx ty dest name inits = do
 -- 型 ty の位置に書かれた構造体リテラルの、各フィールドの (オフセット, 型) を書かれた順に返す。
 -- 構造体の型の一致と、フィールドの重複・未知・不足を検査する（static の初期値と共用）
 structLitPlaces :: Decls -> Type -> String -> [(String, Expr)] -> Either String [(Int, Type)]
-structLitPlaces decls ty name inits = do
+structLitPlaces decls ty litName inits = do
+  name <- structLitKey decls litName
   def <- lookupStruct decls name
   when (ty /= TStruct name) $ Left ("type mismatch: expected " ++ typeName ty ++ ", found " ++ name)
-  _ <- foldM addInit Map.empty inits
+  case sdPrivate def of
+    (f : _) -> Left ("cannot construct " ++ name ++ ": field " ++ f ++ " is private")
+    [] -> Right ()
+  _ <- foldM (addInit name) Map.empty inits
   places <- mapM (fieldOfType decls (Just ty) . fst) inits
   case [f | (f, _, _) <- sdFields def, f `notElem` map fst inits] of
     (f : _) -> Left ("missing field in " ++ name ++ ": " ++ f)
     [] -> Right places
   where
-    addInit seen (field, _)
+    addInit name seen (field, _)
       | Map.member field seen = Left ("field specified more than once: " ++ field ++ " (" ++ name ++ ")")
       | otherwise = Right (Map.insert field () seen)
 
