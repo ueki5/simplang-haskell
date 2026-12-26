@@ -695,26 +695,24 @@ compileFnDecl decls globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
   let params = zip (map fst paramDecls) paramTys
       (assigned, paramEnv, paramCursor) = allocParams (dclStructs decls) params
       env0 = [paramEnv, globals]
-      -- 配列を返す fn は、隠し引数（第1引数）の戻り先のアドレスを置く戻り先スロットを仮引数の領域の下に取る。
+      -- 配列・構造体を返す fn は、隠し引数（第1引数）の戻り先のアドレスを置く戻り先スロットを仮引数の領域の下に取る。
       -- 本体の間ずっと使うので、本体の変数はその下から置く（docs/step051.md 1.3）
-      retSlot = case retTy of
-        TArray _ _ -> Just (paramCursor - 8)
-        _ -> Nothing
+      retSlot = if isAggregate retTy then Just (paramCursor - 8) else Nothing
       bodyCursor = maybe paramCursor id retSlot
-      -- 配列の仮引数は、渡された先頭アドレスを置く一時スロットをその下に1つずつ取る（docs/step050.md 1.3）
-      arraySlots = Map.fromList (zip [n | (n, _, TArray _ _) <- assigned] [bodyCursor - 8, bodyCursor - 16 ..])
-      -- 引数の位置はスロットの通し番号（戻り先のアドレスが第1引数。スライスは先頭ポインタと長さで2つ使う。配列は先頭アドレスの1つ）
+      -- 配列・構造体の仮引数は、渡された先頭アドレスを置く一時スロットをその下に1つずつ取る（docs/step050.md 1.3）
+      aggregateSlots = Map.fromList (zip [n | (n, _, ty) <- assigned, isAggregate ty] [bodyCursor - 8, bodyCursor - 16 ..])
+      -- 引数の位置はスロットの通し番号（戻り先のアドレスが第1引数。スライスは先頭ポインタと長さで2つ使う。配列・構造体は先頭アドレスの1つ）
       spillTargets =
         [(W64, slot) | Just slot <- [retSlot]]
-          ++ concat [maybe [(storageWidth ty, o) | o <- slotOffsets ty off] (\slot -> [(W64, slot)]) (Map.lookup n arraySlots) | (n, off, ty) <- assigned]
+          ++ concat [maybe [(storageWidth ty, o) | o <- slotOffsets ty off] (\slot -> [(W64, slot)]) (Map.lookup n aggregateSlots) | (n, off, ty) <- assigned]
       spillInstrs = zipWith (\i (w, off) -> StoreArg i w off) [0 ..] spillTargets
-      -- すべての引数をスピルした後に、配列の仮引数を渡されたアドレスの先から仮引数の領域へ写す
+      -- すべての引数をスピルした後に、配列・構造体の仮引数を渡されたアドレスの先から仮引数の領域へ写す
       -- （写す命令列は引数レジスタを壊しうるため）
       copyInstrs =
         concat
           [ Load W64 slot : addOffset o ++ [LoadInd (storageWidth leafTy), Store (storageWidth leafTy) (off + o)]
           | (n, off, ty) <- assigned,
-            Just slot <- [Map.lookup n arraySlots],
+            Just slot <- [Map.lookup n aggregateSlots],
             (o, leafTy) <- leaves (dclStructs decls) ty
           ]
       ctx0 = Ctx decls env0 bodyCursor Nothing (Just (name, retTy, endLabel, retSlot))
@@ -723,10 +721,10 @@ compileFnDecl decls globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
   tailInstrs <- compileReturnValue ctx0 {ctxEnv = env1, ctxCursor = cursor1} retTy retSlot tailExpr
   pure (name, retTy, spillInstrs ++ copyInstrs ++ stmtInstrs ++ tailInstrs ++ [Label endLabel])
 
--- fn から返す値（return の式・末尾式）を積む命令列。配列を返す fn では、戻り値を戻り先スロットが指す先
+-- fn から返す値（return の式・末尾式）を積む命令列。配列・構造体を返す fn では、戻り値を戻り先スロットが指す先
 -- （呼び出し側が用意した戻り先）へ書き込み、戻り先のアドレスを積む（epilogue が %rax で返す。docs/step051.md 1.3）
 compileReturnValue :: Ctx -> Type -> Maybe Int -> Expr -> CompileM [Instr]
-compileReturnValue ctx retTy@(TArray _ _) (Just slot) e = (++ [Load W64 slot]) <$> compileAggregateInto ctx retTy (DestIndirect slot 0) e
+compileReturnValue ctx retTy (Just slot) e | isAggregate retTy = (++ [Load W64 slot]) <$> compileAggregateInto ctx retTy (DestIndirect slot 0) e
 compileReturnValue ctx retTy _ e = compileExprTyped ctx retTy e
 
 -- 関数から返す式（return式・末尾式）が、直接その関数のローカル変数（仮引数を含む）を指すポインタで
@@ -1180,28 +1178,23 @@ buildFnSigs modName structNames globals fnDecls externs = do
       ( \(FnDecl vis name params retTy _) -> do
           paramTys <- mapM (resolveKnownType structNames env . snd) params
           retTy' <- resolveKnownType structNames env retTy
-          mapM_ checkNoStructValue (retTy' : paramTys)
           when (vis == Public) $ mapM_ (checkNoPubStruct name) (retTy' : paramTys)
           Right (name, (paramTys, retTy'))
       )
       fnDecls
-  -- 仮引数の配列は値渡し（docs/step050.md）、戻り値の配列は値返し（docs/step051.md）。
+  -- 仮引数の配列は値渡し（docs/step050.md）、戻り値の配列は値返し（docs/step051.md）。構造体も同じ（docs/step054.md）。
   -- 要素がスライス・&str の配列は、let と同じく作れない
   mapM_ (\(_, (paramTys, retTy)) -> mapM_ checkArrayElem (retTy : paramTys)) sigs
-  -- main の戻り値は表示して終了するが、スライス・配列の表示形式は無い
+  -- main の戻り値は表示して終了するが、スライス・配列・構造体の表示形式は無い
   case lookup "main" sigs of
     Just (_, retTy@(TSlice _)) -> Left ("invalid return type for main: " ++ typeName retTy)
-    Just (_, retTy@(TArray _ _)) -> Left ("invalid return type for main: " ++ typeName retTy)
+    Just (_, retTy) | isAggregate retTy -> Left ("invalid return type for main: " ++ typeName retTy)
     _ -> Right ()
   pure (Map.fromList ([(name, FnSig paramTys retTy (symbol name) False) | (name, (paramTys, retTy)) <- sigs] ++ externSigs))
   where
     env = [globals]
     symbol "main" = "main"
     symbol name = mangle modName name
-    -- 構造体の値渡し・値返しは扱わない（docs/step053.md 1.6）
-    checkNoStructValue ty =
-      when (containsStruct ty) $
-        Left ("struct type is not allowed in function signature (pass " ++ typeName (TPtr ty) ++ " instead)")
     checkArrayElem (TArray (TSlice _) _) = Left "array of slices is not supported"
     checkArrayElem (TArray TStr _) = Left "array of str is not supported"
     checkArrayElem (TArray elemTy _) = checkArrayElem elemTy
@@ -1534,8 +1527,9 @@ compileExprTyped ctx expected (Call name args) =
                 ++ ", found "
                 ++ show (length args)
             )
-      -- 配列を返す fn の呼び出しは、戻り先を渡す compileAggregateInto（compileArrayCall）だけが扱う
+      -- 配列・構造体を返す fn の呼び出しは、戻り先を渡す compileAggregateInto（compileAggregateCall）だけが扱う
       | TArray _ _ <- retTy -> failC "array cannot be used as a value: function call"
+      | TStruct _ <- retTy -> failC "struct cannot be used as a value: function call"
       | otherwise -> do
           argInstrs <- compileCallArgs ctx paramTys args
           pure
@@ -1747,29 +1741,29 @@ loadLeaf off (o, ty) = [Load (storageWidth ty) (off + o)]
 loadLeafInd :: [Instr] -> Leaf -> [Instr]
 loadLeafInd base (o, ty) = base ++ addOffset o ++ [LoadInd (storageWidth ty)]
 
--- 実引数を左から順にコンパイルする。配列の実引数は cursor の下の一時領域に写しを作ってその先頭アドレスを積み、
+-- 実引数を左から順にコンパイルする。配列・構造体の実引数は cursor の下の一時領域に写しを作ってその先頭アドレスを積み、
 -- 後の実引数はその下を cursor にする（後の実引数の評価が写しを壊さないように。docs/step050.md 1.1）
 compileCallArgs :: Ctx -> [Type] -> [Expr] -> CompileM [Instr]
 compileCallArgs ctx paramTys args = snd <$> foldM compileArg (ctxCursor ctx, []) (zip paramTys args)
   where
     structs = ctxStructs ctx
-    compileArg (cursor, acc) (ty, arg) = case ty of
-      TArray _ _ -> do
-        let off = cursor - stackBytes structs ty
-        instrs <- compileAggregateInto ctx {ctxCursor = off} ty (DestLocal off) arg
-        pure (off, acc ++ instrs ++ [LoadAddr off])
-      _ -> do
-        instrs <- compileExprTyped ctx {ctxCursor = cursor} ty arg
-        pure (cursor, acc ++ instrs)
+    compileArg (cursor, acc) (ty, arg)
+      | isAggregate ty = do
+          let off = cursor - stackBytes structs ty
+          instrs <- compileAggregateInto ctx {ctxCursor = off} ty (DestLocal off) arg
+          pure (off, acc ++ instrs ++ [LoadAddr off])
+      | otherwise = do
+          instrs <- compileExprTyped ctx {ctxCursor = cursor} ty arg
+          pure (cursor, acc ++ instrs)
 
 -- 配列・構造体の式の値を、書き込み先 dest へ書き込む命令列を作る（docs/step048.md 1.1・step051.md 1.3）。
 -- 書き込み先は、ソース上の名前から読み書きされない領域に限る：ローカルの領域 DestLocal off（宣言中の let の変数・
--- 名前の無い一時領域。ctx の cursor は off 以下でなければならない）か、配列を返す fn の戻り先 DestIndirect。
+-- 名前の無い一時領域。ctx の cursor は off 以下でなければならない）か、配列・構造体を返す fn の戻り先 DestIndirect。
 --   配列リテラル         → 要素ごとに書き込み先へ格納（compileArrayLit）
 --   ブロック { stmts; e } → 新しいスコープで stmts をコンパイルし、末尾式 e を書き込み先へ書き込む
 --   if                   → 各分岐の本体をブロックとして書き込み先へ書き込む（else が無ければ () なので型エラー）
 --   構造体リテラル       → フィールドごとに書き込み先へ格納（compileStructLit）
---   配列を返す fn の呼び出し → 書き込み先を戻り先として渡して呼ぶ（compileArrayCall）
+--   配列・構造体を返す fn の呼び出し → 書き込み先を戻り先として渡して呼ぶ（compileAggregateCall）
 --   それ以外             → コピー（compileAggregateCopy）で書き込み先へ写す
 compileAggregateInto :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
 compileAggregateInto _ (TArray (TSlice _) _) _ _ = failC "array of slices is not supported"
@@ -1780,15 +1774,15 @@ compileAggregateInto ctx ty dest e = case e of
     tailInstrs <- compileAggregateInto ctx {ctxEnv = env', ctxCursor = cursor'} ty dest tailExpr
     pure (instrs ++ tailInstrs)
   If branches maybeElse -> compileIf ctx (compileAggregateInto ctx ty dest . Block) branches maybeElse
-  Call name args -> compileArrayCall ctx ty dest name args
+  Call name args -> compileAggregateCall ctx ty dest name args
   StructLit name inits -> compileStructLit ctx ty dest name inits
   _ | isArrayLiteral e -> compileArrayLit ctx ty dest e
   _ -> compileAggregateCopy ctx ty dest e
 
--- 配列を返す fn の呼び出し。書き込み先のアドレスを隠し引数（第1引数）として積み、通常の実引数を続けて呼ぶ。
+-- 配列・構造体を返す fn の呼び出し。書き込み先のアドレスを隠し引数（第1引数）として積み、通常の実引数を続けて呼ぶ。
 -- 戻ってきた戻り先のアドレス（%rax）は使わずに捨てる（docs/step051.md 1.1）
-compileArrayCall :: Ctx -> Type -> AggregateDest -> String -> [Expr] -> CompileM [Instr]
-compileArrayCall ctx ty dest name args = do
+compileAggregateCall :: Ctx -> Type -> AggregateDest -> String -> [Expr] -> CompileM [Instr]
+compileAggregateCall ctx ty dest name args = do
   FnSig paramTys retTy sym _ <- lift (maybe (Left ("undeclared function: " ++ name)) Right (Map.lookup name (dclSigs (ctxDecls ctx))))
   when (name == "main") $ failC "cannot call main"
   when (retTy /= ty) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName retTy)
@@ -1797,7 +1791,7 @@ compileArrayCall ctx ty dest name args = do
   destAddr <- case dest of
     DestLocal off -> pure [LoadAddr off]
     DestIndirect slot off -> pure (Load W64 slot : addOffset off)
-    _ -> failC "internal error: invalid destination of array call"
+    _ -> failC "internal error: invalid destination of aggregate call"
   argInstrs <- compileCallArgs ctx paramTys args
   pure (destAddr ++ argInstrs ++ [ICall sym (1 + sum (map slotCount paramTys)) 1, IPop])
 
@@ -1884,7 +1878,7 @@ addOffset 0 = []
 addOffset n = [Push n, IAdd W64]
 
 -- 配列のコピー先・書き込み先（ローカルの領域・static の配列変数・場所の式（*p・a[i]）・
--- 配列を返す fn の戻り先スロットが指す先からのオフセット）
+-- 配列・構造体を返す fn の戻り先スロットが指す先からのオフセット）
 data AggregateDest = DestLocal Int | DestStatic String | DestPlace Expr | DestIndirect Int Int
 
 -- 書き込み先を n バイト後ろへずらす（配列リテラルの要素の書き込み先）。

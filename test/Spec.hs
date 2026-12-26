@@ -4606,9 +4606,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       inMain "p < p;" `shouldBe` Left "cannot compare structs"
       inMain "let a = [p, p]; a == a;" `shouldBe` Left "cannot compare structs"
       inMain "&p == &p;" `shouldBe` Right ()
-    it "値渡し・値返し・static・const・pubのシグネチャ" $ do
-      compileSource "struct Point { x: i64, y: i64 }\nfn f(p: Point) {}\nfn main() {}" `shouldBe` Left "struct type is not allowed in function signature (pass &Point instead)"
-      compileSource "struct Point { x: i64, y: i64 }\nfn f() -> [Point; 2] { 0 }\nfn main() {}" `shouldBe` Left "struct type is not allowed in function signature (pass &[Point; 2] instead)"
+    it "static・const・pubとexternのシグネチャ" $ do
       compileSource "struct Point { x: i64, y: i64 }\nstatic S: Point = Point { x: 1, y: 2 };\nfn main() {}" `shouldBe` Left "invalid type for static: S"
       compileSource "struct Point { x: i64, y: i64 }\nstatic S: &Point = 0;\nfn main() {}" `shouldBe` Left "invalid type for static: S"
       compileSource "struct Point { x: i64, y: i64 }\nconst C: Point = 0;\nfn main() {}" `shouldBe` Left "invalid type for constant: C"
@@ -4653,6 +4651,68 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRunExit
         "struct Point { x: i64, y: i64 }\nfn main() -> i64 {\nlet a = [Point { x: 1, y: 2 }];\nlet i: usize = 1;\na[i].y\n}"
         `shouldReturn` (ExitFailure 1, "index out of bounds")
+
+  describe "構造体の値渡し・値返し（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        src = "struct P { x: i64, t: u8 }\nfn f(p: P) -> u8 { p.t }\nfn main() -> u8 { let p = P { x: 1, t: 2 }; f(p) }"
+    it "呼ばれる側は、渡されたアドレスの先から仮引数の領域へ末端の値ごとに写す" $
+      fmap (\(fns, _, _) -> fns) (compileSource src)
+        `shouldBe` Right
+          [ ( sym "f",
+              TyInt Unsigned W8,
+              [StoreArg 0 W64 (-24), Load W64 (-24), LoadInd W64, Store W64 (-16), Load W64 (-24), Push 8, IAdd W64, LoadInd W8, Store W8 (-8), Load W8 (-8), Label ".Lfn_end0"]
+            )
+          ]
+    it "呼び出し側は、一時領域に写しを作ってその先頭アドレスを渡す" $
+      fmap (\(_, _, is) -> drop 4 is) (compileSource src)
+        `shouldBe` Right [Load W64 (-16), Store W64 (-32), Load W8 (-8), Store W8 (-24), LoadAddr (-32), ICall (sym "f") 1 1, Label ".Lfn_end1"]
+
+  describe "構造体の値渡し・値返し（意味論エラー）" $ do
+    let compileSource body = fmap (const ()) (tokenize (decls ++ body) >>= parse >>= compileMain)
+        decls = "struct Point { x: i64, y: i64 }\nstruct Size { x: i64, y: i64 }\nfn f(p: Point) -> Point { p }\nfn g() -> Point { Point { x: 1, y: 2 } }\n"
+    it "実引数・返す値の型の不一致" $ do
+      compileSource "fn main() { f(Size { x: 1, y: 2 }); }" `shouldBe` Left "type mismatch: expected Point, found Size"
+      compileSource "fn main() { let s = Size { x: 1, y: 2 }; f(s); }" `shouldBe` Left "type mismatch: expected Point, found Size"
+      compileSource "fn main() { f(1); }" `shouldBe` Left "type mismatch: expected Point, found integer literal"
+      compileSource "fn main() { let p = g(); f(&p); }" `shouldBe` Left "type mismatch: expected Point, found &Point"
+      compileSource "fn main() { f(g(), g()); }" `shouldBe` Left "wrong number of arguments for f: expected 1, found 2"
+      compileSource "fn h() -> Size { g() }\nfn main() {}" `shouldBe` Left "type mismatch: expected Size, found Point"
+      compileSource "fn h() -> Size { return g(); g() }\nfn main() {}" `shouldBe` Left "type mismatch: expected Size, found Point"
+      compileSource "fn main() { let n: i64 = g(); }" `shouldBe` Left "type mismatch: expected i64, found Point"
+    it "mainの戻り値にはできない" $ do
+      compileSource "fn main() -> Point { g() }" `shouldBe` Left "invalid return type for main: Point"
+      compileSource "fn main() -> [Point; 2] { [g(), g()] }" `shouldBe` Left "invalid return type for main: [Point; 2]"
+    it "pub・externのシグネチャには書けない" $ do
+      compileSource "pub fn h(p: Point) {}\nfn main() {}" `shouldBe` Left "struct type is not allowed in pub function signature: Point (h)"
+      compileSource "pub fn h() -> [Point; 2] { [g(), g()] }\nfn main() {}" `shouldBe` Left "struct type is not allowed in pub function signature: Point (h)"
+      compileSource "extern \"C\" { fn h() -> Point; }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: Point (h)"
+    it "戻り値への直接のフィールドの参照・比較" $ do
+      compileSource "fn main() { g().x; }" `shouldBe` Left "cannot access field of a temporary struct value: x"
+      compileSource "fn main() { g() == g(); }" `shouldBe` Left "cannot compare structs"
+    it "仮引数の構造体のフィールドを指すポインタを返す" $
+      compileSource "fn h(p: Point) -> &i64 { &p.x }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: p"
+
+  describe "compile + codegen + gcc（構造体の値渡し・値返しの結合テスト）" $ do
+    it "値渡し・値返し・構造体の配列の値返し（sample/samp054-0.sl）" $
+      compileSourceAndRun
+        "struct Point { x: i64, y: i64 }\n\nstruct Rect {\n    min: Point,\n    max: Point,\n    tag: u8,\n}\n\nfn add(a: Point, b: Point) -> Point {\n    a.x = a.x + b.x;\n    a.y = a.y + b.y;\n    a\n}\n\nfn corners(r: Rect) -> [Point; 2] { [r.min, r.max] }\n\nfn main() -> i64 {\n    let p = Point { x: 1, y: 2 };\n    let q = add(p, Point { x: 10, y: 20 });\n    p = add(add(p, q), q);\n    let cs = corners(Rect { min: p, max: q, tag: b'R' });\n    p.x * 100 + p.y + q.x + cs[1].y\n}\n"
+        `shouldReturn` "2379"
+    it "幅の混在とパディング" $
+      compileSourceAndRun
+        "struct M { a: u8, b: i64, c: u8, d: i32, e: bool, u: u32 }\nfn f(m: M, n: M) -> M {\nm.a = n.c;\nm.d = m.d * 2;\nM { a: m.a, b: m.b + n.b, c: n.a, d: m.d, e: !n.e, u: n.u }\n}\nfn main() -> i64 {\nlet m = M { a: 1, b: 2, c: 3, d: -4, e: true, u: 4000000000 };\nlet n = M { a: 255, b: -1, c: 254, d: 9, e: false, u: 4294967295 };\nlet r = f(m, n);\nif r.e { r.a as i64 + r.b + r.c as i64 + r.d as i64 + r.u as i64 + m.a as i64 + m.d as i64 } else { 0 }\n}"
+        `shouldReturn` "4294967794"
+    it "実引数はその時点の値を写し、p = swap(&p) は戻り値を作り終えてから写す" $
+      compileSourceAndRun
+        "struct Point { x: i64, y: i64 }\nfn swap(p: &Point) -> Point { Point { x: p.y, y: p.x } }\nfn f(p: Point, n: i64) -> i64 { p.x * 10 + n }\nfn main() -> i64 {\nlet p = Point { x: 1, y: 2 };\nlet a = f(p, { p.x = 9; 1 });\np = swap(&p);\na * 100 + p.x * 10 + p.y\n}"
+        `shouldReturn` "1129"
+    it "再帰・早期のreturn・ブロックとif・リテラルの中の呼び出し・場所への代入・式文" $
+      compileSourceAndRun
+        "struct Point { x: i64, y: i64 }\nstruct Rect { min: Point, max: Point }\nfn fib(n: i64, p: Point) -> Point {\nif n == 0 { return p; }\nfib(n - 1, Point { x: p.y, y: p.x + p.y })\n}\nfn pick(c: bool, a: Point) -> Point { if c { a } else { let t = a; t.x = 0; t } }\nfn main() -> i64 {\nlet a = [fib(10, Point { x: 0, y: 1 }), pick(false, Point { x: 7, y: 8 })];\nlet r = Rect { min: pick(true, a[0]), max: fib(0, a[1]) };\nlet q = &r.max;\n*q = pick(true, r.min);\nfib(3, a[1]);\na[1] = fib(1, a[1]);\nr.max.x * 1000 + a[1].x * 100 + a[1].y * 10 + r.min.y\n}"
+        `shouldReturn` "55969"
+    it "7個以上の引数（スカラー・スライス・構造体の配列との混在）" $
+      compileSourceAndRun
+        "struct Point { x: i64, y: i64 }\nfn g(a: i64, p: Point, b: u8, s: &[i64], q: [Point; 2], c: i64, r: Point) -> Point {\nPoint { x: a + p.x + b as i64 + s[1] + q[1].y, y: c * r.y + s.len() as i64 }\n}\nfn main() -> i64 {\nlet s = [5, 6, 7];\nlet p = g(1, Point { x: 2, y: 3 }, 4, &s, [Point { x: 8, y: 9 }, Point { x: 10, y: 11 }], 12, Point { x: 13, y: 14 });\np.x * 1000 + p.y\n}"
+        `shouldReturn` "24171"
 
   describe "構造体（Driver）" $ do
     it "構造体は定義したソースの中だけで使え、同名の構造体があってもよい"
