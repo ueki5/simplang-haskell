@@ -148,8 +148,9 @@ data GlobalKind = GConst | GStatic
 data GlobalDecl = GlobalDecl Visibility GlobalKind String TypeExpr Expr
   deriving (Show, Eq)
 
--- 構造体の定義: 名前, フィールド(名前, 型)の列（宣言順）
-data StructDecl = StructDecl String [(String, TypeExpr)]
+-- 構造体の定義: 公開範囲, 名前, フィールド(公開範囲, 名前, 型)の列（宣言順）。
+-- 非公開のフィールドは、定義したソースの外では使えない
+data StructDecl = StructDecl Visibility String [(Visibility, String, TypeExpr)]
   deriving (Show, Eq)
 
 -- 1ソースファイル分のプログラム: 先頭の import の列（importを書いたソースからの相対パス）と、
@@ -178,7 +179,8 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- TUsize は配列の添字用の型で、表現・命令列は u64 と同一だが u64 とは別の型として扱う（Rust準拠）。
 -- TArray の要素型にはスライス・&str 以外の型を置ける（配列の配列も可）。
 -- TStruct は構造体。名前だけを持ち、フィールドと配置は compile 側の表（Structs）で引く。組み込みの型名でない型名は、
--- パース時にはすべて TStruct とし、定義の有無は compile 側で検査する（docs/step053.md 1.1）
+-- パース時にはすべて TStruct とし、定義の有無は compile 側で検査する（docs/step053.md 1.1）。
+-- compile 側で解決した型では、ほかのソースの構造体の名前は「モジュール名::名前」になる（docs/step056.md 1.1）
 -- TUnit はユニット型 `()`（値は `()` のみ。実行時は bool と同じく32bitスロットに常に0を格納する）
 -- TSlice T はスライス `&[T]`（先頭ポインタと長さの組。`[T]` 単独の型は持たない）
 -- 配列の長さの表現 n でパラメータ化している。ソース上の型（TypeExpr）は長さを定数式のまま持ち、
@@ -420,11 +422,10 @@ type Items = ([GlobalDecl], [FnDecl], [ExternFn], [StructDecl])
 parseItems :: [Token] -> Either String Items
 parseItems [] = Right ([], [], [], [])
 parseItems (TPub : rest) = case rest of
-  (t : _) | t `elem` [TFn, TConst, TStatic] -> parseItem Public rest
+  (t : _) | t `elem` [TFn, TConst, TStatic, TStructKw] -> parseItem Public rest
   -- Rust と同じく、公開範囲はブロックの中の宣言ごとに付ける
   (TExtern : _) -> Left "pub is not allowed on extern block (put pub on each declaration)"
-  (TStructKw : _) -> Left "pub struct is not supported"
-  _ -> Left "expected 'fn', 'const' or 'static' after pub"
+  _ -> Left "expected 'fn', 'const', 'static' or 'struct' after pub"
 parseItems tokens = parseItem Private tokens
 
 parseItem :: Visibility -> [Token] -> Either String Items
@@ -438,8 +439,8 @@ parseItem _ (TExtern : rest) = do
   (decls, rest') <- parseExternBlock rest
   (globals, fns, externs, structs) <- parseItems rest'
   Right (globals, fns, decls ++ externs, structs)
-parseItem _ (TStructKw : rest) = do
-  (decl, rest') <- parseStructDecl rest
+parseItem vis (TStructKw : rest) = do
+  (decl, rest') <- parseStructDecl vis rest
   (globals, fns, externs, structs) <- parseItems rest'
   Right (globals, fns, externs, decl : structs)
 parseItem _ (TImport : _) = Left "import must appear before other definitions"
@@ -453,9 +454,9 @@ parseGlobalItem vis kind keyword tokens = do
   Right (decl : globals, fns, externs, structs)
 
 -- struct-decl ::= 'struct' IDENT '{' field (',' field)* ','? '}'（先頭の 'struct' は呼び出し側で消費済み）
--- field       ::= IDENT ':' type
-parseStructDecl :: [Token] -> ParseResult StructDecl
-parseStructDecl tokens = do
+-- field       ::= 'pub'? IDENT ':' type
+parseStructDecl :: Visibility -> [Token] -> ParseResult StructDecl
+parseStructDecl vis tokens = do
   (name, rest) <- expectIdent tokens
   -- 組み込みの型名（str を含む）は定義できない
   case parseType name :: Either String Type of
@@ -464,14 +465,16 @@ parseStructDecl tokens = do
   rest' <- expectToken TLBrace rest
   (fields, rest'') <- parseBraceList field rest'
   when (null fields) $ Left ("empty struct is not supported: " ++ name)
-  Right (StructDecl name fields, rest'')
+  Right (StructDecl vis name fields, rest'')
   where
-    field ts = do
+    field (TPub : ts) = fieldOf Public ts
+    field ts = fieldOf Private ts
+    fieldOf fieldVis ts = do
       (name, rest) <- expectIdent ts
       case rest of
         (TColon : rest') -> do
           (ty, rest'') <- parseTypeAnnotation rest'
-          Right ((name, ty), rest'')
+          Right ((fieldVis, name, ty), rest'')
         _ -> Left ("expected ':' and type after field name: " ++ name)
 
 -- (item (',' item)* ','?)? '}'（'{' は呼び出し側で消費済み。構造体の定義とリテラルで共用する）

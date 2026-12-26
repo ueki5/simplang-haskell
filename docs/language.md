@@ -35,18 +35,19 @@ fn main() -> i64 {
 ```
 program     ::= import-decl* item*
 import-decl ::= 'import' STRING ';'
-item        ::= 'pub'? (fn-decl | const-decl | static-decl) | extern-block | struct-decl
+item        ::= 'pub'? (fn-decl | const-decl | static-decl | struct-decl) | extern-block
 fn-decl     ::= 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')' ('->' type)? block
 block       ::= '{' stmt* expr? '}'
 const-decl  ::= 'const' IDENT ':' type '=' expr ';'
 static-decl ::= 'static' IDENT ':' type '=' expr ';'
 extern-block ::= 'extern' STRING '{' extern-fn* '}'
-struct-decl ::= 'struct' IDENT '{' IDENT ':' type (',' IDENT ':' type)* ','? '}'
+struct-decl ::= 'struct' IDENT '{' field (',' field)* ','? '}'
+field       ::= 'pub'? IDENT ':' type
 extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')' ('->' type)? ';'
 ```
 
 - トップレベルには `import`、`fn` 定義、`const`/`static` の定義、`struct` の定義（→ 6.3）、`extern "C"` ブロック（→ 9）だけを書ける（文・式は書けない）。`import` は他の定義より前に書く
-- fn・const・static の定義には `pub` を付けられる。`pub` の定義だけを import したソースから使える（→ 8）
+- fn・const・static・struct の定義には `pub` を付けられる。`pub` の定義だけを import したソースから使える（→ 8）
 - `fn main()` がプログラムの入口。リンクする全ソースを通してちょうど1つ必要（→ 5.3）
 - fn・const・static・struct の宣言順に意味は無い（後で定義した fn も、相互再帰も呼べる。後で定義した const も参照できる）
 - コメント構文は無い
@@ -330,7 +331,7 @@ rs[1].min = rs[0].max;
   - 実引数・返す値には、構造体がある場所・リテラル・構造体を返すブロック・if・関数呼び出しを書ける（`add(add(p, q), q)`）。構造体を返す関数の呼び出しは、代入の右辺やリテラルのフィールド・配列の要素、式文にも書ける
   - 1回の呼び出しで構造体の大きさの2倍のスタックを使う。大きな構造体は `&Point` で渡すのがよい
   - main の戻り値と、`extern "C"` の関数の仮引数・戻り値には書けない（C の関数へは `&Point` で渡す）
-- 構造体は定義したソースの中だけで使える。`pub struct` は書けず、`pub` の fn・extern 宣言のシグネチャには（`&Point` の形でも）書けない（`struct type is not allowed in pub function signature: Point (f)`）。`pub static` の型にも（`&Point` の形でも）使えない（`struct type is not allowed in pub static: Point (S)`）
+- **公開範囲**：`pub struct` にすると、import したソースからも使える。フィールドは既定で非公開で、フィールドごとに `pub` を付ける（→ 8）
 - **static** の型に、構造体・構造体の配列・構造体へのポインタを使える（`static ORIGIN: Point = Point { x: 1, y: 2 };`。→ 7）。const の型には使えない
 
 ## 7. 定数（const）とグローバル変数（static）
@@ -379,13 +380,18 @@ import "lib/util.sl";
 fn main() -> i64 { add(1) }     // BASE は非公開なので main.sl からは使えない
 ```
 
-- ソースの先頭に `import "相対パス";` を書くと、そのソースに定義された **`pub` の** fn・const・static を使える
+- ソースの先頭に `import "相対パス";` を書くと、そのソースに定義された **`pub` の** fn・const・static・構造体を使える
 - `pub` の無い定義は非公開で、定義したソースの中でだけ使える（import したソースから使うと `undeclared function: f` / `undeclared variable: X`）。同じソースの中では公開・非公開を問わず使え、pub の const が非公開の const を参照してもよい
 - 公開範囲が制御するのは名前で参照できる範囲だけで、pub の static・fn を通して得たポインタからは、非公開の static も読み書きできる
+- **構造体の公開**：`pub struct Counter { n: i64, pub step: i64 }` のように、構造体とフィールドのそれぞれに `pub` を付ける（Rust と同じ）
+  - `pub` の無いフィールドは、定義したソースの外では読み書きできない（`field n of struct geom::Counter is private`）。非公開のフィールドを持つ構造体は、外ではリテラルで作れない（`cannot construct geom::Counter: field n is private`）ので、作って返す pub の fn を用意する。コピー・値渡し・値返しはできる
+  - pub の fn・extern 宣言・static の型と、`pub struct` の pub のフィールドの型には、（`&Secret` の形でも）非公開の構造体を書けない（`private struct in public interface: Secret (f)`）
+  - 別々のソースの同名の構造体は別の型になる。エラーメッセージでは、ほかのソースの構造体を `geom::Point` のように定義したソースのモジュール名を付けて表示する（ソースには書けない）
+  - 直接 import していないソースの構造体は、名前は使えないが、pub の fn の戻り値などで得た値は使える（`let p = make(); p.x`）
 - パスは import を書いたソースのディレクトリからの相対パスで、拡張子は `.sl`
 - 取り込むのは**直接** import したソースの定義だけ（import 先がさらに import しているソースの定義は使えない）。import 先の `main` は取り込まない
 - `extern "C"` ブロックの pub の宣言も、fn と同じく import したソースから呼べる（→ 9）
-- 自ソースと import 先の pub の定義、または import 先どうしの pub の定義が同名だとエラー（import 先の非公開の定義とは同名でもよい）。import の循環は許される
+- 自ソースと import 先の pub の定義、または import 先どうしの pub の定義が同名だとエラー（import 先の非公開の定義とは同名でもよい。構造体は構造体どうしで比べる）。import の循環は許される
 - 定数式からは import した const を参照できない（fn の本体からは参照できる）
 - 配列の長さに import した const を使えるのは fn 本体（let の型注釈・`[e; N]`）だけ。fn の仮引数・戻り値、extern 宣言、static の型の長さには使えない（`undeclared variable: SIZE`）。import 先の fn のシグネチャの長さは import 先の const で決まり、呼ぶ側は評価済みの型（`&[i64; 8]` など）で受け取る
 - 名前空間の構文（`util::add` のような修飾名）は無い。名前で参照できる範囲は、上の import の規則だけで決まる

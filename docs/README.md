@@ -72,3 +72,4 @@
 | [step053](step053.md) | 構造体の定義・フィールドの読み書き・コピー |
 | [step054](step054.md) | 構造体の値渡し・値返し |
 | [step055](step055.md) | 構造体の static |
+| [step056](step056.md) | ソースをまたぐ構造体（`pub struct`） |
