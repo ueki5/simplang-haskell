@@ -1,7 +1,7 @@
 module Main where
 
 import CodeGen (codegen)
-import Compiler (CompiledModule (..), FnSig (..), Instr (..), Loc (..), StaticInit (..), compile, mangle, moduleName, run)
+import Compiler (CompiledModule (..), FnSig (..), Instr (..), Loc (..), StaticData, StaticInit (..), StaticItem (..), compile, mangle, moduleName, run)
 import Control.Exception (bracket)
 import Control.Monad (when)
 import Data.ByteString qualified as BS
@@ -2144,9 +2144,11 @@ main = (setUtf8Encoding >>) . hspec $ do
               "    , statics =",
               "        [",
               "            ( \"_SL3lib1S\"",
-              "            , W64",
+              "            , 8",
               "            ,",
-              "                [ SInt 7 ]",
+              "                [ SVal W64",
+              "                    ( SInt 7 )",
+              "                ]",
               "            )",
               "        ]",
               "    , fns =",
@@ -2324,7 +2326,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "static X: i64 = 1;\nfn f() -> &i64 { &X }\nfn main() -> i64 { *f() }" `shouldSatisfy` isRight
     it "compileはstaticの初期値を返す" $
       compileStatics "const N: i32 = 2;\nstatic A: [i32; 3] = [1, -N, 3];\nstatic B: u32 = 4294967295;\nstatic C: bool = true;\nstatic D: [i64; 3] = [7; 3];"
-        `shouldBe` Right [(sym "A", W32, map SInt [1, -2, 3]), (sym "B", W32, [SInt 4294967295]), (sym "C", W32, [SInt 1]), (sym "D", W64, map SInt [7, 7, 7])]
+        `shouldBe` Right [flat (sym "A") W32 (map SInt [1, -2, 3]), flat (sym "B") W32 ([SInt 4294967295]), flat (sym "C") W32 ([SInt 1]), flat (sym "D") W64 (map SInt [7, 7, 7])]
     it "importしたconst/staticを参照できる" $
       (tokenize "fn main() -> i64 { N + X }" >>= parse >>= compile testModule Map.empty (Map.fromList [("N", (LConst 4, TyInt Signed W64)), ("X", (LStatic "X", TyInt Signed W64))]))
         `shouldBe` Right (CompiledModule [] [] (Just (TyInt Signed W64, [Push 4, LoadGlobal W64 "X", IAdd W64, Label ".Lfn_end0"])) [])
@@ -2471,28 +2473,28 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "&staticとstaticの配列の&T[i]をアドレスの定数にする" $
       compileStatics "static C: i64 = 0;\nstatic T: [i64; 4] = [1, 2, 3, 4];\nstatic P: &i64 = &C;\nstatic Q: &[i64; 4] = &T;\nstatic R: &i64 = &T[2];"
         `shouldBe` Right
-          [ (sym "C", W64, [SInt 0]),
-            (sym "T", W64, map SInt [1, 2, 3, 4]),
-            (sym "P", W64, [SAddr (sym "C") 0]),
-            (sym "Q", W64, [SAddr (sym "T") 0]),
-            (sym "R", W64, [SAddr (sym "T") 16])
+          [ flat (sym "C") W64 ([SInt 0]),
+            flat (sym "T") W64 (map SInt [1, 2, 3, 4]),
+            flat (sym "P") W64 ([SAddr (sym "C") 0]),
+            flat (sym "Q") W64 ([SAddr (sym "T") 0]),
+            flat (sym "R") W64 ([SAddr (sym "T") 16])
           ]
     it "32bitの配列の要素のオフセットは4バイト単位" $
       compileStatics "const I: usize = 1;\nstatic T: [u32; 3] = [0u32; 3];\nstatic P: &u32 = &T[I + 1];"
-        `shouldBe` Right [(sym "T", W32, map SInt [0, 0, 0]), (sym "P", W64, [SAddr (sym "T") 8])]
+        `shouldBe` Right [flat (sym "T") W32 (map SInt [0, 0, 0]), flat (sym "P") W64 ([SAddr (sym "T") 8])]
     it "ポインタの配列とポインタへのポインタ" $
       compileStatics "static A: i64 = 1;\nstatic B: i64 = 2;\nstatic PS: [&i64; 2] = [&A, &B];\nstatic P: &i64 = &B;\nstatic PP: &&i64 = &P;\nstatic QS: [&i64; 2] = [&A; 2];"
         `shouldBe` Right
-          [ (sym "A", W64, [SInt 1]),
-            (sym "B", W64, [SInt 2]),
-            (sym "PS", W64, [SAddr (sym "A") 0, SAddr (sym "B") 0]),
-            (sym "P", W64, [SAddr (sym "B") 0]),
-            (sym "PP", W64, [SAddr (sym "P") 0]),
-            (sym "QS", W64, [SAddr (sym "A") 0, SAddr (sym "A") 0])
+          [ flat (sym "A") W64 ([SInt 1]),
+            flat (sym "B") W64 ([SInt 2]),
+            flat (sym "PS") W64 ([SAddr (sym "A") 0, SAddr (sym "B") 0]),
+            flat (sym "P") W64 ([SAddr (sym "B") 0]),
+            flat (sym "PP") W64 ([SAddr (sym "P") 0]),
+            flat (sym "QS") W64 ([SAddr (sym "A") 0, SAddr (sym "A") 0])
           ]
     it "後で宣言したstaticのアドレスも書ける" $
       compileStatics "static P: &bool = &B;\nstatic B: bool = true;"
-        `shouldBe` Right [(sym "P", W64, [SAddr (sym "B") 0]), (sym "B", W32, [SInt 1])]
+        `shouldBe` Right [flat (sym "P") W64 ([SAddr (sym "B") 0]), flat (sym "B") W32 ([SInt 1])]
     it "ポインタ型のstaticの読み書きはLoadGlobal/StoreGlobal W64になる" $
       (\(_, _, is) -> is) <$> compileSource "static X: i64 = 1;\nstatic Y: i64 = 2;\nstatic P: &i64 = &X;\nfn main() -> i64 { P = &Y; *P }"
         `shouldBe` Right [LoadGlobalAddr (sym "Y"), StoreGlobal W64 (sym "P"), LoadGlobal W64 (sym "P"), LoadInd W64, Label ".Lfn_end0"]
@@ -2597,7 +2599,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       asm `shouldNotContain` ".globl helper"
       asm `shouldContain` "helper:"
     it "公開するstaticにだけ.globlを付ける" $ do
-      let asm = codegen ["X"] [("X", W64, [SInt 1]), ("Y", W64, [SInt 2])] [] Nothing
+      let asm = codegen ["X"] [flat "X" W64 ([SInt 1]), flat "Y" W64 ([SInt 2])] [] Nothing
       asm `shouldContain` ".globl X"
       asm `shouldNotContain` ".globl Y"
       asm `shouldContain` "Y:\n    .quad 2"
@@ -2695,7 +2697,7 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "fn・staticの公開シンボルはモジュール名でマングリングし、mainは含めない" $
       cmPublic <$> compileAs "util" libSrc `shouldBe` Right ["_SL4util1f", "_SL4util1X"]
     it "staticの初期値とアドレスの定数はシンボル名を使う" $
-      cmStatics <$> compileAs "util" libSrc `shouldBe` Right [("_SL4util1X", W64, [SInt 1]), ("_SL4util1P", W64, [SAddr "_SL4util1X" 0])]
+      cmStatics <$> compileAs "util" libSrc `shouldBe` Right [flat "_SL4util1X" W64 ([SInt 1]), flat "_SL4util1P" W64 ([SAddr "_SL4util1X" 0])]
     it "fnの定義・呼び出し・staticの参照はシンボル名を使う" $
       cmFns <$> compileAs "util" libSrc
         `shouldBe` Right
@@ -3414,7 +3416,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "const N: usize = 4;\nfn main() -> i64 {\nlet a: [i64; N] = [0; 4];\nlet p: &[i64; 4] = &a;\np[3]\n}" `shouldSatisfy` isRight
     it "staticの型と初期値の長さをconstで書ける" $
       compileStatics "const N: usize = 3;\nstatic T: [i32; N + 1] = [9; N + 1];\nfn main() {}"
-        `shouldBe` Right [(sym "T", W32, replicate 4 (SInt 9))]
+        `shouldBe` Right [flat (sym "T") W32 (replicate 4 (SInt 9))]
     it "externの宣言の長さをconstで書ける" $
       compileSource "const N: usize = 2;\nextern \"C\" { fn g(p: &[i64; N]) -> i64; }\nfn main() -> i64 {\nlet a: [i64; 2] = [1, 2];\ng(&a)\n}" `shouldSatisfy` isRight
 
@@ -3623,7 +3625,7 @@ main = (setUtf8Encoding >>) . hspec $ do
         `shouldBe` Right ([], u8, [Push 44, Label ".Lfn_end0"])
     it "u8のstaticの配列" $
       compileStatics "static T: [u8; 3] = [1, 2, 255];\nfn main() {}"
-        `shouldBe` Right [(sym "T", W8, [SInt 1, SInt 2, SInt 255])]
+        `shouldBe` Right [flat (sym "T") W8 ([SInt 1, SInt 2, SInt 255])]
     it "u8を返すCの関数の戻り値はIZext8で揃える" $
       compileSource "extern \"C\" { fn g() -> u8; }\nfn main() -> u8 { g() }"
         `shouldBe` Right ([], u8, [ICall "g" 0 1, IZext8, Label ".Lfn_end0"])
@@ -3663,7 +3665,7 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "u8の仮引数はレジスタの下位8bitからストアする" $
       codegen [] [] [("f", TyInt Unsigned W8, [StoreArg 0 W8 (-1), Load W8 (-1)])] Nothing `shouldContain` "movb  %dil, -1(%rbp)"
     it "u8のstaticは.byteで置く" $
-      codegen [] [("T", W8, [SInt 1, SInt 255])] [] Nothing `shouldContain` ".byte 1, 255"
+      codegen [] [flat "T" W8 ([SInt 1, SInt 255])] [] Nothing `shouldContain` ".byte 1, 255"
     it "mainのu8の戻り値は%uで表示する" $
       codegenMain [] (TyInt Unsigned W8) [Push 1] `shouldContain` ".LfmtU32(%rip)"
 
@@ -4606,9 +4608,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       inMain "p < p;" `shouldBe` Left "cannot compare structs"
       inMain "let a = [p, p]; a == a;" `shouldBe` Left "cannot compare structs"
       inMain "&p == &p;" `shouldBe` Right ()
-    it "static・const・pubとexternのシグネチャ" $ do
-      compileSource "struct Point { x: i64, y: i64 }\nstatic S: Point = Point { x: 1, y: 2 };\nfn main() {}" `shouldBe` Left "invalid type for static: S"
-      compileSource "struct Point { x: i64, y: i64 }\nstatic S: &Point = 0;\nfn main() {}" `shouldBe` Left "invalid type for static: S"
+    it "const・pubとexternのシグネチャ" $ do
       compileSource "struct Point { x: i64, y: i64 }\nconst C: Point = 0;\nfn main() {}" `shouldBe` Left "invalid type for constant: C"
       compileSource "struct Point { x: i64, y: i64 }\npub fn f(p: &Point) {}\nfn main() {}" `shouldBe` Left "struct type is not allowed in pub function signature: Point (f)"
       compileSource "struct Point { x: i64, y: i64 }\nextern \"C\" { pub fn f(p: &Point); }\nfn main() {}" `shouldBe` Left "struct type is not allowed in pub function signature: Point (f)"
@@ -4653,7 +4653,7 @@ main = (setUtf8Encoding >>) . hspec $ do
         `shouldReturn` (ExitFailure 1, "index out of bounds")
 
   describe "構造体の値渡し・値返し（compile）" $ do
-    let compileSource src = tokenize src >>= parse >>= compileMain
+    let compileSource source = tokenize source >>= parse >>= compileMain
         src = "struct P { x: i64, t: u8 }\nfn f(p: P) -> u8 { p.t }\nfn main() -> u8 { let p = P { x: 1, t: 2 }; f(p) }"
     it "呼ばれる側は、渡されたアドレスの先から仮引数の領域へ末端の値ごとに写す" $
       fmap (\(fns, _, _) -> fns) (compileSource src)
@@ -4714,6 +4714,74 @@ main = (setUtf8Encoding >>) . hspec $ do
         "struct Point { x: i64, y: i64 }\nfn g(a: i64, p: Point, b: u8, s: &[i64], q: [Point; 2], c: i64, r: Point) -> Point {\nPoint { x: a + p.x + b as i64 + s[1] + q[1].y, y: c * r.y + s.len() as i64 }\n}\nfn main() -> i64 {\nlet s = [5, 6, 7];\nlet p = g(1, Point { x: 2, y: 3 }, 4, &s, [Point { x: 8, y: 9 }, Point { x: 10, y: 11 }], 12, Point { x: 13, y: 14 });\np.x * 1000 + p.y\n}"
         `shouldReturn` "24171"
 
+  describe "構造体の static（compile・codegen）" $ do
+    let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule Map.empty Map.empty)
+        padded = [SVal W8 (SInt 1), SPad 7, SVal W64 (SInt 2), SVal W8 (SInt 3), SPad 3, SVal W32 (SInt (-4)), SVal W32 (SInt 1), SPad 4]
+    it "オフセットの順に並べ、フィールドの間と末尾をパディングで埋める" $ do
+      compileStatics "struct M { a: u8, b: i64, c: u8, d: i32, e: bool }\nstatic S: M = M { d: -4, a: 1, e: true, b: 2, c: 3 };\nfn main() {}"
+        `shouldBe` Right [(sym "S", 8, padded)]
+      compileStatics "struct P { a: i32, b: u8 }\nstatic S: [P; 2] = [P { a: 1, b: 2 }; 2];\nfn main() {}"
+        `shouldBe` Right [(sym "S", 4, concat (replicate 2 [SVal W32 (SInt 1), SVal W8 (SInt 2), SPad 3]))]
+    it "フィールドのアドレスの定数（後で定義する static・自分自身も指せる）" $
+      compileStatics "struct P { a: u8, b: [i32; 2] }\nstruct N { p: &i32, next: &N }\nstatic S: N = N { p: &T[1].b[1], next: &S };\nstatic T: [P; 2] = [P { a: 0, b: [0; 2] }; 2];\nfn main() {}"
+        `shouldBe` Right
+          [ (sym "S", 8, [SVal W64 (SAddr (sym "T") 20), SVal W64 (SAddr (sym "S") 0)]),
+            (sym "T", 4, concat (replicate 2 [SVal W8 (SInt 0), SPad 3, SVal W32 (SInt 0), SVal W32 (SInt 0)]))
+          ]
+    it "同じ幅の値が続く間は1行にまとめ、パディングは .zero で出力する" $
+      codegen [] [("S", 8, padded)] [] Nothing
+        `shouldContain` "    .balign 8\nS:\n    .byte 1\n    .zero 7\n    .quad 2\n    .byte 3\n    .zero 3\n    .long -4, 1\n    .zero 4\n"
+
+  describe "構造体の static（意味論エラー）" $ do
+    let compileSource body = fmap (const ()) (tokenize (decls ++ body ++ "\nfn main() {}") >>= parse >>= compileMain)
+        decls = "struct Point { x: i64, y: i64 }\nstruct Size { x: i64, y: i64 }\nstruct R { p: &i64 }\nstatic G: i64 = 1;\n"
+        notConst = Left "initializer of S is not a constant expression"
+    it "リテラルの誤り" $ do
+      compileSource "static S: Point = Point { x: 1 };" `shouldBe` Left "missing field in Point: y"
+      compileSource "static S: Point = Point { x: 1, y: 2, x: 3 };" `shouldBe` Left "field specified more than once: x (Point)"
+      compileSource "static S: Point = Point { x: 1, y: 2, z: 3 };" `shouldBe` Left "no field named z in Point"
+      compileSource "static S: Point = Size { x: 1, y: 2 };" `shouldBe` Left "type mismatch: expected Point, found Size"
+      compileSource "static S: Point = Foo { x: 1 };" `shouldBe` Left "undeclared struct: Foo"
+      compileSource "static S: Point = Point { x: 1, y: true };" `shouldBe` Left "type mismatch: expected i64, found bool"
+    it "定数式でない初期値" $ do
+      compileSource "static S: Point = 0;" `shouldBe` notConst
+      compileSource "static T: Point = Point { x: 1, y: 2 };\nstatic S: Point = T;" `shouldBe` notConst
+      compileSource "static S: Point = Point { x: G, y: 2 };" `shouldBe` notConst
+      compileSource "static S: i64 = Point { x: 1, y: 2 };" `shouldBe` notConst
+      compileSource "static S: &Point = 0;" `shouldBe` notConst
+    it "フィールドのアドレスの定数の誤り" $ do
+      compileSource "static T: Point = Point { x: 1, y: 2 };\nstatic S: &i64 = &T.z;" `shouldBe` Left "no field named z in Point"
+      compileSource "static T: Point = Point { x: 1, y: 2 };\nstatic S: &i32 = &T.x;" `shouldBe` Left "type mismatch: expected &i32, found &i64"
+      compileSource "static S: &i64 = &G.x;" `shouldBe` Left "no field named x for type i64"
+      compileSource "static T: Point = Point { x: 1, y: 2 };\nstatic P: &Point = &T;\nstatic S: &i64 = &P.x;" `shouldBe` notConst
+    it "pub static・const・ローカルを指すポインタの代入" $ do
+      compileSource "pub static S: Point = Point { x: 1, y: 2 };" `shouldBe` Left "struct type is not allowed in pub static: Point (S)"
+      compileSource "static T: Point = Point { x: 1, y: 2 };\npub static S: [&Point; 1] = [&T];" `shouldBe` Left "struct type is not allowed in pub static: Point (S)"
+      compileSource "const S: Point = Point { x: 1, y: 2 };" `shouldBe` Left "invalid type for constant: S"
+      compileSource "static S: R = R { p: &G };\nfn f() { let x = 1; S.p = &x; }" `shouldBe` Left "cannot store reference to local variable in static: S"
+
+  describe "compile + codegen + gcc（構造体の static の結合テスト）" $ do
+    it "フィールドのアドレス・自分を指すポインタ・コピー（sample/samp055-0.sl）" $
+      compileSourceAndRun
+        "struct Point { x: i64, y: i64 }\nstruct Item { id: u8, pos: Point, next: &Item }\n\nstatic ORIGIN: Point = Point { x: 1, y: 2 };\nstatic PX: &i64 = &ORIGIN.x;\nstatic ITEMS: [Item; 2] = [\n    Item { id: 1, pos: Point { x: 3, y: 4 }, next: &ITEMS[1] },\n    Item { id: 2, pos: Point { x: 5, y: 6 }, next: &ITEMS[1] }\n];\n\nfn sum(p: &Item) -> i64 {\n    let s = p.pos.x;\n    while p != p.next { p = p.next; s = s + p.pos.x; }\n    s\n}\n\nfn main() -> i64 {\n    *PX = 10;\n    ORIGIN.y = ITEMS[0].pos.y;\n    let o = ORIGIN;\n    sum(&ITEMS[0]) * 100 + o.x + o.y\n}\n"
+        `shouldReturn` "814"
+    it "幅の混在とパディング・配列のフィールド・[e; N]" $
+      compileSourceAndRun
+        "const N: usize = 3;\nstruct M { a: u8, b: i64, c: u8, d: i32, e: bool, f: (), items: [u8; N] }\nstatic MS: [M; 3] = [M { items: [1, 2, N as u8], a: 1, b: 2, c: 3, d: -4, e: true, f: () }; 3];\nstatic G: i64 = 77;\nfn main() -> i64 {\nMS[1] = M { a: 255, b: -1, c: 254, d: -1, e: false, f: (), items: [9; N] };\nlet s = 0;\nlet i: usize = 0;\nwhile i < 3 { if MS[i].e { s = s + MS[i].a as i64 + MS[i].b + MS[i].c as i64 + MS[i].d as i64 + MS[i].items[2] as i64; } i = i + 1; }\ns * 1000 + MS[1].items.len() as i64 * 100 + G + MS[1].a as i64\n}"
+        `shouldReturn` "10632"
+    it "互いを指すstatic・構造体の配列の配列・値渡しと値返し・行のコピー" $
+      compileSourceAndRun
+        "struct Point { x: i64, y: i64 }\nstruct Node { v: i64, next: &Node }\nstatic A: Node = Node { v: 1, next: &B };\nstatic B: Node = Node { next: &A, v: 2 };\nstatic T: [[Point; 2]; 2] = [[Point { x: 1, y: 2 }; 2], [Point { x: 3, y: 4 }, Point { x: 5, y: 6 }]];\nstatic PY: &i64 = &T[1][1].y;\nstatic S: Point = Point { x: 0, y: 0 };\nfn swap(p: Point) -> Point { Point { x: p.y, y: p.x } }\nfn main() -> i64 {\nS = swap(T[1][0]);\n*PY = 9;\nT[0] = T[1];\nS.x = S.x + T[0][1].y;\nlet n = A.next.next.next.v;\nS = swap(S);\nn * 1000 + S.x * 100 + S.y\n}"
+        `shouldReturn` "2313"
+    it "非公開の構造体の static を持つソースを import できる"
+      $ withSources
+        [ ("main.sl", "import \"lib.sl\";\nstruct P { a: u8, b: i64 }\nstatic S: P = P { a: 1, b: 2 };\nfn main() -> i64 { S.b * 10 + f() }"),
+          ("lib.sl", "const N: usize = 2;\nstruct P { v: [i64; N] }\nstatic S: P = P { v: [3, 4] };\npub fn f() -> i64 { S.v[1] }")
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
+        readProcess (dir </> "prog") [] "" `shouldReturn` "24\n"
+
   describe "構造体（Driver）" $ do
     it "構造体は定義したソースの中だけで使え、同名の構造体があってもよい"
       $ withSources
@@ -4727,6 +4795,10 @@ main = (setUtf8Encoding >>) . hspec $ do
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"
+
+-- 幅の揃った値だけを並べた static の初期値（構造体でない static）
+flat :: String -> Width -> [StaticInit] -> StaticData
+flat name w vs = (name, case w of W64 -> 8; W32 -> 4; W8 -> 1, map (SVal w) vs)
 
 -- テストのソース（testModule）で定義した fn・static のシンボル名
 sym :: String -> String

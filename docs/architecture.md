@@ -72,7 +72,8 @@ data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fs
 type FnSigs  = Map String FnSig             -- fn 名 → シグネチャ
 type Globals = Map String (Loc, Type)       -- const/static 名 → (LConst 値 / LStatic 名, 型)
 data StaticInit = SInt Int | SAddr String Int   -- static の初期値の要素：整数 / アドレスの定数（シンボル名, バイトオフセット）
-type StaticData = (String, Width, [StaticInit])  -- static の初期値（シンボル名, 要素の格納幅, 値の列）
+data StaticItem = SVal Width StaticInit | SPad Int   -- 静的領域に並べるもの：格納幅を持つ値 / 構造体のパディング（バイト数）
+type StaticData = (String, Int, [StaticItem])    -- static の初期値（シンボル名, アラインメント, 値とパディングの列）
 data CompiledModule = CompiledModule { cmStatics :: [StaticData], cmFns :: [(String, Type, [Instr])], cmMain :: Maybe (Type, [Instr]) }  -- fn は (名前, 戻り値の型, 命令列)
 data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | PushStr [Int] | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ。PushStr は文字列リテラルのバイト列の先頭アドレスを積む）
 ```
@@ -101,8 +102,8 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 
 ### 5.1 二パス構成
 
-1. `buildGlobals modName structNames`：（`structNames` は同じソースの構造体名。型に現れる名前の検査に使う）全 const/static の宣言から `Globals` と static の初期値を作る（→ 5.9）。初期値は元の名前で評価し、static の場所（`LStatic`）・初期値（`StaticData`）・アドレスの定数（`SAddr`）の名前を最後にシンボル名へ置き換える
-   続けて `buildStructs ownGlobals` が構造体の表 `Structs` を作る。フィールドの型の配列の長さを 1 の const で解決し、値として含む構造体を先に配置する深さ優先でオフセットを決める（配置中の構造体に戻ってきたら `recursive struct has infinite size`）
+1. `buildGlobals modName structDecls`：全 const/static と構造体の宣言から、`Globals`・構造体の表 `Structs`・static の初期値を作る（→ 5.9）。構造体の配置は const に（フィールドの配列の長さ）、static は構造体の配置に依存するので、const → 構造体 → static の順に評価する。初期値は元の名前で評価し、static の場所（`LStatic`）・初期値（`StaticData`）・アドレスの定数（`SAddr`）の名前を最後にシンボル名へ置き換える
+   構造体の表は `buildStructs` が作る。フィールドの型の配列の長さを同じソースの const で解決し、値として含む構造体を先に配置する深さ優先でオフセットを決める（配置中の構造体に戻ってきたら `recursive struct has infinite size`）
 2. `buildFnSigs modName structNames ownGlobals`：pub の fn・extern のシグネチャでの構造体の使用（`checkNoPubStruct`）はエラーにする。全 fn の宣言から `FnSigs` を作る。仮引数・戻り値の型の配列の長さは、同じソースのグローバル（1 の結果）で解決する（→ 5.10）。シンボル名は `mangle modName name`（main は `main` のまま。→ 6「シンボル名」）。重複定義・`main` の引数なし（`validateFnShapes`）と、`main` の戻り値のスライス・配列・構造体の禁止を検査する。本体は見ないので宣言順に依存しない。`extern "C"` の宣言（`progExterns`）も同じ表に入れる（`validateExterns`：fn・他の宣言との重複、`main` の禁止、型の制限。`fsSymbol` は宣言した名前そのまま、`fsExtern = True`）
 3. `compile modName importedSigs importedGlobals prog`：自ソースと import 先の fn シグネチャ（`main` を除く）・グローバルをマージし（fn・const・static は同じ名前空間で、同名はエラー）、各 fn の本体を `compileFnDecl` でコンパイルする。仮引数・戻り値の型は AST ではなく `FnSigs`（解決済み）から取る。結果の `CompiledModule` の fn の名前（`cmFns`）と、`.globl` にする pub の fn・static の名前（`cmPublic`）はシンボル名。名前解決・エラーメッセージには元の名前を使う
 
@@ -201,12 +202,13 @@ main の有無は `compile` では検査しない（main の無いソースも�
 
 ### 5.9 const/static と定数式の評価
 
-- `buildGlobals` が型（const はスカラー、static はスカラーとその配列）と名前の重複を検査し、初期値を評価する
+- `buildGlobals` が型（const はスカラー、static はスカラー・ポインタ・構造体とその配列。構造体を含む型の pub static はエラー）と名前の重複を検査し、初期値を評価する
 - 定数式は `checkConstExpr` が AST で検査する（リテラル・変数参照・単項/二項演算・キャストのみ。static の参照は不可）
 - const は `evalConst` が依存する const を深さ優先で先に評価する（評価中の const に戻ってきたら循環エラー）。参照できるのは同じソースの const だけ
 - 評価は、評価済みの const だけを含む Env で `compileExprTyped` にかけて命令列にし、VM（`run`、→ 8）で実行する。型検査・ラップアラウンドは通常の式と同じになる。結果は型の正規形（i32 は符号拡張、u8・u32 はゼロ拡張）に揃える
-- static の配列は要素ごとに評価する（`[e; N]` は e を1回評価して N 個並べる。配列の配列は末端の値の並びへ平らにする）
-- ポインタ型の要素は `evalAddrConst` がアドレスの定数として評価する。受け付けるのは同じソースの static の `&X`（`SAddr X 0`）と `&T[i]`・`&T[i][j]`（`SAddr T (i × 要素のバイト数)`。段ごとに足す。i は `evalConstExpr` で usize として評価し、範囲を検査する）。アドレスはロード時まで決まらないので VM は使わない
+- static の配列は要素ごとに評価する（`[e; N]` は e を1回評価して N 個並べる。配列の配列は末端の値の並びへ平らにする）。構造体はフィールドごとに評価する。リテラルの検査（`structLitPlaces`）は fn の中の `compileStructLit` と共用する
+- `evalStatic` は末端の値を（先頭からのオフセット, 格納サイズ, 値）の並びとして求め、オフセットの順に並べて、隙間と末尾をパディング（`SPad`）で埋める。codegen は構造体の配置を知らなくてよい
+- ポインタ型の要素は `evalAddrConst` がアドレスの定数として評価する。受け付けるのは同じソースの static の `&X`（`SAddr X 0`）と `&T[i]`・`&T[i][j]`・`&S.x`（`SAddr T (i × 要素のバイト数)`。添字・フィールドの段ごとにオフセットを足す。i は `evalConstExpr` で usize として評価し、範囲を検査する）。アドレスはロード時まで決まらないので VM は使わない
 - const の型はスカラーだけなので長さを含まない（`traverse (const Nothing)` で変換できなければ `invalid type for constant`）。static の型と `[e; N]` の長さは、const を評価した後に同じソースの const（と、長さに書けば「定数でない」とするための static）だけの Env で解決する
 
 ### 5.10 配列の長さの解決
@@ -238,7 +240,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - **main**：他の fn と同じく `compileFnDecl` でコンパイルするが、`ret` の代わりに戻り値を型に応じたフォーマットで `printf` して終了するエピローグで終わる（`epilogue`）。そのため main は呼び出せない
 - **シンボル名（名前マングリング）**：fn（main を除く）・static は `mangle modName name` = `_SL` ＋ 長さ付きのモジュール名 ＋ 長さ付きの名前（数字か `_` で始まる要素は長さの後に区切りの `_` を挟む。Rust の v0 方式と同じ）。モジュール名はソースの basename の `-` を `_` に置き換えたもの（`moduleName`。英数字と `_` 以外が残ればエラー）。ユーザーのシンボルはすべて `_SL` で始まるので、ランタイムが呼ぶ libc の `puts`/`exit`/`printf` と衝突しない（docs/step039.md）
 - **シンボル**：pub の fn・static と main だけを `.globl` で公開する（`codegen` が `cmPublic` を受け取る）。非公開の fn・static はファイルローカルなシンボルになり、ほかのオブジェクトと同名でも衝突しない。`call` の対象や参照した static が未定義なら外部参照になる。`.L` ラベル（rodata の `.Lfmt64` 等を含む）はファイルローカルで、ユーザーのシンボルと衝突しない
-- **static**：`.data` セクションに（pub なら `.globl` と）`.balign`・`.quad`（64bit）／`.long`（32bit）／`.byte`（8bit）で初期値を置き（`dataSection`。アドレスの定数は `.quad X` / `.quad T+16` と書き、PIE でもロード時の再配置で解決される）、RIP 相対（`name(%rip)`）で読み書きする。32bit の読み出しは `movslq` で、u32 は `loadFixup` でゼロ拡張し直す。8bit は `movzbq` で読み、`movb` で書く
+- **static**：`.data` セクションに（pub なら `.globl` と）`.balign`・`.quad`（64bit）／`.long`（32bit）／`.byte`（8bit）で初期値を（同じ幅の値が続く間は1行にまとめて）、`.zero` でパディングを置き（`dataSection`。アドレスの定数は `.quad X` / `.quad T+16` と書き、PIE でもロード時の再配置で解決される）、RIP 相対（`name(%rip)`）で読み書きする。32bit の読み出しは `movslq` で、u32 は `loadFixup` でゼロ拡張し直す。8bit は `movzbq` で読み、`movb` で書く
 - **共通部**：エラー処理（`.Ldiv_zero_error`、`.Lindex_error`：メッセージを `puts` して `exit(1)`。`runtimeErrors`）と rodata（`rodataSection`）はファイルごとに1回出力する。末尾にスタックを実行不可にする `.note.GNU-stack` を置く
 - **文字列リテラル**：`codegen` がファイル内の `PushStr` のバイト列を出現順に集め（同じ内容は1つにまとめる）、`.LstrLit0`・`.LstrLit1`… のラベルを振って `.rodata` に `.byte …, 0`（末尾に NUL）で置く（`strLitSection`。`.s` は常に ASCII になる）。`genBody` はバイト列からラベルを引く関数を受け取り、`PushStr` を `leaq .LstrLitN(%rip), %rax` にする
 - **main の &str**：`printf("%.*s\n", 長さ, 先頭ポインタ)` で表示する（`.LfmtStr`）

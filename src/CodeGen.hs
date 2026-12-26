@@ -1,7 +1,7 @@
 module CodeGen (codegen) where
 
-import Compiler (Instr (..), StaticData, StaticInit (..), slotCount)
-import Data.List (elemIndex, intercalate, mapAccumL, nub)
+import Compiler (Instr (..), StaticData, StaticInit (..), StaticItem (..), slotCount)
+import Data.List (elemIndex, groupBy, intercalate, mapAccumL, nub)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe)
@@ -176,12 +176,16 @@ dataSection :: [String] -> [StaticData] -> [String]
 dataSection _ [] = []
 dataSection public statics = "    .section .data" : concatMap genStatic statics
   where
-    genStatic (name, w, vs) =
+    genStatic (name, align, items) =
       globl public name
-        ++ [ "    .balign " ++ show (widthBytes w),
-             name ++ ":",
-             "    " ++ directive w ++ " " ++ intercalate ", " (map initValue vs)
-           ]
+        ++ ["    .balign " ++ show align, name ++ ":"]
+        ++ map genItems (groupBy sameWidth items)
+    -- 同じ幅の値が続く間は1行にまとめる。構造体のパディングは .zero で置く
+    sameWidth (SVal w1 _) (SVal w2 _) = w1 == w2
+    sameWidth _ _ = False
+    genItems items = case items of
+      (SVal w _ : _) -> "    " ++ directive w ++ " " ++ intercalate ", " [initValue v | SVal _ v <- items]
+      _ -> "    .zero " ++ show (sum [n | SPad n <- items])
     -- アドレスの定数はシンボル（＋オフセット）として書き、リンカ・ローダに埋めさせる
     initValue (SInt v) = show v
     initValue (SAddr sym 0) = sym
@@ -189,9 +193,6 @@ dataSection public statics = "    .section .data" : concatMap genStatic statics
     directive W64 = ".quad"
     directive W32 = ".long"
     directive W8 = ".byte"
-    widthBytes W64 = 8 :: Int
-    widthBytes W32 = 4
-    widthBytes W8 = 1
 
 -- 公開するシンボルなら .globl を出す（.globl の無いラベルはファイルローカルなシンボルになる）
 globl :: [String] -> String -> [String]
