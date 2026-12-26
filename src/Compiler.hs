@@ -1,10 +1,11 @@
-module Compiler (Instr (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticData, CompiledModule (..), compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, run) where
+module Compiler (Instr (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, run) where
 
 import Control.Monad (foldM, unless, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State (StateT, evalStateT, get, put)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int32)
+import Data.List (sortOn)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (listToMaybe, mapMaybe, maybeToList)
@@ -335,8 +336,12 @@ type Globals = Map String (Loc, Type)
 data StaticInit = SInt Int | SAddr String Int
   deriving (Show, Eq)
 
--- static の静的領域上の初期値: (シンボル名, 要素1個分の格納幅, 値の列（スカラーなら1個、配列なら要素数分）)
-type StaticData = (String, Width, [StaticInit])
+-- static の静的領域に並べるもの: 格納幅を持つ値、または構造体のパディング（バイト数）
+data StaticItem = SVal Width StaticInit | SPad Int
+  deriving (Show, Eq)
+
+-- static の静的領域上の初期値: (シンボル名, アラインメント, 先頭から隙間なく並べた値とパディングの列)
+type StaticData = (String, Int, [StaticItem])
 
 -- 1ソース分のコンパイル結果
 data CompiledModule = CompiledModule
@@ -365,8 +370,7 @@ compile modName importedSigs0 importedGlobals prog = do
   let fnDecls = progFns prog
   -- シグネチャの配列の長さに同じソースの const を使うため、グローバルを先に作る
   let structNames = [name | StructDecl name _ <- progStructs prog]
-  (ownGlobals, statics) <- buildGlobals modName structNames (progGlobals prog)
-  structs <- buildStructs ownGlobals (progStructs prog)
+  (ownGlobals, structs, statics) <- buildGlobals modName (progStructs prog) (progGlobals prog)
   ownSigs <- buildFnSigs modName structNames ownGlobals fnDecls (progExterns prog)
   -- fn・const・static は同じ名前空間を共有する
   case Map.keys (Map.intersection ownSigs ownGlobals) of
@@ -1200,13 +1204,15 @@ buildFnSigs modName structNames globals fnDecls externs = do
     checkArrayElem (TArray elemTy _) = checkArrayElem elemTy
     checkArrayElem _ = Right ()
 
--- 1ソース分の const/static の定義からグローバルの表と static の初期値を作る。
+-- 1ソース分の const/static・構造体の定義から、グローバルの表・構造体の表・static の初期値を作る。
 -- 型を検査し、初期値（定数式）をコンパイル時に評価する。定数式から参照できるのは同じソースの const だけで
 -- （import したソースの const は参照できない）、宣言順によらず参照できるよう依存する const を先に評価する
 -- static のシンボル名（場所・初期値・アドレスの定数）は、モジュール名 modName でマングリングする
-buildGlobals :: String -> [String] -> [GlobalDecl] -> Either String (Globals, [StaticData])
-buildGlobals modName structNames decls = do
-  mapM_ (\(GlobalDecl _ _ _ ty _) -> checkKnownTypes structNames ty) decls
+-- 構造体の配置は const に（フィールドの配列の長さ）、static の初期値は構造体の配置に依存するので、
+-- const → 構造体 → static の順に評価する（docs/step055.md 1.3）
+buildGlobals :: String -> [StructDecl] -> [GlobalDecl] -> Either String (Globals, Structs, [StaticData])
+buildGlobals modName structDecls decls = do
+  mapM_ (\(GlobalDecl _ _ _ ty _) -> checkKnownTypes [name | StructDecl name _ <- structDecls] ty) decls
   _ <- foldM addName Map.empty decls
   constDecls <- Map.fromList <$> mapM constDecl [(name, ty, e) | GlobalDecl _ GConst name ty e <- decls]
   let staticNames = [name | GlobalDecl _ GStatic name _ _ <- decls]
@@ -1214,37 +1220,41 @@ buildGlobals modName structNames decls = do
   -- static の型・初期値の配列の長さは、const を評価した後に同じソースの const で解決する
   -- （const の型は長さを含まないので循環しない）。static も入れておき、長さに書けば「定数でない」とする（型は使わない）
   let lenEnv = [Map.union (Map.map (\(v, ty) -> (LConst v, ty)) consts) (Map.fromList [(name, (LStatic name, TUnit)) | name <- staticNames])]
-  staticDecls <- mapM (\(name, tyExpr, e) -> (name,,e) <$> staticType lenEnv name tyExpr) [(name, ty, e) | GlobalDecl _ GStatic name ty e <- decls]
+  structs <- buildStructs (Map.unions lenEnv) structDecls
+  staticDecls <- mapM (\(vis, name, tyExpr, e) -> (name,,e) <$> staticType lenEnv vis name tyExpr) [(vis, name, ty, e) | GlobalDecl vis GStatic name ty e <- decls]
   let staticTypes = Map.fromList [(name, ty) | (name, ty, _) <- staticDecls]
-  statics <- mapM (evalStatic lenEnv consts staticTypes) staticDecls
+  statics <- mapM (evalStatic structs lenEnv consts staticTypes) staticDecls
   let globals =
         Map.union
           (Map.map (\(v, ty) -> (LConst v, ty)) consts)
           (Map.fromList [(name, (LStatic (symbol name), ty)) | (name, ty, _) <- staticDecls])
   -- 初期値の評価は元の名前で行い、最後にシンボル名へ置き換える
-  Right (globals, [(symbol name, w, map symbolInit vs) | (name, w, vs) <- statics])
+  Right (globals, structs, [(symbol name, align, map symbolItem items) | (name, align, items) <- statics])
   where
     symbol = mangle modName
-    symbolInit (SAddr x off) = SAddr (symbol x) off
-    symbolInit v = v
+    symbolItem (SVal w (SAddr x off)) = SVal w (SAddr (symbol x) off)
+    symbolItem item = item
     addName seen (GlobalDecl _ _ name _ _)
       | Map.member name seen = Left ("name already declared: " ++ name)
       | otherwise = Right (Map.insert name () seen)
-    -- const はメモリを持たず値を Push 1つで埋め込むためスカラーのみ。static はスカラー・ポインタとその配列
+    -- const はメモリを持たず値を Push 1つで埋め込むためスカラーのみ。static はスカラー・ポインタ・構造体とその配列
     -- （ポインタの初期値は static のアドレスの定数。evalAddrConst 参照）
     isScalar ty = isIntType ty || ty == TBool || ty == TUnit
     isStaticType (TArray elemTy _) = isStaticType elemTy
-    isStaticType ty = isScalar ty || isPtrType ty
-    -- 構造体を指すアドレスの定数は作れない（構造体の static が無い。docs/step053.md 1.6）
-    isPtrType (TPtr t) = null (structNamesIn t)
-    isPtrType _ = False
+    isStaticType (TPtr _) = True
+    isStaticType (TStruct _) = True
+    isStaticType ty = isScalar ty
     -- const の型はスカラーだけなので、配列の長さを含まない（解決に const の値を必要としない）
     constDecl (name, tyExpr, e) = case traverse (const Nothing) tyExpr of
       Just ty | isScalar ty -> Right (name, (ty, e))
       _ -> Left ("invalid type for constant: " ++ name)
-    staticType env name tyExpr = do
+    staticType env vis name tyExpr = do
       ty <- resolveType env tyExpr
-      if isStaticType ty then Right ty else Left ("invalid type for static: " ++ name)
+      unless (isStaticType ty) $ Left ("invalid type for static: " ++ name)
+      -- 型を名前で区別するため、別のソースにある同名の構造体と取り違える（checkNoPubStruct と同じ）
+      case structNamesIn ty of
+        (s : _) | vis == Public -> Left ("struct type is not allowed in pub static: " ++ s ++ " (" ++ name ++ ")")
+        _ -> Right ty
 
 -- const name を（依存する const を先に評価してから）評価し、評価済みの表へ加える。
 -- visiting は評価中の const の列で、そこへ戻ってきたら循環とする
@@ -1261,24 +1271,36 @@ evalConst constDecls staticNames visiting done name
         v <- evalConstExpr done' name ty e
         Right (Map.insert name (v, ty) done')
 
--- static の初期値を評価する（配列は要素ごと。[e; N] は e を1回評価して N 個並べる。配列の配列は末端の値の並びへ平らにする）。
+-- static の初期値を評価する（配列は要素ごと、構造体はフィールドごと。[e; N] は e を1回評価して N 個並べる）。
+-- 末端の値を（先頭からのオフセット, 格納サイズ, 値）の並びとして求め、オフセットの隙間をパディングで埋める（docs/step055.md 1.2）。
 -- staticTypes は同じソースの static の型の表（定数式からの参照の禁止と、アドレスの定数の解決に使う）。
 -- lenEnv は `[e; N]` の長さの評価に使う Env（同じソースの const と static）
-evalStatic :: Env -> Map String (Int, Type) -> Map String Type -> (String, Type, Expr) -> Either String StaticData
-evalStatic lenEnv consts staticTypes (name, ty, e) = (name,storageWidth ty,) <$> evalInit ty e
+evalStatic :: Structs -> Env -> Map String (Int, Type) -> Map String Type -> (String, Type, Expr) -> Either String StaticData
+evalStatic structs lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs ty,) . fillPadding 0 . sortOn (\(off, _, _) -> off) <$> evalInit ty e
   where
+    -- フィールドは任意の順に書けるので、オフセットの順に並べてから隙間を埋める（末尾は全体の大きさまで）
+    fillPadding pos [] = pad (stackBytes structs ty - pos)
+    fillPadding pos ((off, size, item) : rest) = pad (off - pos) ++ item : fillPadding (off + size) rest
+    pad n = [SPad n | n > 0]
+    shift n items = [(off + n, size, item) | (off, size, item) <- items]
     evalInit (TArray elemTy len) e1 = case e1 of
       ArrayLit es
         | length es /= len -> lengthMismatch len (length es)
-        | otherwise -> concat <$> mapM (evalInit elemTy) es
+        | otherwise -> concat <$> zipWithM (\i e2 -> shift (i * stackBytes structs elemTy) <$> evalInit elemTy e2) [0 ..] es
       ArrayRepeat e2 kExpr -> do
         k <- evalArrayLen lenEnv kExpr
         when (k /= len) $ lengthMismatch len k
-        concat . replicate len <$> evalInit elemTy e2
+        items <- evalInit elemTy e2
+        Right (concat [shift (i * stackBytes structs elemTy) items | i <- [0 .. len - 1]])
       _ -> Left "array must be initialized with an array literal"
-    evalInit elemTy e1 = (: []) <$> evalElem elemTy e1
+    evalInit structTy@(TStruct _) e1 = case e1 of
+      StructLit litName inits -> do
+        places <- structLitPlaces (Decls Map.empty structs) structTy litName inits
+        concat <$> zipWithM (\(off, fieldTy) (_, e2) -> shift off <$> evalInit fieldTy e2) places inits
+      _ -> Left ("initializer of " ++ name ++ " is not a constant expression")
+    evalInit elemTy e1 = (\v -> [(0, stackBytes structs elemTy, SVal (storageWidth elemTy) v)]) <$> evalElem elemTy e1
     -- ポインタ型の要素はアドレスの定数、それ以外は定数式として評価する
-    evalElem (TPtr pointeeTy) e1 = evalAddrConst consts staticTypes name pointeeTy e1
+    evalElem (TPtr pointeeTy) e1 = evalAddrConst structs consts staticTypes name pointeeTy e1
     evalElem elemTy e1 = do
       checkConstExpr (Map.keys staticTypes) name e1
       SInt <$> evalConstExpr consts name elemTy e1
@@ -1286,10 +1308,10 @@ evalStatic lenEnv consts staticTypes (name, ty, e) = (name,storageWidth ty,) <$>
       Left ("array length mismatch: expected " ++ show len ++ ", found " ++ show found)
 
 -- ポインタ型の static の初期値（アドレスの定数）を評価する。書けるのは同じソースの static の
--- `&X` と `&T[i]`・`&T[i][j]`（T は static の配列、i・j は定数式）だけ。アドレスはリンク時（PIEならロード時）まで決まらないため、
+-- `&X` と、そこから添字（定数式）・フィールドをたどった `&T[i]`・`&S.x`・`&T[i].x` などだけ。アドレスはリンク時（PIEならロード時）まで決まらないため、
 -- VM では評価せずシンボル名とバイトオフセットの組にする
-evalAddrConst :: Map String (Int, Type) -> Map String Type -> String -> Type -> Expr -> Either String StaticInit
-evalAddrConst consts staticTypes name pointeeTy expr = case expr of
+evalAddrConst :: Structs -> Map String (Int, Type) -> Map String Type -> String -> Type -> Expr -> Either String StaticInit
+evalAddrConst structs consts staticTypes name pointeeTy expr = case expr of
   AddrOf place -> do
     (x, off, ty) <- evalPlace place
     expectPointee ty
@@ -1306,8 +1328,16 @@ evalAddrConst consts staticTypes name pointeeTy expr = case expr of
           i <- evalConstExpr consts name TUsize idx
           when (toU64 i >= fromIntegral len) $
             Left ("index out of bounds: the length is " ++ show len ++ " but the index is " ++ show (toU64 i))
-          Right (x, off + i * stackBytes Map.empty elemTy, elemTy)
+          Right (x, off + i * stackBytes structs elemTy, elemTy)
         _ -> notConst
+    evalPlace (Field base field) = do
+      (x, off, baseTy) <- evalPlace base
+      case baseTy of
+        -- p.x（p はポインタの static）は p の値を読むので定数でない
+        TPtr _ -> notConst
+        _ -> do
+          (fieldOff, fieldTy) <- fieldOfType (Decls Map.empty structs) (Just baseTy) field
+          Right (x, off + fieldOff, fieldTy)
     evalPlace _ = notConst
     lookupTarget x = case Map.lookup x staticTypes of
       Just t -> Right t
@@ -1830,14 +1860,20 @@ compileArrayLit ctx ty dest initExpr = do
 -- 構造体リテラルを、フィールドを書いた順に書き込み先へ格納する（docs/step053.md 0）
 compileStructLit :: Ctx -> Type -> AggregateDest -> String -> [(String, Expr)] -> CompileM [Instr]
 compileStructLit ctx ty dest name inits = do
-  def <- lift (lookupStruct (ctxDecls ctx) name)
-  when (ty /= TStruct name) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ name)
-  _ <- lift (foldM addInit Map.empty inits)
-  offsets <- lift (mapM (fieldOfType (ctxDecls ctx) (Just ty) . fst) inits)
+  places <- lift (structLitPlaces (ctxDecls ctx) ty name inits)
+  concat <$> zipWithM (\(off, fieldTy) (_, e) -> writeValue ctx dest off fieldTy e) places inits
+
+-- 型 ty の位置に書かれた構造体リテラルの、各フィールドの (オフセット, 型) を書かれた順に返す。
+-- 構造体の型の一致と、フィールドの重複・未知・不足を検査する（static の初期値と共用）
+structLitPlaces :: Decls -> Type -> String -> [(String, Expr)] -> Either String [(Int, Type)]
+structLitPlaces decls ty name inits = do
+  def <- lookupStruct decls name
+  when (ty /= TStruct name) $ Left ("type mismatch: expected " ++ typeName ty ++ ", found " ++ name)
+  _ <- foldM addInit Map.empty inits
+  places <- mapM (fieldOfType decls (Just ty) . fst) inits
   case [f | (f, _, _) <- sdFields def, f `notElem` map fst inits] of
-    (f : _) -> failC ("missing field in " ++ name ++ ": " ++ f)
-    [] -> pure ()
-  concat <$> zipWithM (\(off, fieldTy) (_, e) -> writeValue ctx dest off fieldTy e) offsets inits
+    (f : _) -> Left ("missing field in " ++ name ++ ": " ++ f)
+    [] -> Right places
   where
     addInit seen (field, _)
       | Map.member field seen = Left ("field specified more than once: " ++ field ++ " (" ++ name ++ ")")

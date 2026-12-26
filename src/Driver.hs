@@ -233,7 +233,7 @@ importedSigs m = do
     modName <- inFile (modPath im) (moduleNameOf im)
     let structNames = [name | StructDecl name _ <- progStructs (modProgram im)]
     -- シグネチャの配列の長さは import 先自身の const で解決するので、グローバルを先に作る
-    (globals, _) <- inFile (modPath im) (buildGlobals modName structNames (progGlobals (modProgram im)))
+    (globals, _, _) <- inFile (modPath im) (buildGlobals modName (progStructs (modProgram im)) (progGlobals (modProgram im)))
     sigs <- inFile (modPath im) (buildFnSigs modName structNames globals (progFns (modProgram im)) (progExterns (modProgram im)))
     let pubNames = Map.fromList [(name, ()) | name <- publicNames (modProgram im)]
     pure (modPath im, Map.delete "main" (Map.intersection sigs pubNames), Map.intersection globals pubNames)
