@@ -618,6 +618,8 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
         Field base _ -> checkStore base
         Deref _ -> pure ()
         _ -> failC "invalid left-hand side of assignment"
+      -- 一時値の一部へ書いても、書いた値を読む手段が無い（docs/step057.md 1.4）
+      when (isTemporaryPart decls env lhs) $ failC "cannot assign to a temporary value"
       -- 左辺の型が配列・構造体なら末端の値ごとのコピー。右辺を先に評価するため、addressOf で左辺を先に評価しない
       lhsTy <- lift (placeType decls env lhs)
       if isAggregate lhsTy
@@ -627,7 +629,7 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
         else do
           -- 左辺の型を期待型にするため addressOf を先に呼ぶが、命令列は右辺 → 左辺のアドレスの順に並べる
           -- （Rust と同じく右辺を先に評価する。docs/step047.md）
-          (ty, addrInstrs) <- addressOf (at env cursor) lhs
+          (ty, addrInstrs, _) <- addressOf (at env cursor) Nothing lhs
           instrs <- compileExprTyped (at env cursor) ty expr
           pure (env, cursor, acc ++ instrs ++ addrInstrs ++ [StoreInd (storageWidth ty)])
     -- { ... } / if ... / while ...（文の位置の with-block 式。値は () でなければならず、値を積まずにコンパイルする）
@@ -830,6 +832,21 @@ placeBase (Index base _) = Just base
 placeBase (Field base _) = Just base
 placeBase _ = Nothing
 
+-- 場所の式が、一時値（アドレスを持たない配列・構造体の値。関数呼び出し・リテラル・ブロック・if）の一部か
+-- （`f().x` / `f()[0]` / `f().a[i].x` など）。途中にポインタ・スライスがあれば、その先は一時値の一部ではない（docs/step057.md 1.4）
+isTemporaryPart :: Decls -> Env -> Expr -> Bool
+isTemporaryPart decls env place = case placeBase place of
+  Just base
+    | Right (Just ty) <- inferMaybeType decls env base,
+      isAggregate ty ->
+        not (isPlaceExpr base) || isTemporaryPart decls env base
+  _ -> False
+
+-- 一時値の一部のアドレスは取れない（一時領域を、それを使う式の後まで指し続けられないように。docs/step057.md 1.3）
+checkNotTemporaryPart :: Decls -> Env -> Expr -> Either String ()
+checkNotTemporaryPart decls env place =
+  when (isTemporaryPart decls env place) $ Left "cannot take address of a temporary value"
+
 -- 式が直接ローカル変数（仮引数を含む）を指すポインタ（`&x` / `&a[i]` / `&s.x` / `&a[i].x` など。a・s はローカルの配列・構造体）であれば、その変数名を返す。
 -- ブロック・if はその末尾式をたどる（ブロック内で宣言した変数もローカル変数として見る）
 isLocalRef :: Decls -> Env -> Expr -> Maybe String
@@ -886,6 +903,13 @@ defaultInferTy (ITArray e n) = TArray (defaultInferTy e) n
 inferTyToMaybe :: InferTy -> Maybe Type
 inferTyToMaybe ITIntLit = Nothing
 inferTyToMaybe t = Just (defaultInferTy t)
+
+-- 推論の途中の型を、確定した型 ty とみなせるか（未確定の部分は整数型ならどれにでも合う）
+fitsType :: Type -> InferTy -> Bool
+fitsType ty (ITKnown t) = ty == t
+fitsType ty ITIntLit = isIntType ty
+fitsType (TArray ty n) (ITArray e m) = n == m && fitsType ty e
+fitsType _ (ITArray _ _) = False
 
 -- 推論の途中の型の単一化。整数リテラルは他方に合わせ（整数型かどうかの検査は命令列を作るときに行う）、
 -- 要素の型の決まらない配列は、長さが等しい配列と要素どうしを単一化する。
@@ -975,6 +999,7 @@ inferTyOf decls env expr = go expr
     go (StructLit name _) = ITKnown . TStruct <$> structLitKey decls name
     -- &lvalue の型は lvalue 自身の型を TPtr で包んだもの（placeType に委譲する）
     go (AddrOf e) = do
+      checkNotTemporaryPart decls env e
       pointeeTy <- placeType decls env e
       checkNotSlicePointee pointeeTy
       Right (ITKnown (TPtr pointeeTy))
@@ -1148,41 +1173,53 @@ derefTarget decls env e =
   inferMaybeType decls env e
     >>= maybe (Left "type mismatch: cannot take address of a dereferenced untyped literal") Right
 
--- lvalue（&の対象・代入の左辺になれる式）の実効アドレスを計算する命令列と、その参照先の型を返す。
--- lvalueとして認めるのは変数参照（配列を含む）、ポインタのデリファレンス（&*p は p 自身の値が
--- 既にアドレスそのものなので LoadAddr/LoadInd を使わず p を普通にコンパイルするだけでよい）、配列要素、フィールドの4種のみ。
+-- 場所の式（&の対象・代入の左辺・読み出し元）の (参照先の型, 実効アドレスを積む命令列, 後に使う cursor) を返す。
+-- 認めるのは変数参照（配列を含む）、ポインタのデリファレンス（&*p は p 自身の値が既にアドレスそのものなので
+-- LoadAddr/LoadInd を使わず p を普通にコンパイルするだけでよい）、配列要素、フィールドの4種のみ。
 -- それ以外（リテラル・算術式・関数呼び出し・&式自身 等）は意味論エラーとする。
-addressOf :: Ctx -> Expr -> CompileM (Type, [Instr])
-addressOf ctx (Var name) =
+-- 要素・フィールドの基底は一時値（関数呼び出し・リテラルなど）でもよく、cursor の下の一時領域へ作る。そのアドレスを
+-- 使っている間は、後の式を返した cursor でコンパイルして一時領域を壊さないようにする（docs/step057.md 1.2）。
+-- hint は参照先の期待型で、型の決まらない配列リテラルの要素の型を決めるのに使う（分からなければ Nothing）
+addressOf :: Ctx -> Maybe Type -> Expr -> CompileM (Type, [Instr], Int)
+addressOf ctx _ (Var name) =
   case lookupVar name (ctxEnv ctx) of
     Nothing -> failC ("undeclared variable: " ++ name)
-    Just (LLocal off, ty) -> pure (ty, [LoadAddr off])
-    Just (LStatic sym, ty) -> pure (ty, [LoadGlobalAddr sym])
+    Just (LLocal off, ty) -> pure (ty, [LoadAddr off], ctxCursor ctx)
+    Just (LStatic sym, ty) -> pure (ty, [LoadGlobalAddr sym], ctxCursor ctx)
     -- const はメモリを持たないため、アドレスを取れない
     Just (LConst _, _) -> failC ("cannot take address of constant: " ++ name)
 -- &a[i] は要素の実効アドレス
-addressOf ctx (Index base idx) = indexAddr ctx base idx
+addressOf ctx hint (Index base idx) = indexAddr ctx hint base idx
 -- &s.x は構造体の先頭アドレス（p.x なら p の値）にフィールドのオフセットを足したもの
-addressOf ctx (Field base field) = do
+addressOf ctx _ (Field base field) = do
   mty <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) base)
   (off, fieldTy) <- lift (fieldOfType (ctxDecls ctx) mty field)
-  baseInstrs <- case (base, mty) of
-    (_, Just ty@(TPtr _)) -> compileExprTyped ctx ty base
-    _
-      | isPlaceExpr base -> snd <$> addressOf ctx base
-      -- アドレスを持たない構造体の値（リテラル・ブロック・if）
-      | otherwise -> failC ("cannot access field of a temporary struct value: " ++ field)
-  pure (fieldTy, addToAddr baseInstrs off)
+  (baseInstrs, cursor) <- case mty of
+    Just ty | isAggregate ty -> aggregateAddr ctx ty base
+    Just ty -> (,ctxCursor ctx) <$> compileExprTyped ctx ty base
+    Nothing -> failC ("no field named " ++ field ++ " for type integer literal")
+  pure (fieldTy, addToAddr baseInstrs off, cursor)
   where
     -- ローカル変数のアドレスなら、オフセットをコンパイル時に足す
     addToAddr [LoadAddr base'] off = [LoadAddr (base' + off)]
     addToAddr instrs off = instrs ++ addOffset off
-addressOf ctx (Deref e) = do
+addressOf ctx _ (Deref e) = do
   t <- lift (derefTarget (ctxDecls ctx) (ctxEnv ctx) e)
   case t of
-    TPtr inner -> (,) inner <$> compileExprTyped ctx t e
+    TPtr inner -> (inner,,ctxCursor ctx) <$> compileExprTyped ctx t e
     other -> failC ("type mismatch: expected pointer, found " ++ typeName other)
-addressOf _ e = failC ("invalid operand for &: not an lvalue: " ++ show e)
+addressOf _ _ e = failC ("invalid operand for &: not an lvalue: " ++ show e)
+
+-- 要素・フィールドの基底になる、型 ty の配列・構造体の (先頭アドレスを積む命令列, 後に使う cursor)。
+-- 場所の式ならその場所のアドレス、一時値なら cursor の下の一時領域へ作ってそのアドレスとする
+aggregateAddr :: Ctx -> Type -> Expr -> CompileM ([Instr], Int)
+aggregateAddr ctx ty base
+  | isPlaceExpr base = do
+      (_, instrs, cursor) <- addressOf ctx (Just ty) base
+      pure (instrs, cursor)
+  | otherwise = do
+      (instrs, _, off) <- aggregateTemp ctx ty base
+      pure (instrs ++ [LoadAddr off], off)
 
 -- 場所の式（変数・*p・a[i]・s.x）か
 isPlaceExpr :: Expr -> Bool
@@ -1653,7 +1690,8 @@ compileExprTyped ctx expected (Call name args) =
 
 -- [let ]xxx = &lvalue;（lvalueの実効アドレスを計算する。expectedはlvalue自身の型をTPtrで包んだものでなければならない）
 compileExprTyped ctx expected (AddrOf e) = do
-  (pointeeTy, instrs) <- addressOf ctx e
+  lift (checkNotTemporaryPart (ctxDecls ctx) (ctxEnv ctx) e)
+  (pointeeTy, instrs, _) <- addressOf ctx Nothing e
   lift (checkNotSlicePointee pointeeTy)
   if expected == TPtr pointeeTy
     then pure instrs
@@ -1666,7 +1704,7 @@ compileExprTyped ctx expected (Deref e) = do
   pure (ei ++ [LoadInd (storageWidth expected)] ++ loadFixup expected)
 -- [let ]xxx = a[i];（要素の実効アドレスを計算し、要素型の幅でロードする。要素型はexpectedと厳密に一致しなければならない）
 compileExprTyped ctx expected (Index base idx) = do
-  (elemTy, addrInstrs) <- indexAddr ctx base idx
+  (elemTy, addrInstrs, _) <- indexAddr ctx (Just expected) base idx
   when (elemTy /= expected) $
     failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName elemTy)
   case elemTy of
@@ -1675,7 +1713,7 @@ compileExprTyped ctx expected (Index base idx) = do
     _ -> pure (addrInstrs ++ [LoadInd (storageWidth elemTy)] ++ loadFixup elemTy)
 -- [let ]xxx = s.x;（フィールドのアドレスを計算し、その型の幅でロードする）
 compileExprTyped ctx expected (Field base field) = do
-  (fieldTy, addrInstrs) <- addressOf ctx (Field base field)
+  (fieldTy, addrInstrs, _) <- addressOf ctx (Just expected) (Field base field)
   when (fieldTy /= expected) $
     failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName fieldTy)
   when (isAggregate fieldTy) $ failC ("aggregate field cannot be used as a value: " ++ field)
@@ -1705,10 +1743,9 @@ compileExprTyped ctx expected (MethodCall recv name args) = do
     (_, _) | slotCount recvTy == 2 -> (++ [INip]) <$> compileExprTyped ctx recvTy recv
     -- \*p（p: &[T; N]）は p を評価する
     (Deref e, TArray elemTy n) -> (++ [IPop, Push n]) <$> compileExprTyped ctx (TPtr (TArray elemTy n)) e
-    -- 配列のフィールド s.x はアドレスを計算して捨てる（途中の式の評価・添字の範囲の検査のため）
-    (Field _ _, TArray _ n) -> (++ [IPop, Push n]) . snd <$> addressOf ctx recv
-    -- a[i]（要素が配列）は添字を評価し、範囲を検査する
-    (Index _ _, TArray _ n) -> (++ [IPop, Push n]) . snd <$> addressOf ctx recv
+    -- 配列のフィールド s.x・要素が配列の a[i] はアドレスを計算して捨てる（途中の式の評価・添字の範囲の検査のため）。
+    -- 一時値（f()・[1, 2] など）は一時領域へ作って捨てる（式の評価のため。docs/step057.md 1.6）
+    (_, TArray _ n) -> (++ [IPop, Push n]) . fst <$> aggregateAddr ctx recvTy recv
     (_, TPtr (TArray _ n)) -> (++ [IPop, Push n]) <$> compileExprTyped ctx recvTy recv
     _ -> failC ("no method named " ++ name ++ " for type " ++ typeName recvTy)
 -- 配列リテラルは配列の書き込み（compileAggregateInto）でのみ使える
@@ -1830,8 +1867,9 @@ aggregateOperand ctx ty e = case e of
     cursor = ctxCursor ctx
     viaAddress = do
       let slot = cursor - 8
-      instrs <- compilePlaceAddr ctx {ctxCursor = slot} ty e
-      pure (instrs ++ [Store W64 slot], loadLeafInd [Load W64 slot], slot)
+      (instrs, cursor') <- compilePlaceAddr ctx {ctxCursor = slot} ty e
+      -- 一時値の一部（f().a など）なら、cursor' は読み終えるまで壊してはいけない一時領域の下
+      pure (instrs ++ [Store W64 slot], loadLeafInd [Load W64 slot], cursor')
 
 -- 配列の式の値を cursor の下の一時領域へ書き込む。戻り値は aggregateOperand と同じ
 aggregateTemp :: Ctx -> Type -> Expr -> CompileM ([Instr], Leaf -> [Instr], Int)
@@ -1840,12 +1878,12 @@ aggregateTemp ctx ty e = do
   instrs <- compileAggregateInto ctx {ctxCursor = off} ty (DestLocal off) e
   pure (instrs, loadLeaf off, off)
 
--- 型 ty の値がある場所（*e・a[i]・s.x）のアドレスを積む命令列
-compilePlaceAddr :: Ctx -> Type -> Expr -> CompileM [Instr]
+-- 型 ty の値がある場所（*e・a[i]・s.x）の (アドレスを積む命令列, 後に使う cursor)
+compilePlaceAddr :: Ctx -> Type -> Expr -> CompileM ([Instr], Int)
 compilePlaceAddr ctx ty place = do
-  (placeTy, instrs) <- addressOf ctx place
+  (placeTy, instrs, cursor) <- addressOf ctx (Just ty) place
   when (placeTy /= ty) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName placeTy)
-  pure instrs
+  pure (instrs, cursor)
 
 -- 末端の値を積む命令列（ローカルの領域 off から / 先頭アドレスを積む命令列 base が指す先から）
 loadLeaf :: Int -> Leaf -> [Instr]
@@ -2054,9 +2092,10 @@ compileAggregateCopy ctx ty dest src = do
   -- 配列リテラルは格納するとき（compileArrayLit）に、ブロック・if は末尾式ごとに（compileAggregateInto）、
   -- コピー先の型で検査する（ブロックの中のリテラルを [i64; N] と推論しないため。docs/step048.md 1.3）
   unless (isArrayLiteral src || isBlockOrIf src) $ do
-    srcTy <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) src)
-    case srcTy of
-      Just t | t == ty -> pure ()
+    srcTy <- lift (inferTyOf (ctxDecls ctx) (ctxEnv ctx) src)
+    case inferTyToMaybe srcTy of
+      -- 型の決まらない配列リテラルの要素（[[1, 2], [3, 4]][0]）は、コピー先の型に合わせる
+      Just _ | fitsType ty srcTy -> pure ()
       Just t -> failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName t)
       Nothing -> failC ("type mismatch: expected " ++ typeName ty ++ ", found integer literal")
   -- コピー先のアドレスの計算に副作用がありうれば、コピー元を書き換えうるので、先に一時領域へ写し終える（docs/step052.md 1.4）
@@ -2078,7 +2117,7 @@ aggregateDest ctx ty dest = case dest of
   DestStatic sym -> pure ([], storeVia [LoadGlobalAddr sym] 0)
   DestPlace place -> do
     let slot = ctxCursor ctx - 8
-    instrs <- compilePlaceAddr ctx {ctxCursor = slot} ty place
+    (instrs, _) <- compilePlaceAddr ctx {ctxCursor = slot} ty place
     pure (instrs ++ [Store W64 slot], storeVia [Load W64 slot] 0)
   DestIndirect slot off -> pure ([], storeVia [Load W64 slot] off)
   where
@@ -2090,52 +2129,47 @@ data BaseLen = StaticLen Int | DynLen
 -- 配列要素 base[idx] の実効アドレスを計算する命令列と、その要素型を返す（読み出し・代入・&a[i] で共用）。
 -- 添字は usize 型で、実行時に範囲検査を行う。配列（へのポインタ）は要素数が型から得られるため IBoundsCheck、
 -- スライスは長さが実行時に決まるため IBoundsCheckDyn で検査する。
--- 添字が整数リテラルで要素数が型から得られれば、コンパイル時にも範囲検査する
-indexAddr :: Ctx -> Expr -> Expr -> CompileM (Type, [Instr])
-indexAddr ctx base idx = do
-  (elemTy, baseLen, baseInstrs) <- arrayBase ctx base
+-- 添字が整数リテラルで要素数が型から得られれば、コンパイル時にも範囲検査する。
+-- hint（要素の期待型）と戻り値の cursor の意味は addressOf と同じ
+indexAddr :: Ctx -> Maybe Type -> Expr -> Expr -> CompileM (Type, [Instr], Int)
+indexAddr ctx hint base idx = do
+  (elemTy, baseLen, baseInstrs, cursor) <- arrayBase ctx hint base
   case (baseLen, literalIndex idx) of
     (StaticLen len, Just n)
       | toU64 n >= fromIntegral len ->
           failC ("index out of bounds: the length is " ++ show len ++ " but the index is " ++ show (toU64 n))
     _ -> pure ()
-  idxInstrs <- compileExprTyped ctx TUsize idx
+  -- 基底が一時値なら、添字の式はその一時領域の下でコンパイルする
+  idxInstrs <- compileExprTyped ctx {ctxCursor = cursor} TUsize idx
   let elemSize = stackBytes (ctxStructs ctx) elemTy
       check = case baseLen of
         StaticLen len -> IBoundsCheck len
         DynLen -> IBoundsCheckDyn
-  pure (elemTy, baseInstrs ++ idxInstrs ++ [check, Push elemSize, IMul W64, IAdd W64])
+  pure (elemTy, baseInstrs ++ idxInstrs ++ [check, Push elemSize, IMul W64, IAdd W64], cursor)
   where
     literalIndex (Lit n) = Just n
     literalIndex (LitTyped n TUsize) = Just n
     literalIndex _ = Nothing
 
--- 添字アクセスの基底の (要素型, 長さ, 先頭アドレス（スライスなら続けて長さ）を積む命令列) を返す。
---   a      （配列のローカル変数）    → LoadAddr で変数自身のアドレス（static の配列なら LoadGlobalAddr）
---   ( *p ) （p: &[T; N]）            → p の値がそのまま先頭アドレス
---   a[i]・s.x（要素・フィールドが配列） → 要素・フィールドのアドレス（docs/step052.md 1.3）
---   p      （&[T; N] 型の任意の式）  → 自動デリファレンス（式の値がそのまま先頭アドレス）
---   s      （&[T] 型の任意の式）     → 式の値（先頭ポインタと長さの2スロット）
-arrayBase :: Ctx -> Expr -> CompileM (Type, BaseLen, [Instr])
-arrayBase ctx (Var name)
-  | Just (LLocal off, TArray elemTy len) <- lookupVar name (ctxEnv ctx) = pure (elemTy, StaticLen len, [LoadAddr off])
-  | Just (LStatic sym, TArray elemTy len) <- lookupVar name (ctxEnv ctx) = pure (elemTy, StaticLen len, [LoadGlobalAddr sym])
-arrayBase ctx base = do
-  mty <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) base)
-  case (base, mty) of
-    (Deref e, Just (TArray elemTy len)) -> do
-      instrs <- compileExprTyped ctx (TPtr (TArray elemTy len)) e
-      pure (elemTy, StaticLen len, instrs)
-    (Field _ _, Just (TArray elemTy len)) -> (elemTy,StaticLen len,) . snd <$> addressOf ctx base
-    (Index _ _, Just (TArray elemTy len)) -> (elemTy,StaticLen len,) . snd <$> addressOf ctx base
-    (_, Just ty@(TPtr (TArray elemTy len))) -> do
-      instrs <- compileExprTyped ctx ty base
-      pure (elemTy, StaticLen len, instrs)
-    (_, Just ty@(TSlice elemTy)) -> do
-      instrs <- compileExprTyped ctx ty base
-      pure (elemTy, DynLen, instrs)
-    (_, Just ty) -> failC ("cannot index into a value of type " ++ typeName ty)
-    (_, Nothing) -> failC "cannot index into a value of type integer literal"
+-- 添字アクセスの基底の (要素型, 長さ, 先頭アドレス（スライスなら続けて長さ）を積む命令列, 後に使う cursor) を返す。
+--   配列（変数・*p・a[i]・s.x・一時値） → 先頭アドレス（aggregateAddr）
+--   p      （&[T; N] 型の任意の式）     → 自動デリファレンス（式の値がそのまま先頭アドレス）
+--   s      （&[T] 型の任意の式）        → 式の値（先頭ポインタと長さの2スロット）
+arrayBase :: Ctx -> Maybe Type -> Expr -> CompileM (Type, BaseLen, [Instr], Int)
+arrayBase ctx hint base = do
+  baseTy <- lift (inferTyOf (ctxDecls ctx) (ctxEnv ctx) base)
+  let resolved = case (baseTy, hint) of
+        -- 要素の型の決まらない配列リテラルは、要素の期待型に合わせる（docs/step057.md 1.5）
+        (ITArray e n, Just ty) | fitsType ty e -> Just (TArray ty n)
+        _ -> inferTyToMaybe baseTy
+  case resolved of
+    Just ty@(TArray elemTy len) -> do
+      (instrs, cursor) <- aggregateAddr ctx ty base
+      pure (elemTy, StaticLen len, instrs, cursor)
+    Just ty@(TPtr (TArray elemTy len)) -> (elemTy,StaticLen len,,ctxCursor ctx) <$> compileExprTyped ctx ty base
+    Just ty@(TSlice elemTy) -> (elemTy,DynLen,,ctxCursor ctx) <$> compileExprTyped ctx ty base
+    Just ty -> failC ("cannot index into a value of type " ++ typeName ty)
+    Nothing -> failC "cannot index into a value of type integer literal"
 
 -- 整数キャストの変換命令（Rustの as と同じビットの再解釈）。
 -- 32bitへの変換はキャスト先の符号で正規化する（縮小＝下位32bitの切り詰め、同幅の符号変更＝ビットの再解釈）。

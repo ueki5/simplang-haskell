@@ -154,6 +154,9 @@ main の有無は `compile` では検査しない（main の無いソースも�
 ### 5.5 場所式とポインタ
 
 - 場所式（`&` の対象・代入の左辺）は `addressOf` が一本化して扱う。認めるのは `Var`、`Deref`、`Index`、`Field` の4種類で、それ以外は `not an lvalue` エラー
+- `addressOf`（と `indexAddr`・`arrayBase`）は、アドレスを積む命令列に加えて**後に使う cursor** を返す。要素・フィールドの基底（`aggregateAddr`）が一時値（関数呼び出し・リテラル・ブロック・if）なら、`aggregateTemp` で cursor の下の一時領域へ作り、その先頭アドレスを基底とする。そのアドレスを使っている間（添字の式の評価、`aggregateOperand` での末端の値の読み出し）は、返された cursor で後の式をコンパイルして一時領域を壊さないようにする。基底が一時値でなければ cursor は変わらない
+- `addressOf` に渡す `hint` は参照先の期待型で、型の決まらない配列リテラル（`[1, 2][0]`）の要素の型を決めるのに使う（`fitsType` で合うときだけ採用し、合わなければ既定の i64 とする）
+- 一時値の一部（`isTemporaryPart`。`.x`・`[i]` の基底を配列・構造体である限りさかのぼって一時値に行き着くもの）は、`&` の対象（`checkNotTemporaryPart`）・代入の左辺（`SAssignPlace`）ならエラー
 - `&x` は `LoadAddr off`（static なら `LoadGlobalAddr name`）、`&*p` は `p` の値そのもの、`&a[i]` は要素アドレス、`&s.x` は構造体のアドレス（`p.x` なら `p` の値）にフィールドのオフセットを足したもの（ローカル変数ならコンパイル時に足して `LoadAddr` 1つにする）
 - 読み出しは `LoadInd`、場所式への書き込みは `StoreInd`。`StoreInd` はアドレス（先頭）、値の順に pop する
 - 場所式への代入（`SAssignPlace`）は、右辺の値 → 場所式のアドレス → `StoreInd` の順に命令を並べる（右辺を先に評価する。Rust と同じ）。右辺の期待型にするため、`addressOf` は先に呼んで左辺の型を得る（コンパイル時の検査は左辺が先）
@@ -166,7 +169,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 配列変数の先頭（最下位アドレス）を `off = cursor - stackBytes ty` とし、要素 i は `off + i * stackBytes 要素の型`
 - 配列の配列は、型 `TArray` の入れ子で表す。`stackBytes` は再帰的に求める。コピー・比較・値渡しは、型を末端の値の（先頭からのオフセット, 型）の並びへ平らにした `leaves :: Type -> [Leaf]` の単位で行うので、段数によらない（以下の「要素ごと」は末端の値ごと）
 - 配列リテラル（`compileArrayLit`）は要素ごとに書き込み先へ書き込む。要素が配列なら、書き込み先を `shiftDest` でずらして `compileAggregateInto` を呼ぶ。`[e; N]` は e を1回だけ評価して要素0へ格納し、残りはそこからコピーする
-- 添字の基底は `arrayBase` が解決する：配列変数なら `LoadAddr`（static の配列なら `LoadGlobalAddr`）、`&[T; N]` 型の式（`p[i]` の自動参照外し、`(*p)[i]`）ならその値を、要素が配列の `a[i]`（`a[i][j]` の基底）なら `addressOf` で求めた要素のアドレスを先頭アドレスとする。`N` は型から得られる
+- 添字の基底は `arrayBase` が解決する：配列（変数・`*p`・`a[i]`・`s.x`・一時値）なら `aggregateAddr` で求めた先頭アドレス、`&[T; N]` 型の式（`p[i]` の自動参照外し）ならその値を先頭アドレスとする。`N` は型から得られる
 - 要素アドレスは `indexAddr` が `基底 + 添字（期待型 usize）+ IBoundsCheck N + Push size; IMul W64; IAdd W64` で計算する（size は `stackBytes 要素の型`）。添字がリテラルならコンパイル時にも範囲を検査する
 - `arrayBase` は長さを `BaseLen`（`StaticLen N` / `DynLen`）で返す。スライスの基底は (先頭ポインタ, 長さ) の2スロットを積み、`indexAddr` は `IBoundsCheckDyn`（積まれた長さと添字を比べ、添字だけを積み直す）で検査する
 - 配列どうしの `==`・`!=`（`compileArrayCompare`）は、要素ごとに両辺の要素を読んで `ICmpNe` し、`IAdd W64` で足し合わせ、最後に `Push 0; ICmpEq`（`!=` は `ICmpNe`）で bool にする（分岐なしの展開）。両辺の準備と要素の読み出しは `aggregateOperand` が作る：配列変数は要素へ直接（ローカルは `Load`、static は `LoadGlobalAddr` からの `LoadInd`）、場所の式（`*e`・要素が配列の `a[i]`）は `addressOf` でアドレスを1回だけ計算して cursor の下の一時スロットへ退避し、配列リテラルは cursor の下の一時領域へ格納する。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
