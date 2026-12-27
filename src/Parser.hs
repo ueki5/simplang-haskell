@@ -1,4 +1,4 @@
-module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), StructDecl (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), Body, intRepr, tokenize, parse) where
+module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), StructDecl (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), RangeEnd (..), Body, intRepr, tokenize, parse) where
 
 import Control.Monad (when)
 import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toUpper)
@@ -15,6 +15,8 @@ data Token
   | TIf
   | TElse
   | TWhile
+  | TFor
+  | TIn
   | TBreak
   | TContinue
   | TTrue
@@ -55,6 +57,9 @@ data Token
   | TLBracket
   | TRBracket
   | TDot
+  | -- 範囲の `..`（終了を含まない）と `..=`（終了を含む）
+    TDotDot
+  | TDotDotEq
   deriving (Show, Eq)
 
 data Expr
@@ -102,6 +107,12 @@ data Expr
     If [(Expr, Body)] (Maybe Body)
   | -- while 条件式 {...}（条件が真である間、本体を繰り返す。値は常に ()。本体の末尾式は () でなければならない）
     While Expr Body
+  | -- for 変数 in 開始..終了 {...} / 開始..=終了（変数は for が宣言し、本体の中だけで見える。値と本体の末尾式は While と同じく ()）
+    For String Expr RangeEnd Expr Body
+  deriving (Show, Eq)
+
+-- 範囲の終了を含まない（`..`）か含む（`..=`）か
+data RangeEnd = ExclusiveEnd | InclusiveEnd
   deriving (Show, Eq)
 
 data Stmt
@@ -111,7 +122,7 @@ data Stmt
   | SAssign String Expr
   | -- 場所式（配列要素・デリファレンス）への代入 `a[i] = expr;` / `p[i] = expr;` / `*p = expr;`
     SAssignPlace Expr Expr
-  | -- 文の位置の with-block 式（Block/If/While を ';' 無しで置いたもの。直後が '}' でないもの。値は () でなければならない）
+  | -- 文の位置の with-block 式（Block/If/While/For を ';' 無しで置いたもの。直後が '}' でないもの。値は () でなければならない）
     SExprWithBlock Expr
   | -- 直近の外側ループを抜ける
     SBreak
@@ -229,6 +240,8 @@ tokenize (c : cs)
             "if" -> (TIf :) <$> tokenize rest
             "else" -> (TElse :) <$> tokenize rest
             "while" -> (TWhile :) <$> tokenize rest
+            "for" -> (TFor :) <$> tokenize rest
+            "in" -> (TIn :) <$> tokenize rest
             "break" -> (TBreak :) <$> tokenize rest
             "continue" -> (TContinue :) <$> tokenize rest
             "true" -> (TTrue :) <$> tokenize rest
@@ -257,6 +270,8 @@ tokenize (c : cs)
   | c == '}' = (TRBrace :) <$> tokenize cs
   | c == '[' = (TLBracket :) <$> tokenize cs
   | c == ']' = (TRBracket :) <$> tokenize cs
+  | c == '.', '.' : '=' : rest <- cs = (TDotDotEq :) <$> tokenize rest
+  | c == '.', '.' : rest <- cs = (TDotDot :) <$> tokenize rest
   | c == '.' = (TDot :) <$> tokenize cs
   | c == ',' = (TComma :) <$> tokenize cs
   | c == ':' = (TColon :) <$> tokenize cs
@@ -378,7 +393,7 @@ matchIntSuffix s
 -- place-assign-stmt ::= expr '=' expr ';'（左辺は場所式。a[i] / p[i] / (*p)[i] / *p など）
 -- expr-stmt  ::= expr ';'
 -- with-block-stmt ::= expr-with-block（直後が '}' でない位置。直後が '}' なら外側のブロックの末尾式になる。値は () でなければならない）
--- expr-with-block ::= block | if-expr | while-expr
+-- expr-with-block ::= block | if-expr | while-expr | for-expr
 -- if-expr    ::= 'if' expr block ('else' 'if' expr block)* ('else' block)?
 -- while-expr ::= 'while' expr block
 -- break-stmt    ::= 'break' ';'
@@ -590,7 +605,7 @@ parseParamListRest _ (t : _) = Left ("expected ',' or ')', got: " ++ show t)
 parseParamListRest _ [] = Left "expected ',' or ')', got end of input"
 
 -- 文の抽出。戻り値は (文の列, 末尾式として読んだ with-block 式, 残りのトークン列)。
--- '{'/if/while で始まる式の直後が '}' なら、外側のブロックの末尾式として返す（読み直すと入れ子の深さに対して指数時間になるため）
+-- '{'/if/while/for で始まる式の直後が '}' なら、外側のブロックの末尾式として返す（読み直すと入れ子の深さに対して指数時間になるため）
 parseStmts :: [Token] -> StmtsResult
 parseStmts (TLet : rest) = do
   (stmt, rest') <- parseLetStmt rest
@@ -601,6 +616,7 @@ parseStmts (TIdent name : TAssign : rest) = do
 parseStmts tokens@(TLBrace : _) = parseExprWithBlockStmt tokens
 parseStmts tokens@(TIf : _) = parseExprWithBlockStmt tokens
 parseStmts tokens@(TWhile : _) = parseExprWithBlockStmt tokens
+parseStmts tokens@(TFor : _) = parseExprWithBlockStmt tokens
 parseStmts (TBreak : rest) = do
   (stmt, rest') <- parseBreakStmt rest
   consStmt stmt rest'
@@ -630,7 +646,7 @@ consStmt stmt tokens = do
   (stmts, maybeTail, rest) <- parseStmts tokens
   Right (stmt : stmts, maybeTail, rest)
 
--- '{'/if/while で始まる式（with-block 式）を読む。直後が '}' なら外側のブロックの末尾式、それ以外は文とする
+-- '{'/if/while/for で始まる式（with-block 式）を読む。直後が '}' なら外側のブロックの末尾式、それ以外は文とする
 parseExprWithBlockStmt :: [Token] -> StmtsResult
 parseExprWithBlockStmt tokens = do
   (e, rest) <- parseExprWithBlock tokens
@@ -638,13 +654,14 @@ parseExprWithBlockStmt tokens = do
     (TRBrace : _) -> Right ([], Just e, rest)
     _ -> consStmt (SExprWithBlock e) rest
 
--- expr-with-block ::= block | if-expr | while-expr
+-- expr-with-block ::= block | if-expr | while-expr | for-expr
 parseExprWithBlock :: [Token] -> ParseResult Expr
 parseExprWithBlock (TLBrace : rest) = do
   (body, rest') <- parseBlockBody rest
   Right (Block body, rest')
 parseExprWithBlock (TIf : rest) = parseIfExpr rest
 parseExprWithBlock (TWhile : rest) = parseWhileExpr rest
+parseExprWithBlock (TFor : rest) = parseForExpr rest
 parseExprWithBlock (t : _) = Left ("unexpected token: " ++ show t)
 parseExprWithBlock [] = Left "unexpected end of input"
 
@@ -779,6 +796,20 @@ parseWhileExpr tokens = do
   (body, rest'') <- parseBlockBody rest'
   Right (While cond body, rest'')
 
+-- for-expr ::= 'for' IDENT 'in' cond ('..' | '..=') cond block（先頭の'for'は呼び出し側で消費済み）。
+-- 範囲の端は if・while の条件式と同じ式（後に '{' が続くので、括弧の外に構造体リテラルは書けない。docs/step060.md 1.6）
+parseForExpr :: [Token] -> ParseResult Expr
+parseForExpr tokens = do
+  (name, rest) <- expectIdent tokens
+  (start, rest1) <- expectToken TIn rest >>= parseCond
+  (rangeEnd, rest2) <- case rest1 of
+    (TDotDot : rest') -> Right (ExclusiveEnd, rest')
+    (TDotDotEq : rest') -> Right (InclusiveEnd, rest')
+    _ -> Left "expected '..' or '..=' in for loop"
+  (end, rest3) <- parseCond rest2
+  (body, rest4) <- expectToken TLBrace rest3 >>= parseBlockBody
+  Right (For name start rangeEnd end body, rest4)
+
 -- break-stmt ::= 'break' ';'（先頭の'break'は呼び出し側で消費済み）
 parseBreakStmt :: [Token] -> ParseResult Stmt
 parseBreakStmt tokens = do
@@ -834,7 +865,7 @@ data StructLits = AllowStructLit | NoStructLit
 parseExpr :: [Token] -> ParseResult Expr
 parseExpr = parseEquality AllowStructLit
 
--- if・while の条件式の抽出。`if x { y }` の '{' を本体の始まりと読むため、括弧などの外には構造体リテラルを
+-- if・while の条件式（と for の範囲の端）の抽出。`if x { y }` の '{' を本体の始まりと読むため、括弧などの外には構造体リテラルを
 -- 書けない（Rust と同じ。docs/step053.md 1.4）。括弧・添字・実引数・ブロックの中は parseExpr で読むので書ける
 parseCond :: [Token] -> ParseResult Expr
 parseCond = parseEquality NoStructLit
@@ -993,6 +1024,7 @@ parsePrimary _ (TLParen : rest) = do
 parsePrimary _ tokens@(TLBrace : _) = parseExprWithBlock tokens
 parsePrimary _ tokens@(TIf : _) = parseExprWithBlock tokens
 parsePrimary _ tokens@(TWhile : _) = parseExprWithBlock tokens
+parsePrimary _ tokens@(TFor : _) = parseExprWithBlock tokens
 parsePrimary _ (TLBracket : TRBracket : _) = Left "empty array literal is not supported"
 parsePrimary _ (TLBracket : rest) = do
   (first, rest') <- parseExpr rest

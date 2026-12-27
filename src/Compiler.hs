@@ -10,7 +10,7 @@ import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (listToMaybe, mapMaybe, maybeToList)
 import Data.Word (Word32, Word64)
-import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), StructDecl (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), intRepr)
+import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), intRepr)
 
 -- -- Debug Printサンプル（pTraceShow: 純粋関数内, pTraceShowM: モナド内）
 -- import Debug.Pretty.Simple (pTraceShow, pTraceShowM)
@@ -710,6 +710,7 @@ compileUnitExpr _ UnitLit = pure []
 compileUnitExpr ctx (Block body) = compileUnitBlock ctx body
 compileUnitExpr ctx (If branches maybeElse) = compileIf ctx (compileUnitBlock ctx) branches maybeElse
 compileUnitExpr ctx (While cond body) = compileWhile ctx cond body
+compileUnitExpr ctx (For name start rangeEnd end body) = compileFor ctx name start rangeEnd end body
 compileUnitExpr ctx e = (++ [IPop]) <$> compileExprTyped ctx TUnit e
 
 -- let の初期化式をコンパイルし、オフセット off の変数へストアする命令列を返す。
@@ -764,6 +765,62 @@ compileWhile ctx cond body = do
     ( [Label startLabel]
         ++ condInstrs
         ++ [JmpIfZero endLabel]
+        ++ bodyInstrs
+        ++ [Jmp startLabel, Label endLabel]
+    )
+
+-- for を展開する（値は積まない）。次に渡す値（カウンタ）と上限を名前の無いスロットに置き、毎回の先頭で「続きがあるかを
+-- 調べ、カウンタをループ変数へ写し、カウンタを進める」。本体より前に進めるので、continue は while と同じく先頭へ飛べばよく、
+-- 本体でループ変数を書き換えても回数は変わらない。終了を含む範囲は、型の最大値で終わると加算が一周するため、
+-- カウンタと上限の大小でなく、続きがあるかのフラグで終わりを決める（docs/step060.md 1.5）
+compileFor :: Ctx -> String -> Expr -> RangeEnd -> Expr -> Body -> CompileM [Instr]
+compileFor ctx name start rangeEnd end body = do
+  lift (checkNotGlobal name (ctxEnv ctx))
+  -- 端の型は比較と同じく単一化する（どちらも型の決まらないリテラルなら i64）
+  ty <- lift (operandType (ctxDecls ctx) (ctxEnv ctx) start end)
+  (sg, w) <- maybe (failC ("range bounds must be integers, found " ++ typeName ty)) pure (intRepr ty)
+  let size = stackBytes (ctxStructs ctx) ty
+      counter = ctxCursor ctx - size
+      limit = counter - size
+      var = limit - size
+      more = var - stackBytes (ctxStructs ctx) TBool
+      load = loadLocal ty
+      store = storeLocal ty
+      compareWith cmp = load counter ++ load limit ++ [cmp]
+      -- ループの前の準備、続きがあるかを積む命令列、ループ変数へ写した後のフラグの更新、本体の cursor
+      (setup, hasNext, updateMore, bodyCursor) = case rangeEnd of
+        ExclusiveEnd -> ([], compareWith (cmpInstr ty ICmpLt ICmpLtU), [], var)
+        InclusiveEnd ->
+          ( compareWith (cmpInstr ty ICmpLe ICmpLeU) ++ storeLocal TBool more,
+            loadLocal TBool more,
+            compareWith ICmpNe ++ storeLocal TBool more,
+            more
+          )
+      advance = load counter ++ [Push 1, IAdd (opWidth w)] ++ arithFixup sg w ++ store counter
+  startLabel <- freshLabel "for_start"
+  endLabel <- freshLabel "for_end"
+  startInstrs <- compileExprTyped ctx ty start
+  endInstrs <- compileExprTyped ctx {ctxCursor = counter} ty end
+  let bodyCtx =
+        ctx
+          { ctxEnv = Map.singleton name (LLocal var, ty) : ctxEnv ctx,
+            ctxCursor = bodyCursor,
+            ctxLoop = Just (startLabel, endLabel)
+          }
+  bodyInstrs <- compileUnitBlock bodyCtx body
+  pure
+    ( startInstrs
+        ++ store counter
+        ++ endInstrs
+        ++ store limit
+        ++ setup
+        ++ [Label startLabel]
+        ++ hasNext
+        ++ [JmpIfZero endLabel]
+        ++ load counter
+        ++ store var
+        ++ updateMore
+        ++ advance
         ++ bodyInstrs
         ++ [Jmp startLabel, Label endLabel]
     )
@@ -1066,6 +1123,7 @@ inferTyOf decls env expr = go expr
       foldM unifyInferTy ITIntLit tys
     -- while の値は常に ()
     go (While _ _) = Right (ITKnown TUnit)
+    go (For {}) = Right (ITKnown TUnit)
     bodyType (stmts, tailExpr) = do
       env' <- blockEnv decls env stmts
       inferTyOf decls env' tailExpr
@@ -1791,6 +1849,10 @@ compileExprTyped ctx expected (If branches maybeElse) = compileIf ctx (compileBl
 compileExprTyped ctx expected (While cond body)
   | expected /= TUnit = failC ("type mismatch: expected " ++ typeName expected ++ ", found ()")
   | otherwise = (++ [Push 0]) <$> compileWhile ctx cond body
+-- [let ]xxx = for i in a..b { ... };（while と同じ）
+compileExprTyped ctx expected e@(For {})
+  | expected /= TUnit = failC ("type mismatch: expected " ++ typeName expected ++ ", found ()")
+  | otherwise = (++ [Push 0]) <$> compileUnitExpr ctx e
 
 -- 文字列を UTF-8 のバイト列にする（ソースは UTF-8 で読み、文字列リテラルは Unicode の文字列で持っている）
 utf8Bytes :: String -> [Int]
@@ -2094,6 +2156,7 @@ mayHaveEffects e = case e of
   Block _ -> True
   If _ _ -> True
   While _ _ -> True
+  For {} -> True
   Neg a -> mayHaveEffects a
   Not a -> mayHaveEffects a
   Deref a -> mayHaveEffects a
