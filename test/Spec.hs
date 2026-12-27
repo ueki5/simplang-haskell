@@ -12,7 +12,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Lazy qualified as TL
 import Driver (BuildOpts (BuildOpts), CodegenInput (CodegenInput), Mode (..), Module (Module), build, setUtf8Encoding)
-import Parser (Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), Signedness (..), Stmt (..), StructDecl (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
+import Parser (Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
@@ -81,6 +81,9 @@ main = (setUtf8Encoding >>) . hspec $ do
       tokenize "iffy elsewhere" `shouldBe` Right [TIdent "iffy", TIdent "elsewhere"]
     it "while/break/continue予約語を変換する" $
       tokenize "while break continue" `shouldBe` Right [TWhile, TBreak, TContinue]
+    it "for/in と範囲の .. / ..= を変換する" $ do
+      tokenize "for i in 0..n" `shouldBe` Right [TFor, TIdent "i", TIn, TInt 0, TDotDot, TIdent "n"]
+      tokenize "1u8..=5 a.b forx int" `shouldBe` Right [TIntSuffixed 1 (TyInt Unsigned W8), TDotDotEq, TInt 5, TIdent "a", TDot, TIdent "b", TIdent "forx", TIdent "int"]
     it "while/break/continueで始まる識別子はTIdentのまま" $
       tokenize "whiley breaker continued"
         `shouldBe` Right [TIdent "whiley", TIdent "breaker", TIdent "continued"]
@@ -4904,6 +4907,80 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRun (staticSlotsDecls ++ "fn main() -> &str {\nlet t = \"あい\";\nS = \"\";\nif S.len() == 0 { t } else { S }\n}") `shouldReturn` "あい"
     it "範囲外の添字は実行時エラー" $
       compileSourceAndRunExit (staticSlotsDecls ++ "fn main() -> i64 {\nlet i: usize = 2;\nR[0][i]\n}") `shouldReturn` (ExitFailure 1, "index out of bounds")
+
+  describe "for文（parse）" $ do
+    let parseSource src = splitMain <$> (tokenize ("fn main() {\n" ++ src ++ "\n}") >>= parse)
+    it "範囲の端は加減乗除・比較より弱い" $
+      parseSource "for i in a + 1..b * 2 { f(i); }\nlet x = 1;"
+        `shouldBe` Right ([], [SExprWithBlock (For "i" (Add (Var "a") (Lit 1)) ExclusiveEnd (Mul (Var "b") (Lit 2)) ([SExpr (Call "f" [Var "i"])], UnitLit)), SLetInferred "x" (Lit 1)], UnitLit)
+    it "'}' の直前なら末尾式になる" $
+      parseSource "for i in 0..=s.x {}" `shouldBe` Right ([], [], For "i" (Lit 0) InclusiveEnd (Field (Var "s") "x") ([], UnitLit))
+    it "構文エラー" $ do
+      parseSource "for x in a {}" `shouldBe` Left "expected '..' or '..=' in for loop"
+      parseSource "for i in (0..3) {}" `shouldBe` Left "expected closing parenthesis"
+      parseSource "for i 0..3 {}" `shouldBe` Left "expected TIn, got: TInt 0"
+      parseSource "for in 0..3 {}" `shouldBe` Left "expected identifier, got: TIn"
+      parseSource "for i in 0..P { n: 1 } {}" `shouldBe` Left "struct literal is not allowed in condition (surround it with parentheses)"
+      parseSource "let r = 0..3;" `shouldBe` Left "expected TSemicolon, got: TDotDot"
+
+  describe "for文（compile）" $ do
+    it "カウンタをループ変数へ写してから進め、先頭へ戻る" $ do
+      let instrs = (\(_, _, is) -> is) <$> (tokenize "fn main() { for i in 0u32..3 {} }" >>= parse >>= compileMain)
+          load off = [Load W32 off, IZext32]
+      instrs
+        `shouldBe` Right
+          ( [Push 0, Store W32 (-4), Push 3, Store W32 (-8), Label ".Lfor_start1"]
+              ++ load (-4)
+              ++ load (-8)
+              ++ [ICmpLtU, JmpIfZero ".Lfor_end2"]
+              ++ load (-4)
+              ++ [Store W32 (-12)]
+              ++ load (-4)
+              ++ [Push 1, IAdd W32, IZext32, Store W32 (-4), Jmp ".Lfor_start1", Label ".Lfor_end2", Push 0, Label ".Lfn_end0"]
+          )
+
+  describe "for文（意味論エラー）" $ do
+    let inMain body = fmap (const ()) (tokenize ("static G: i64 = 0;\nfn main() {\n" ++ body ++ "\n}") >>= parse >>= compileMain)
+    it "範囲の端の型" $ do
+      inMain "for i in false..true {}" `shouldBe` Left "range bounds must be integers, found bool"
+      inMain "let x = 1; for i in &x..&x {}" `shouldBe` Left "range bounds must be integers, found &i64"
+      inMain "for i in 0i32..5i64 {}" `shouldBe` Left "type mismatch: i32 and i64"
+      inMain "for i in 0..=256u8 {}" `shouldBe` Left "literal out of range for u8: 256"
+    it "ループ変数の型とスコープ" $ do
+      inMain "let a = [1, 2]; for i in 0..2 { a[i]; }" `shouldBe` Left "type mismatch: expected usize, found i64"
+      inMain "for i in 0..2 {} i;" `shouldBe` Left "undeclared variable: i"
+      inMain "for i in 0..i {}" `shouldBe` Left "undeclared variable: i"
+      inMain "for G in 0..2 {}" `shouldBe` Left "cannot shadow global: G"
+    it "本体・forの値は()" $ do
+      inMain "for i in 0..2 { 5 }" `shouldBe` Left "type mismatch: expected (), found integer literal"
+      inMain "let x: i64 = for i in 0..2 {};" `shouldBe` Left "type mismatch: expected i64, found ()"
+
+  describe "compile + codegen + gcc（for文の結合テスト）" $ do
+    it "sample/samp060-0.sl" $
+      compileSourceAndRun "static NAMES: [&str; 3] = [\"a\", \"bc\", \"def\"];\n\nfn total(names: &[&str]) -> i64 {\n    let n = 0;\n    for i in 0..names.len() {\n        n = n + names[i].len() as i64;\n    }\n    n\n}\n\nfn main() -> i64 {\n    let s = 0;\n    for i in 1..=10 {\n        if i == 3 { continue; }\n        if i > 5 { break; }\n        s = s + i;\n    }\n    let t = 0;\n    for i in 0..3 { for j in i..3 { t = t + 1; } }\n    total(&NAMES) * 1000 + s * 10 + t\n}\n" `shouldReturn` "6126"
+    let runMain body = compileSourceAndRun ("static LOG: i64 = 0;\nfn e(x: i64) -> i64 { LOG = LOG * 10 + x; x }\nfn g(a: i64, b: i64) -> i64 { a * 100 + b }\nfn find(a: &[i64], v: i64) -> i64 { for i in 0..a.len() { if a[i] == v { return i as i64; } } -1 }\nfn f(c: bool) -> i64 { 1 + 2 * { let n = 0; for i in 0..5 { if i < 2 { continue; } n = n + i; if c { break; } else { continue; } } n } }\n" ++ "fn main() -> i64 {\n" ++ body ++ "\n}")
+    it "空の範囲・1回だけの範囲" $
+      runMain "let n = 0;\nfor i in 5..2 { n = n + 1; }\nfor i in 3..3 { n = n + 10; }\nfor i in 3..=2 { n = n + 100; }\nfor i in 3..=3 { n = n + 1000; }\nn" `shouldReturn` "1000"
+    it "u8の最大値で終わる ..=" $
+      runMain "let n = 0;\nfor i in 253u8..=255 { n = n * 1000 + i as i64; }\nn" `shouldReturn` "253254255"
+    it "i64・i32の最大値で終わる ..=" $
+      runMain "let n = 0;\nfor i in 9223372036854775806..=9223372036854775807 { n = n + 1; }\nfor i in 2147483646i32..=2147483647 { n = n + 10; }\nn" `shouldReturn` "22"
+    it "負の数・2^31を超えるu32（符号なしの比較）" $
+      runMain "let n = 0;\nfor i in -2i32..2 { n = n * 10 + (i as i64 + 2); }\nfor i in 2147483647u32..2147483650 { n = n + i as i64; }\nn" `shouldReturn` "6442451067"
+    it "端は開始・終了の順に1回だけ評価する" $
+      runMain "for i in e(1)..e(4) { LOG = LOG + 100; }\nlet n = 3;\nlet c = 0;\nfor i in 0..n { n = 10; c = c + 1; }\nLOG * 100 + c * 10 + n" `shouldReturn` "31440"
+    it "本体でループ変数を書き換えても回数は変わらない" $
+      runMain "let s = 0;\nfor i in 0..3 { s = s + i; i = 100; s = s + i; }\nfor i in 0..=2 { let p = &i; *p = 50; s = s + i * 1000; }\ns" `shouldReturn` "150303"
+    it "ループ変数は外側の同名の変数を隠す" $
+      runMain "let i = 7;\nlet s = 0;\nfor i in i..i + 2 { s = s * 10 + i; }\nfor k in 0..2 { let k = k + 5; s = s * 10 + k; }\ns * 10 + i" `shouldReturn` "78567"
+    it "入れ子・whileとの混在・本体の変数" $
+      runMain "let s = 0;\nfor i in 0..3 {\nlet a = [i, i + 1];\nlet j = 0;\nwhile j < 5 { j = j + 1; if j == 2 { continue; } if j == 4 { break; } for k in 0..2usize { if k == 1 { continue; } s = s + a[k] + a[1]; } }\n}\ns" `shouldReturn` "18"
+    it "配列の要素の書き込み・本体からのreturn" $
+      runMain "let a = [0; 5];\nfor i in 0..a.len() { a[i] = i as i64 * i as i64; }\nfind(&a, 9) * 100 + find(&a, 5)" `shouldReturn` "299"
+    it "本体の末尾に到達しないとき・式の途中からのbreak・continue" $
+      runMain "let n = 0;\nfor i in 0..5 { n = n + 1; break; }\ng(7, { let m = 0; for i in 0..=1000 { m = m + 1; let z = g(1, { if i == 999 { break; } continue; 1 }); } m }) * 10000 + f(true) * 100 + f(false) * 10 + n" `shouldReturn` "17000691"
+    it "値は()で、末尾式や変数の初期化式に書ける" $
+      runMain "let u: () = for i in 0..2 {};\nlet v = for i in 0..2 { if i == 1 { break; } };\nif u == v { 1 } else { 0 }" `shouldReturn` "1"
 
   describe "構造体の static（compile・codegen）" $ do
     let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)

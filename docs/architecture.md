@@ -37,8 +37,9 @@
 data Program    = Program { progImports :: [FilePath], progGlobals :: [GlobalDecl], progFns :: [FnDecl], progExterns :: [ExternFn], progStructs :: [StructDecl] }
 data FnDecl     = FnDecl Visibility String [(String, TypeExpr)] TypeExpr Body   -- 公開範囲, 名前, 仮引数, 戻り値型, 本体
 data ExternFn   = ExternFn Visibility String [(String, TypeExpr)] TypeExpr      -- extern "C" の宣言：公開範囲, 名前, 仮引数, 戻り値型（本体なし）
-type Body       = ([Stmt], Expr)                                        -- 文の列 + 末尾式（fn 本体・ブロック・if/while の本体）
--- Expr の with-block 式：Block Body（ブロック式）、If [(Expr, Body)] (Maybe Body)（if 式）、While Expr Body（while 式）
+type Body       = ([Stmt], Expr)                                        -- 文の列 + 末尾式（fn 本体・ブロック・if/while/for の本体）
+-- Expr の with-block 式：Block Body（ブロック式）、If [(Expr, Body)] (Maybe Body)（if 式）、While Expr Body（while 式）、
+-- For String Expr RangeEnd Expr Body（for 式：ループ変数, 開始, 終了を含むか, 終了, 本体。data RangeEnd = ExclusiveEnd | InclusiveEnd）
 -- Stmt の SExprWithBlock Expr は、with-block 式を ';' 無しで文の位置に置いたもの（値は () でなければならない）
 -- 型注釈は TypeExpr（SLet String TypeExpr Expr など）。繰り返し配列リテラルは ArrayRepeat Expr Expr（長さが定数式）
 -- キャストの型（Cast Expr Type）は整数型だけなので、解決済みの Type で持つ
@@ -85,15 +86,15 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 ## 4. パーサ
 
 - 左再帰を除去した反復ループで左結合を実現する：`parseExpr` → `parseEquality` → `parseComparison` → `parseAdditive` → `parseMultiplicative` → `parseCast` → `parseFactor`（前置の単項演算子）→ `parsePostfixRest`（添字・メソッド呼び出し `e.name(args)`・フィールドの参照 `e.name`）→ `parsePrimary`
-- `parseEquality` から `parsePrimary` までは、構造体リテラルを許すか（`StructLits`）を引数に持つ。if・while の条件式（`parseCond`）では許さず、`名前 {` の `{` を本体の始まりとして残す。括弧・添字・実引数・ブロックの中は `parseExpr` で読むので許す
+- `parseEquality` から `parsePrimary` までは、構造体リテラルを許すか（`StructLits`）を引数に持つ。if・while の条件式と for の範囲の端（`parseCond`）では許さず、`名前 {` の `{` を本体の始まりとして残す。括弧・添字・実引数・ブロックの中は `parseExpr` で読むので許す
 - 組み込みの型名でない型名は `TStruct 名前` にする（`parseType`）。定義の有無は compile 側の `checkKnownTypes` が検査する（`unsupported type: Foo`）
 - `parseCast` は `as` の後の型が整数型でなければパース時にエラーにする
 - 型（`parseTypeAnnotation`）：`&` の直後が `[` なら要素型を読み、`]` が続けばスライス `TSlice`、`;` が続けば配列へのポインタ。`&` のない `[T]` はパース時にエラーにする。`&` の直後の識別子 `str` は `TStr` にする（`str` は予約語にせず、`str` 単独はエラー）
 - 配列の長さ（型の `[T; N]` と式の `[e; N]`）は `parseArrayLen` が式として読み、`TypeExpr`・`ArrayRepeat` に式のまま入れる（評価はコンパイラが行う。→ 5.10）。リテラルの 0 だけはパース時にエラーにする
 - `parseCast` は読んだ `TypeExpr` を `traverse (const Nothing)` で長さを含まない `Type` に変換する
-- ブロック（`parseBlockBody`）：`{` の直後から `stmt* expr? }` を読んで `Body` を返す。fn 本体・ブロック式・if の各分岐と else・while の本体で共用する
-- with-block 式（`parseExprWithBlock`）：`{`・`if`・`while` で始まる式（`Block`・`If`・`While`）を読む。`parsePrimary` と文の判別の両方から使う
-- 文の判別（`parseStmts`）：キーワード、または `IDENT =`（先読み2トークン）で判別する。戻り値は (文の列, 末尾式として読んだ with-block 式, 残りのトークン列)。`{`・`if`・`while` なら with-block 式を読み、直後が `}` ならそれを末尾式として返し（外側の `parseBlockBody` は読み直さない。読み直すと入れ子の深さに対して指数時間になる）、それ以外は `SExprWithBlock`。どれでもなければ式を試し読みし、次が `=` なら場所式への代入 `SAssignPlace`、`;` なら式文 `SExpr`、それ以外なら文の列の終わり（末尾式）として元のトークン列で戻り、`parseBlockBody` が読み直す
+- ブロック（`parseBlockBody`）：`{` の直後から `stmt* expr? }` を読んで `Body` を返す。fn 本体・ブロック式・if の各分岐と else・while・for の本体で共用する
+- with-block 式（`parseExprWithBlock`）：`{`・`if`・`while`・`for` で始まる式（`Block`・`If`・`While`・`For`）を読む。範囲 `a..b` は式でなく、`parseForExpr` が for の一部として読む。`parsePrimary` と文の判別の両方から使う
+- 文の判別（`parseStmts`）：キーワード、または `IDENT =`（先読み2トークン）で判別する。戻り値は (文の列, 末尾式として読んだ with-block 式, 残りのトークン列)。`{`・`if`・`while`・`for` なら with-block 式を読み、直後が `}` ならそれを末尾式として返し（外側の `parseBlockBody` は読み直さない。読み直すと入れ子の深さに対して指数時間になる）、それ以外は `SExprWithBlock`。どれでもなければ式を試し読みし、次が `=` なら場所式への代入 `SAssignPlace`、`;` なら式文 `SExpr`、それ以外なら文の列の終わり（末尾式）として元のトークン列で戻り、`parseBlockBody` が読み直す
 - 脱糖：ブロック（fn 本体を含む）の末尾式の省略と `return;` は `UnitLit` に、`->` の省略は戻り値型 `TUnit` にする。AST 上は末尾式・return の値が常に存在する
 - 字句の文字の判定（識別子・空白）は ASCII に限る（`isAsciiAlpha`・`isIdentChar`・`isAsciiSpace`）。文字列リテラルの外の ASCII 以外の文字は `unexpected character: あ (U+3042)` とし、コードポイントを添える
 - 型サフィックス付き整数リテラル（`9999i64`）は字句解析で1トークン `TIntSuffixed` にまとめる。サフィックスの直後が識別子の構成文字なら（`10i64x`）サフィックスとみなさない
@@ -128,28 +129,29 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - 型注釈を省略した `let`（`SLetInferred`）と式文 `SExpr`（`inferType` = 未確定なら i64）
   - 配列の基底（`arrayBase`）、`*e` の場所式（`addressOf`）
 - 推論の本体は `inferTyOf` で、推論の途中の型 `InferTy`（確定した型 `ITKnown`、型の決まらない整数リテラル `ITIntLit`、要素の型の決まらない配列 `ITArray`）を返す。`[3, 4]` は `ITArray ITIntLit 2` のまま `unifyInferTy` で他と単一化し、`ITKnown [T; 2]` と単一化すれば `[T; 2]` になる。`inferMaybeType`（`ITIntLit` は `Nothing`）と `inferType` は、未確定の部分に既定の型（i64）を当てはめる `defaultInferTy` で `InferTy` から作る。`InferTy` は推論の内部だけで使い、型検査・命令列の生成は従来どおり `Type` を使う
-- `inferMaybeType` は `Decls -> Env` の純粋な関数のまま。ブロック `Block (stmts, t)` の型は、ブロック内の宣言だけをたどった Env（`blockEnv`。場所はダミーの `LLocal 0`）で `t` を推論して求める。if の型は各分岐の本体の型を同じ方法で求めて単一化する（else が無ければ `()` とも単一化する）。while の型は `()`。`&e` の型は、命令列を作らない `placeType` で求める
-- `if` / `while` の条件は `TBool` を期待型としてコンパイルする
+- `inferMaybeType` は `Decls -> Env` の純粋な関数のまま。ブロック `Block (stmts, t)` の型は、ブロック内の宣言だけをたどった Env（`blockEnv`。場所はダミーの `LLocal 0`）で `t` を推論して求める。if の型は各分岐の本体の型を同じ方法で求めて単一化する（else が無ければ `()` とも単一化する）。while・for の型は `()`。`&e` の型は、命令列を作らない `placeType` で求める
+- `if` / `while` の条件は `TBool` を期待型としてコンパイルする。for の範囲の端は、比較の両辺と同じく `operandType` で単一化した型でコンパイルする
 
 ### 5.3 変数とスコープ
 
 - `Env` はスコープのスタック。fn 本体は `[仮引数のスコープ, グローバルのスコープ]` から始まり、文を左から右へ単一パスで処理しながら `(Env, cursor)` を引き回す（`compileStmtsFrom`）。文・式には `Ctx` に詰めて渡す
 - 名前の解決は `lookupVar` 1つで行い、見つかった場所（`Loc`）で命令を選ぶ：ローカルは `Load`/`Store`/`LoadAddr`、static は `LoadGlobal`/`StoreGlobal`/`LoadGlobalAddr`、const は `Push 値`（代入・`&` はエラー）
 - `cursor` はスタック上の次の空き位置（%rbp 相対、負の方向へ伸びる）。変数は型の実サイズ（`stackBytes`。i32=4, i64=8, 配列は要素数×要素サイズ）で詰めて配置し、オフセットは `cursor - stackBytes ty`
-- `{}`・if の各分岐・while の本体は空のスコープを push して再帰コンパイルし、戻ったら呼び出し前の `Env`/`cursor` で続ける。これでスコープアウトとスタック領域の巻き戻しが同時に実現され、時間的に重ならない兄弟ブロックは同じ領域を再利用する
+- `{}`・if の各分岐・while・for の本体は空のスコープを push して再帰コンパイルし、戻ったら呼び出し前の `Env`/`cursor` で続ける。これでスコープアウトとスタック領域の巻き戻しが同時に実現され、時間的に重ならない兄弟ブロックは同じ領域を再利用する
 - ブロック式（`compileBlock`）は、文の列の後の `Env`/cursor で末尾式を期待型でコンパイルする
-- 値が `()` で、値を使わない式（文の位置の with-block 式・if/while の本体の末尾式）は `compileUnitExpr` が値を積まずにコンパイルする。`UnitLit` は命令なし、ブロックは `compileUnitBlock`（文の列＋末尾式を `compileUnitExpr`）、if は各分岐を `compileUnitBlock`、while は従来の while で、それ以外の式は期待型 `()` でコンパイルして `IPop` する
-- 値を返す if（`compileIf ctx (compileBlock ctx expected)`）は、各分岐で値を積んで `if_end` へ合流する。else が無ければ else の本体を `([], UnitLit)` とする。期待型が `()` の if と while 式は、値を積まない形の後に `Push 0` を1つ出す
+- 値が `()` で、値を使わない式（文の位置の with-block 式・if/while/for の本体の末尾式）は `compileUnitExpr` が値を積まずにコンパイルする。`UnitLit` は命令なし、ブロックは `compileUnitBlock`（文の列＋末尾式を `compileUnitExpr`）、if は各分岐を `compileUnitBlock`、while・for は `compileWhile`・`compileFor` で、それ以外の式は期待型 `()` でコンパイルして `IPop` する
+- 値を返す if（`compileIf ctx (compileBlock ctx expected)`）は、各分岐で値を積んで `if_end` へ合流する。else が無ければ else の本体を `([], UnitLit)` とする。期待型が `()` の if と while・for 式は、値を積まない形の後に `Push 0` を1つ出す
 - `let` の初期化式は、宣言する変数の領域の下端（`off`）を cursor にしてコンパイルする。初期化式の中のブロックの変数は宣言中の変数より下に置かれ、配列の要素ごとのストアの途中でストア済みの要素を壊さない
-- 同一スコープでの再宣言は `declaredLocally` でエラーにし、外側との同名（シャドーイング）は許可する。ただし let・仮引数で const/static と同名の変数は宣言できない（`checkNotGlobal`）
+- 同一スコープでの再宣言は `declaredLocally` でエラーにし、外側との同名（シャドーイング）は許可する。ただし let・仮引数・for のループ変数で const/static と同名の変数は宣言できない（`checkNotGlobal`）
 
 ### 5.4 制御構文とラベル
 
 - `CompileM = StateT Int (Either String)` の状態がラベル番号のカウンタで、`freshLabel` が `.Lif_end3` のような一意なラベルを払い出す。`Env`/`cursor` と違って巻き戻してはいけない値なので、引数ではなく State で持ち回る
-- `LoopCtx`（直近のループの continue/break ラベル）と `ReturnCtx`（fn 名・戻り値型・fn 末尾ラベル）は普通の引数として渡す。`while` に入るときだけ `LoopCtx` を差し替える
+- `LoopCtx`（直近のループの continue/break ラベル）と `ReturnCtx`（fn 名・戻り値型・fn 末尾ラベル）は普通の引数として渡す。`while`・`for` に入るときだけ `LoopCtx` を差し替える
+- `compileFor` は、カウンタ（次に渡す値）・上限・ループ変数を別々のスロットに置く。毎回の先頭で「続きがあるかを調べる → カウンタをループ変数へ写す → カウンタを進める」を済ませてから本体を実行するので、`continue` は while と同じく先頭のラベルへ飛べばよく、本体でループ変数を書き換えても回数は変わらない。`..=` は、型の最大値で終わると加算が一周して大小比較では終わりを判定できないため、続きがあるかの bool のスロットを加えて判定する（理由は `docs/step060.md` の 1.5）
 - `return` と末尾式はどちらも fn 末尾ラベルへ合流する
 - `compileIf` は本体をコンパイルする関数を引数に取り、値を返す if（`compileBlock`）と値を使わない if（`compileUnitBlock`）で共用する
-- break/continue は `JmpDrop`、return と if/while の内部のジャンプは `Jmp` を出す。式の途中のブロックから抜けると操作スタックに値が残っているため、break/continue はそれを飛び先の深さまで捨てる（→ 6 アライメント）。return は値を積んだまま飛び、その下に残った値はエピローグの `leave` が捨てる
+- break/continue は `JmpDrop`、return と if/while/for の内部のジャンプは `Jmp` を出す。式の途中のブロックから抜けると操作スタックに値が残っているため、break/continue はそれを飛び先の深さまで捨てる（→ 6 アライメント）。return は値を積んだまま飛び、その下に残った値はエピローグの `leave` が捨てる
 
 ### 5.5 場所式とポインタ
 
@@ -251,7 +253,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - **関数呼び出し**：SysV AMD64 ABI。1〜6個目の引数はレジスタ（`%rdi` `%rsi` `%rdx` `%rcx` `%r8` `%r9`、`argRegs`）で渡し、7個目以降はスタックで渡す（call の時点で7個目が `(%rsp)`、8個目が `8(%rsp)`…。引数の個数に上限はない）。呼ばれた側はプロローグ直後に `StoreArg` でローカルのスロットへ退避する（7個目以降は `16(%rbp)` から8バイト間隔の位置からコピーする。`stackArgOffset`。u8 は下位 8bit のレジスタ `argReg8` から `movb` で退避する）。引数の位置はスロット単位で割り当てる（スライスは先頭ポインタと長さで2つ）。戻り値は `%rax`、2スロットの値（スライス）は `%rax`（先頭ポインタ）と `%rdx`（長さ）。`epilogueRet` が fn の戻り値の型を受け取って取り出し、`genCall` は call の後に戻り値のスロット数だけ積む
 - **スタック渡しの並べ替え**：実引数は左から右へ評価して積むため、操作スタック上の並びは ABI と逆になる。7個以上の呼び出しでは `genCall` が、最後の引数から順に `pushq off(%rsp)` で7個目以降を複製して並べ直し、レジスタ渡しの分は元の位置から `movq` で読む。call 後に複製・パディング・元の引数をまとめて `addq` で捨てる
 - **アライメント**：`genBody` が操作スタックの深さを左から右へ追跡し（`stackDelta`）、`call` 直前に 16 バイト境界からずれていれば `subq $8` でパディングする（7個以上の呼び出しでは、スタック渡しの引数と call の間に隙間ができないよう、複製より先にパディングを積む）。`printf`/`puts`/`exit` の直前は `andq $-16, %rsp` で強制的に揃える
-- **ラベルの深さ**：ブロック式・if 式・while 式により if/while/break/continue/return は式の途中（操作スタックが空でない位置）にも現れるため、`genBody` は2パスで深さを決める。まず `labelDepths` が各ラベルの深さを求め（フォールスルーの深さ。無条件ジャンプの後でフォールスルーが無ければ、先に現れた `Jmp`/`JmpIfZero` の深さ。`JmpDrop` は根拠にしない）、生成時はラベルの位置で深さを置き直す。無条件ジャンプから次のラベルまでは到達不能なので深さは不明とする。`JmpDrop L` は現在の深さと L の深さの差だけ `addq $8k, %rsp` で捨ててから `jmp` する
+- **ラベルの深さ**：ブロック式・if 式・while 式・for 式により if/while/for/break/continue/return は式の途中（操作スタックが空でない位置）にも現れるため、`genBody` は2パスで深さを決める。まず `labelDepths` が各ラベルの深さを求め（フォールスルーの深さ。無条件ジャンプの後でフォールスルーが無ければ、先に現れた `Jmp`/`JmpIfZero` の深さ。`JmpDrop` は根拠にしない）、生成時はラベルの位置で深さを置き直す。無条件ジャンプから次のラベルまでは到達不能なので深さは不明とする。`JmpDrop L` は現在の深さと L の深さの差だけ `addq $8k, %rsp` で捨ててから `jmp` する
 - **main**：他の fn と同じく `compileFnDecl` でコンパイルするが、`ret` の代わりに戻り値を型に応じたフォーマットで `printf` して終了するエピローグで終わる（`epilogue`）。そのため main は呼び出せない
 - **シンボル名（名前マングリング）**：fn（main を除く）・static は `mangle modName name` = `_SL` ＋ 長さ付きのモジュール名 ＋ 長さ付きの名前（数字か `_` で始まる要素は長さの後に区切りの `_` を挟む。Rust の v0 方式と同じ）。モジュール名はソースの basename の `-` を `_` に置き換えたもの（`moduleName`。英数字と `_` 以外が残ればエラー）。ユーザーのシンボルはすべて `_SL` で始まるので、ランタイムが呼ぶ libc の `puts`/`exit`/`printf` と衝突しない（docs/step039.md）
 - **シンボル**：pub の fn・static と main だけを `.globl` で公開する（`codegen` が `cmPublic` を受け取る）。非公開の fn・static はファイルローカルなシンボルになり、ほかのオブジェクトと同名でも衝突しない。`call` の対象や参照した static が未定義なら外部参照になる。`.L` ラベル（rodata の `.Lfmt64` 等を含む）はファイルローカルで、ユーザーのシンボルと衝突しない
