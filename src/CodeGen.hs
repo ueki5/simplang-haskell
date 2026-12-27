@@ -318,6 +318,8 @@ stackDelta (IBoundsCheck _) = 0
 stackDelta (StoreInd _) = -2
 stackDelta (ICall _ n r) = r - n
 stackDelta IBoundsCheckDyn = -1
+stackDelta (LoadIndSlots n) = n - 1
+stackDelta (StoreIndSlots n) = -(n + 1)
 stackDelta INip = -1
 stackDelta IPop = -1
 stackDelta (LoadGlobal _ _) = 1
@@ -665,6 +667,11 @@ genInstr IBoundsCheckDyn =
     "    jae   .Lindex_error",
     "    pushq %rax"
   ]
+-- 複数スロットの値の間接読み書き（スロット i はアドレスの先の 8i バイト目）
+genInstr (LoadIndSlots n) =
+  "    popq  %rax" : ["    pushq " ++ slotAddr "%rax" i | i <- [0 .. n - 1]]
+genInstr (StoreIndSlots n) =
+  "    popq  %rcx" : ["    popq  " ++ slotAddr "%rcx" i | i <- [n - 1, n - 2 .. 0]]
 genInstr INip =
   [ "    popq  %rax",
     "    addq  $8, %rsp",
@@ -743,6 +750,11 @@ genInstr (LoadGlobalAddr name) =
   ]
 genInstr (ICall _ _ _) =
   error "ICall requires operand-stack-depth context; must be generated via genBody, not genInstr"
+
+-- レジスタ reg の指す先の、スロット i のオペランド
+slotAddr :: String -> Int -> String
+slotAddr reg 0 = "(" ++ reg ++ ")"
+slotAddr reg i = show (8 * i) ++ "(" ++ reg ++ ")"
 
 -- 符号なし大小比較（setb/setbe/seta/setae は CF/ZF を見る。u32 はゼロ拡張済みなので64bitで比較してよい）
 cmpU :: String -> [String]

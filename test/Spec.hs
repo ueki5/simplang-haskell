@@ -2918,12 +2918,12 @@ main = (setUtf8Encoding >>) . hspec $ do
       parseSource "fn main() {\nf(x)[0].len()\n}" `shouldBe` Right ([], [], MethodCall (Index (Call "f" [Var "x"]) (Lit 0)) "len" [])
     it "&のない[T]はエラー" $
       parseSource "fn main() -> i64 {\nlet s: [i64] = a;\n0\n}" `shouldBe` Left "slice type must be used behind a reference: &[T]"
-    it "スライスへのポインタ &&[T] はエラー" $
-      parseSource "fn main() -> i64 {\nlet p: &&[i64] = a;\n0\n}" `shouldBe` Left "pointer to slice is not supported"
-    it "スライスのスライス &[&[T]] はエラー" $
-      parseSource "fn main() -> i64 {\nlet p: &[&[i64]] = a;\n0\n}" `shouldBe` Left "slice of slices is not supported"
-    it "スライスの配列 [&[T]; N] はエラー" $
-      parseSource "fn main() -> i64 {\nlet p: [&[i64]; 2] = a;\n0\n}" `shouldBe` Left "array of slices is not supported"
+    it "スライスへのポインタ &&[T]（step058）" $
+      parseSource "fn main() -> i64 {\nlet p: &&[i64] = a;\n0\n}" `shouldBe` Right ([], [SLet "p" (TPtr (TSlice (TyInt Signed W64))) (Var "a")], Lit 0)
+    it "スライスのスライス &[&[T]]（step058）" $
+      parseSource "fn main() -> i64 {\nlet p: &[&[i64]] = a;\n0\n}" `shouldBe` Right ([], [SLet "p" (TSlice (TSlice (TyInt Signed W64))) (Var "a")], Lit 0)
+    it "スライスの配列 [&[T]; N]（step058）" $
+      parseSource "fn main() -> i64 {\nlet p: [&[i64]; 2] = a;\n0\n}" `shouldBe` Right ([], [SLet "p" (TArray (TSlice (TyInt Signed W64)) (Lit 2)) (Var "a")], Lit 0)
     it "要素が配列のスライス &[[T; N]]" $
       parseSource "fn main() -> i64 {\nlet p: &[[i64; 2]] = a;\n0\n}" `shouldBe` Right ([], [SLet "p" (TSlice (TArray (TyInt Signed W64) (Lit 2))) (Var "a")], Lit 0)
     it "'.'の後に名前が無ければエラー" $
@@ -3011,8 +3011,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "fn main() -> i64 {\nlet a = [1];\nlet s: &[i64] = a;\n0\n}" `shouldBe` Left "array cannot be used as a value: a"
     it "スライスどうしは比較できない" $
       compileSource "fn main() -> bool {\nlet a = [1];\nlet s: &[i64] = &a;\nlet t: &[i64] = &a;\ns == t\n}" `shouldBe` Left "cannot compare slices"
-    it "スライスのアドレスは取れない" $
-      compileSource "fn main() -> i64 {\nlet a = [1];\nlet s: &[i64] = &a;\nlet p = &s;\n0\n}" `shouldBe` Left "pointer to slice is not supported"
+    it "スライスのアドレスを取れる（step058）" $
+      fmap (const ()) (compileSource "fn main() -> i64 {\nlet a = [1];\nlet s: &[i64] = &a;\nlet p = &s;\n0\n}") `shouldBe` Right ()
     it "mainはスライスを返せない" $
       compileSource "fn main() -> &[i64] {\nlet a = [1];\n&a\n}" `shouldBe` Left "invalid return type for main: &[i64]"
     it "staticにスライスは使えない" $
@@ -3729,12 +3729,11 @@ main = (setUtf8Encoding >>) . hspec $ do
         `shouldBe` Right ([], [SLetInferred "str" (Lit 1)], UnitLit)
     it "str単独の型はエラー" $
       (tokenize "fn f(s: str) {}\nfn main() {}" >>= parse) `shouldBe` Left "str type must be used behind a reference: &str"
-    it "&&strはエラー" $
-      (tokenize "fn f(s: &&str) {}\nfn main() {}" >>= parse) `shouldBe` Left "pointer to str is not supported"
-    it "[&str; N]はエラー" $
-      (tokenize "fn main() {\nlet a: [&str; 2] = [\"a\", \"b\"];\n}" >>= parse) `shouldBe` Left "array of str is not supported"
-    it "&[&str]はエラー" $
-      (tokenize "fn f(s: &[&str]) {}\nfn main() {}" >>= parse) `shouldBe` Left "slice of str is not supported"
+    it "&&str・[&str; N]・&[&str]（step058）" $ do
+      let paramTy ty = (\prog -> [t | FnDecl _ "f" [(_, t)] _ _ <- progFns prog]) <$> (tokenize ("fn f(s: " ++ ty ++ ") {}\nfn main() {}") >>= parse)
+      paramTy "&&str" `shouldBe` Right [TPtr TStr]
+      paramTy "[&str; 2]" `shouldBe` Right [TArray TStr (Lit 2)]
+      paramTy "&[&str]" `shouldBe` Right [TSlice TStr]
 
   describe "文字列リテラル・&str（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
@@ -3770,12 +3769,10 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "fn main() {\nlet s = \"abc\";\ns[0] = 1u8;\n}" `shouldBe` Left "cannot index into a value of type &str"
     it "文字列の比較はエラー" $
       compileSource "fn main() -> bool { \"a\" == \"b\" }" `shouldBe` Left "cannot compare strings"
-    it "&strへのポインタはエラー" $
-      compileSource "fn main() {\nlet s = \"abc\";\nlet p = &s;\n}" `shouldBe` Left "pointer to str is not supported"
-    it "型注釈の無いletの&strの配列はエラー" $
-      compileSource "fn main() {\nlet a = [\"a\", \"b\"];\n}" `shouldBe` Left "array of str is not supported"
-    it "型注釈の無いletのスライスの配列はエラー（step044で修正）" $
-      compileSource "fn main() {\nlet x = [1, 2];\nlet s: &[i64] = &x;\nlet a = [s, s];\n}" `shouldBe` Left "array of slices is not supported"
+    it "&strへのポインタ・型注釈の無いletの&strとスライスの配列は書ける（step058）" $ do
+      fmap (const ()) (compileSource "fn main() {\nlet s = \"abc\";\nlet p = &s;\n}") `shouldBe` Right ()
+      fmap (const ()) (compileSource "fn main() {\nlet a = [\"a\", \"b\"];\n}") `shouldBe` Right ()
+      fmap (const ()) (compileSource "fn main() {\nlet x = [1, 2];\nlet s: &[i64] = &x;\nlet a = [s, s];\n}") `shouldBe` Right ()
     it "staticの&strはエラー" $
       compileSource "static S: &str = \"a\";\nfn main() {}" `shouldBe` Left "invalid type for static: S"
     it "constの&strはエラー" $
@@ -4308,9 +4305,9 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "配列の仮引数に配列でない値を渡す" $ do
       compileSource "fn f(a: [i64; 2]) {}\nfn main() {\nf(1);\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found integer literal"
       compileSource "fn f(a: [i64; 2]) {}\nfn main() {\nlet b = [1, 2];\nf(&b);\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found &[i64; 2]"
-    it "要素がスライス・&strの配列の仮引数" $ do
-      compileSource "fn f(a: [&[i64]; 2]) {}\nfn main() {}" `shouldBe` Left "array of slices is not supported"
-      compileSource "fn f(a: [&str; 2]) {}\nfn main() {}" `shouldBe` Left "array of str is not supported"
+    it "要素がスライス・&strの配列の仮引数も書ける（step058）" $ do
+      compileSource "fn f(a: [&[i64]; 2]) {}\nfn main() {}" `shouldBe` Right ()
+      compileSource "fn f(a: [&str; 2]) {}\nfn main() {}" `shouldBe` Right ()
     it "extern \"C\" の関数には従来どおり配列型を書けない" $
       compileSource "extern \"C\" { fn h(a: [i64; 2]); }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: [i64; 2] (h)"
     it "配列の仮引数を指すポインタを返すとエラー" $
@@ -4368,8 +4365,8 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "受け取る側の型が違う" $ do
       compileSource "fn f() -> [i64; 2] { [1, 2] }\nfn main() { let x: [i64; 3] = f(); }" `shouldBe` Left "type mismatch: expected [i64; 3], found [i64; 2]"
       compileSource "fn f() -> [i64; 2] { [1, 2] }\nfn main() -> i64 { let x: i64 = f(); x }" `shouldBe` Left "type mismatch: expected i64, found [i64; 2]"
-    it "要素がスライス・&strの配列の戻り値" $
-      compileSource "fn f() -> [&str; 2] { [\"a\", \"b\"] }\nfn main() {}" `shouldBe` Left "array of str is not supported"
+    it "要素がスライス・&strの配列の戻り値も書ける（step058）" $
+      compileSource "fn f() -> [&str; 2] { [\"a\", \"b\"] }\nfn main() {}" `shouldBe` Right ()
     it "extern \"C\" の戻り値には従来どおり配列型を書けない" $
       compileSource "extern \"C\" { fn h() -> [i64; 2]; }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: [i64; 2] (h)"
     it "戻り値の配列への直接の添字・メソッドは書ける（step057）" $ do
@@ -4455,10 +4452,10 @@ main = (setUtf8Encoding >>) . hspec $ do
       inMain "m[2][0];" `shouldBe` Left "index out of bounds: the length is 2 but the index is 2"
       inMain "m[0][3];" `shouldBe` Left "index out of bounds: the length is 2 but the index is 3"
       inMain "m[2] = [0, 0];" `shouldBe` Left "index out of bounds: the length is 2 but the index is 2"
-    it "要素がスライス・&strの配列はどの段でも書けない" $ do
-      inMain "let a = [[\"a\"]];" `shouldBe` Left "array of str is not supported"
-      inMain "let s: &[i64] = &m[0];\nlet a = [[s]; 2];" `shouldBe` Left "array of slices is not supported"
-      compileSource "fn main() { let a: [[&str; 1]; 1] = 0; }" `shouldBe` Left "array of str is not supported"
+    it "要素がスライス・&strの配列はどの段でも書ける（step058）" $ do
+      inMain "let a = [[\"a\"]];" `shouldBe` Right ()
+      inMain "let s: &[i64] = &m[0];\nlet a = [[s]; 2];" `shouldBe` Right ()
+      compileSource "fn main() { let a: [[&str; 1]; 1] = 0; }" `shouldBe` Left "type mismatch: expected [[&str; 1]; 1], found integer literal"
     it "ローカルの配列の要素を指すポインタを返す・staticへ入れる" $ do
       compileSource "fn f() -> &i64 { let m = [[1, 2]]; &m[0][1] }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: m"
       compileSource "fn f() -> &[i64; 2] { let m = [[1, 2]]; &m[0] }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: m"
@@ -4578,8 +4575,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "struct A { x: i64 }\nstruct A { y: i64 }\nfn main() {}" `shouldBe` Left "struct already declared: A"
       compileSource "struct A { x: i64, x: u8 }\nfn main() {}" `shouldBe` Left "field already declared: x (A)"
       compileSource "struct A { x: Foo }\nfn main() {}" `shouldBe` Left "unsupported type: Foo"
-      compileSource "struct A { s: &str }\nfn main() {}" `shouldBe` Left "struct field of type &str is not supported: s (A)"
-      compileSource "struct A { s: &[i64] }\nfn main() {}" `shouldBe` Left "struct field of type &[i64] is not supported: s (A)"
+      compileSource "struct A { s: &str }\nfn main() {}" `shouldBe` Right ()
+      compileSource "struct A { s: &[i64], t: &[A] }\nfn main() {}" `shouldBe` Right ()
     it "自分自身を値として含む型" $ do
       compileSource "struct A { a: A }\nfn main() {}" `shouldBe` Left "recursive struct has infinite size: A"
       compileSource "struct A { b: [B; 2] }\nstruct B { a: A }\nfn main() {}" `shouldBe` Left "recursive struct has infinite size: A"
@@ -4796,6 +4793,65 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRunExit (tempDecls ++ "fn main() -> i64 {\nlet i: usize = 3;\narr(1)[i]\n}") `shouldReturn` (ExitFailure 1, "index out of bounds")
       compileSourceAndRunExit (tempDecls ++ "fn main() -> i64 {\nlet i: usize = 1;\n[rect(1)][i].ws.len() as i64\n}") `shouldReturn` (ExitFailure 1, "index out of bounds")
 
+  describe "2スロットの値の間接読み書き（compile・codegen）" $ do
+    it "1つのアドレスからスロットの順に読み、後ろのスロットから書く" $
+      codegen [] [] [("f", TUnit, [LoadAddr (-16), LoadIndSlots 2, LoadAddr (-32), StoreIndSlots 2, Push 0])] Nothing
+        `shouldContain` "    pushq %rax\n    popq  %rax\n    pushq (%rax)\n    pushq 8(%rax)\n    leaq  -32(%rbp), %rax\n    pushq %rax\n    popq  %rcx\n    popq  8(%rcx)\n    popq  (%rcx)\n"
+    it "*q = *p は LoadIndSlots・StoreIndSlots になる" $ do
+      let instrs = (\(_, _, is) -> is) <$> (tokenize "fn main() { let s = \"a\"; let p = &s; *p = *p; }" >>= parse >>= compileMain)
+      fmap (\is -> [i | i <- is, i `elem` [LoadIndSlots 2, StoreIndSlots 2]]) instrs `shouldBe` Right [LoadIndSlots 2, StoreIndSlots 2]
+
+  describe "スライス・&strの要素・フィールド・ポインタ（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+        inMain body = compileSource (slotsDecls ++ "fn main() {\n" ++ body ++ "\n}")
+    it "比較" $ do
+      inMain "let a = [\"a\"];\na == a;" `shouldBe` Left "cannot compare strings"
+      inMain "let a = [[\"a\"]];\na != a;" `shouldBe` Left "cannot compare strings"
+      inMain "let x = [1];\nlet s: &[i64] = &x;\nlet a = [s];\na == a;" `shouldBe` Left "cannot compare slices"
+      inMain "tok(1).text == \"a\";" `shouldBe` Left "cannot compare strings"
+    it "要素・フィールドの型" $ do
+      inMain "let a = [\"a\", 1];" `shouldBe` Left "type mismatch: expected &str, found integer literal"
+      inMain "let x = [1];\nlet y = [1, 2];\nlet a = [&x, &y];" `shouldBe` Left "type mismatch: &[i64; 1] and &[i64; 2]"
+      inMain "let x = [1];\nlet s: &[i64] = &x;\nlet a = [s, &x];" `shouldBe` Left "type mismatch: &[i64] and &[i64; 1]"
+      inMain "let x = [1u8];\nlet a: [&[i64]; 1] = [&x];" `shouldBe` Left "type mismatch: expected &[i64], found &[u8; 1]"
+      inMain "let t = Token { text: 1, kind: 1 };" `shouldBe` Left "type mismatch: expected &str, found integer literal"
+      inMain "let x = [1];\nlet a = [&x];\nlet b: [&[i64]; 1] = a;" `shouldBe` Left "type mismatch: expected [&[i64]; 1], found [&[i64; 1]; 1]"
+    it "自動参照外しは1段だけ" $ do
+      inMain "let x = [1];\nlet s: &[i64] = &x;\nlet p = &s;\nlet q = &p;\nq[0];" `shouldBe` Left "cannot index into a value of type &&&[i64]"
+      inMain "let t = \"a\";\nlet p = &t;\nlet q = &p;\nq.len();" `shouldBe` Left "no method named len for type &&&str"
+      inMain "let t = \"a\";\nlet p = &t;\np[0];" `shouldBe` Left "cannot index into a value of type &&str"
+    it "staticの型には（構造体のフィールドとしても）まだ使えない" $ do
+      compileSource "static S: [&str; 1] = [\"a\"];\nfn main() {}" `shouldBe` Left "invalid type for static: S"
+      compileSource "struct A { x: [&[i64]; 1] }\nstruct B { a: A }\nstatic S: [B; 1] = 0;\nfn main() {}" `shouldBe` Left "invalid type for static: S"
+    it "ローカルの&strを指すポインタは返せない・externには構造体へのポインタを渡せる" $ do
+      compileSource "fn f() -> &&str { let s = \"a\"; &s }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: s"
+      compileSource "struct A { s: &str }\nextern \"C\" { fn f(a: &A, s: &&str); }\nfn main() {}" `shouldBe` Right ()
+
+  describe "compile + codegen + gcc（スライス・&strの要素・フィールド・ポインタの結合テスト）" $ do
+    it "sample/samp058-0.sl" $
+      compileSourceAndRun "struct Token { text: &str, kind: i64 }\n\nfn total(names: &[&str]) -> i64 {\n    let n = 0;\n    let i: usize = 0;\n    while i < names.len() {\n        n = n + names[i].len() as i64;\n        i = i + 1;\n    }\n    n\n}\n\nfn main() -> i64 {\n    let names = [\"a\", \"bc\", \"def\"];\n    names[0] = \"wxyz\";\n    let t = Token { text: names[1], kind: 7 };\n    let a = [1, 2, 3];\n    let b = [10, 20];\n    let rows: [&[i64]; 2] = [&a, &b];\n    let s: &[i64] = &a;\n    let p = &s;\n    *p = rows[1];\n    total(&names) * 1000 + t.text.len() as i64 * 100 + t.kind * 10 + s[1] + rows[0].len() as i64\n}\n" `shouldReturn` "9293"
+    it "スライスのスライス・要素の書き込み" $
+      compileSourceAndRun (slotsDecls ++ "fn main() -> i64 {\nlet a = [1, 2, 3];\nlet b = [10, 20];\nlet c = [5];\nlet d = [7];\nlet rows: [&[i64]; 3] = [&a, &b, &c];\nlet x = sum2(&rows);\nrows[1] = &d;\nrows[0][0] = 1;\nx * 100 + sum2(&rows)\n}") `shouldReturn` "4118"
+    it "幅の混在・パディング・入れ子のコピーと値渡し・値返し" $
+      compileSourceAndRun (slotsDecls ++ "fn main() -> i64 {\nlet a = [1, 2, 3];\nlet b = [4, 5];\nlet m = M { a: 1, s: \"xy\", b: 2, v: &a, c: -3 };\nlet w = W { ms: [m, m], tag: 9 };\nlet w2 = w;\nw2.ms[1].s = \"hello\";\nw2.ms[0].v = &b;\nlet r = swap(w2);\nr.ms[0].s.len() as i64 * 10000 + r.ms[0].v[2] * 1000 + r.ms[1].v[1] * 100 + r.tag as i64 * 10 + w.ms[1].s.len() as i64 + r.ms[1].a as i64 + r.ms[1].b as i64 + r.ms[1].c as i64\n}") `shouldReturn` "53592"
+    it "&&[T]・&&str の読み書きと自動参照外し" $
+      compileSourceAndRun (slotsDecls ++ "fn main() -> i64 {\nlet a = [1, 2, 3];\nlet b = [7, 8];\nlet s: &[i64] = &a;\nlet p = &s;\nlet t = \"abc\";\nlet q = &t;\nlet r = p[1] + p.len() as i64 * 10 + q.len() as i64 * 100;\n*q = \"hello\";\n*p = &b;\np[0] = 5;\nlet pp = &p;\nr + (*pp)[1] * 1000 + t.len() as i64 * 10000 + (*q).len() as i64 * 100000 + *q.as_ptr() as i64 * 1000000 + b[0] * 1000000000\n}") `shouldReturn` "5104558332"
+    it "要素どうしの入れ替え・一時値・[e; N]" $
+      compileSourceAndRun (slotsDecls ++ "fn main() -> i64 {\nlet w = words();\nlet t = w[0];\nw[0] = w[1];\nw[1] = t;\nlet i: usize = 1;\n(w[0].len() + w[1].len() * 10 + tok(5).text.len() * 100 + words()[1].len() * 1000 + [\"a\", \"bcdef\"][i].len() * 10000 + [\"---\"; 3][2].len() * 100000) as i64\n}") `shouldReturn` "353423"
+    it "右辺を左辺より先に評価する" $
+      compileSourceAndRun (slotsDecls ++ "fn main() -> i64 {\nlet w = [\"a\", \"bb\"];\nw[w[0].len() - 3] = { w[0] = \"zzzz\"; w[0] };\n(w[0].len() * 10 + w[1].len()) as i64\n}") `shouldReturn` "44"
+    it "7個以上の引数との組み合わせ" $
+      compileSourceAndRun (slotsDecls ++ "fn main() -> i64 {\nlet w = [\"x\", \"yyyy\"];\nlet u = \"uuuuu\";\nlet a = [1, 6];\ng(1, \"ab\", &w, [\"abc\", \"d\"], &u, 5, &a, Token { text: \"sevenxx\", kind: 0 })\n}") `shouldReturn` "76553421"
+    it "&strのフィールドの表示・&&strの比較はアドレスの比較" $
+      compileSourceAndRun (slotsDecls ++ "fn main() -> &str {\nlet u = \"あい\";\nlet v = \"う\";\nlet t = Token { text: u, kind: 0 };\nif &u == &u { if &u != &v { t.text } else { \"x\" } } else { \"y\" }\n}") `shouldReturn` "あい"
+    it "whileの中での読み書き・スライスの要素が構造体" $
+      compileSourceAndRun (slotsDecls ++ "fn main() -> i64 {\nlet ts = [tok(1), tok(2), tok(3)];\nlet s: &[Token] = &ts;\nlet n = 0;\nlet i: usize = 0;\nwhile i < s.len() {\ns[i].text = words()[1];\nn = n * 100 + s[i].text.len() as i64 * 10 + ts[i].kind;\ni = i + 1;\n}\nn\n}") `shouldReturn` "313233"
+    it "段ごとの範囲検査" $ do
+      let src i j = slotsDecls ++ "fn main() -> i64 {\nlet a = [1, 2, 3];\nlet b = [1];\nlet rows: [&[i64]; 2] = [&a, &b];\nlet s: &[&[i64]] = &rows;\nlet i: usize = " ++ i ++ ";\nlet j: usize = " ++ j ++ ";\ns[i][j]\n}"
+      compileSourceAndRunExit (src "0" "2") `shouldReturn` (ExitSuccess, "3")
+      compileSourceAndRunExit (src "1" "1") `shouldReturn` (ExitFailure 1, "index out of bounds")
+      compileSourceAndRunExit (src "2" "0") `shouldReturn` (ExitFailure 1, "index out of bounds")
+
   describe "構造体の static（compile・codegen）" $ do
     let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)
         padded = [SVal W8 (SInt 1), SPad 7, SVal W64 (SInt 2), SVal W8 (SInt 3), SPad 3, SVal W32 (SInt (-4)), SVal W32 (SInt 1), SPad 4]
@@ -4883,6 +4939,12 @@ main = (setUtf8Encoding >>) . hspec $ do
           readProcess (dir </> "prog") [] "" `shouldReturn` expected
         failsWith files expected = withSources files $ \dir ->
           build (BuildOpts [dir </> "main.sl"] (dir </> "main.o") ObjOnly Nothing) `shouldReturn` Left (expected dir)
+    it "&str・スライスのフィールドを持つ pub struct（step058）" $
+      runs
+        [ ("main.sl", "import \"tok.sl\";\nfn main() -> i64 { let a = [3, 4]; let t = make(\"abc\", &a); let u = Tok { text: \"hello\", v: t.v }; (t.text.len() * 100 + u.text.len() * 10) as i64 + u.v[1] }"),
+          ("tok.sl", "pub struct Tok { pub text: &str, pub v: &[i64] }\npub fn make(s: &str, v: &[i64]) -> Tok { Tok { text: s, v: v } }")
+        ]
+        "354\n"
     it "リテラル・フィールド・static・値渡しと値返し（sample/samp056-0.sl）" $
       runs
         [("main.sl", "import \"lib/samp056lib.sl\";\n\nstruct Rect { min: Point, max: Point }\nstatic ORIGIN: Point = Point { x: 1, y: 2 };\n\nfn main() -> i64 {\n    let r = Rect { min: ORIGIN, max: add(ORIGIN, Point { x: 10, y: 20 }) };\n    let c = counter(5);\n    next(&c);\n    c.step = 7;\n    r.max.x * 100 + r.max.y + next(&c)\n}\n"), ("lib/samp056lib.sl", "pub struct Point { pub x: i64, pub y: i64 }\npub struct Counter { n: i64, pub step: i64 }\n\npub fn add(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y } }\npub fn counter(step: i64) -> Counter { Counter { n: 0, step } }\npub fn next(c: &Counter) -> i64 { c.n = c.n + c.step; c.n }\n")]
@@ -4987,6 +5049,11 @@ sym = mangle testModule
 
 -- 単一ソース（import なし）をコンパイルし、(main以外のfn, mainの戻り値型, mainの命令列) を返す。main は必須。
 -- 命令列を検査するテスト用（static の初期値・公開シンボルは返さない）
+-- スライス・&strの要素・フィールド・ポインタのテストで使う定義
+slotsDecls :: String
+slotsDecls =
+  "struct Token { text: &str, kind: i64 }\nstruct M { a: u8, s: &str, b: u8, v: &[i64], c: i32 }\nstruct W { ms: [M; 2], tag: u8 }\nfn sum2(t: &[&[i64]]) -> i64 { let n = 0; let i: usize = 0; while i < t.len() { let j: usize = 0; while j < t[i].len() { n = n + t[i][j]; j = j + 1; } i = i + 1; } n }\nfn swap(w: W) -> W { let t = w.ms[0]; w.ms[0] = w.ms[1]; w.ms[1] = t; w }\nfn tok(n: i64) -> Token { Token { text: \"four\", kind: n } }\nfn words() -> [&str; 2] { [\"ab\", \"cde\"] }\nfn g(a: i64, s: &str, t: &[&str], n: [&str; 2], k: &&str, z: u8, q: &[i64], tk: Token) -> i64 { a + s.len() as i64 * 10 + t[1].len() as i64 * 100 + n[0].len() as i64 * 1000 + k.len() as i64 * 10000 + z as i64 * 100000 + q[1] * 1000000 + tk.text.len() as i64 * 10000000 }\n"
+
 -- 一時値への直接のフィールドの参照・添字のテストで使う定義（LOG は呼び出しの順序と回数の記録）
 tempDecls :: String
 tempDecls =

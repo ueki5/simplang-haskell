@@ -688,21 +688,13 @@ parseTypeAnnotation (TAmp : TIdent "str" : rest) = Right (TStr, rest)
 parseTypeAnnotation (TAmp : TLBracket : rest) = do
   (elemTy, rest') <- parseTypeAnnotation rest
   case rest' of
-    (TRBracket : rest'') -> do
-      case elemTy of
-        TSlice _ -> Left "slice of slices is not supported"
-        TStr -> Left "slice of str is not supported"
-        _ -> Right ()
-      Right (TSlice elemTy, rest'')
+    (TRBracket : rest'') -> Right (TSlice elemTy, rest'')
     _ -> do
       (arrTy, rest'') <- parseArrayTypeRest elemTy rest'
       Right (TPtr arrTy, rest'')
 parseTypeAnnotation (TAmp : rest) = do
   (inner, rest') <- parseTypeAnnotation rest
-  case inner of
-    TSlice _ -> Left "pointer to slice is not supported"
-    TStr -> Left "pointer to str is not supported"
-    _ -> Right (TPtr inner, rest')
+  Right (TPtr inner, rest')
 parseTypeAnnotation (TLBracket : rest) = do
   (elemTy, rest') <- parseTypeAnnotation rest
   case rest' of
@@ -716,10 +708,6 @@ parseTypeAnnotation tokens = do
 -- 配列型の要素型より後ろ（';' expr ']'）を読む。長さは定数式のまま持ち、compile 側で評価する
 parseArrayTypeRest :: TypeExpr -> [Token] -> ParseResult TypeExpr
 parseArrayTypeRest elemTy tokens = do
-  case elemTy of
-    TSlice _ -> Left "array of slices is not supported"
-    TStr -> Left "array of str is not supported"
-    _ -> Right ()
   rest <- expectToken TSemicolon tokens
   (len, rest') <- parseArrayLen rest
   Right (TArray elemTy len, rest')
