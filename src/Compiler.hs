@@ -316,13 +316,6 @@ isSlotsPtr :: Type -> Bool
 isSlotsPtr (TPtr ty) = slotCount ty > 1
 isSlotsPtr _ = False
 
--- スライス・&str を値として含む型か（配列の要素・構造体のフィールドをたどる。ポインタ・スライスの先は含まない）
-containsSlots :: Structs -> Type -> Bool
-containsSlots structs ty = case ty of
-  TArray elemTy _ -> containsSlots structs elemTy
-  TStruct name -> any (\(_, _, fieldTy) -> containsSlots structs fieldTy) (maybe [] sdFields (Map.lookup name structs))
-  _ -> slotCount ty > 1
-
 -- エラーメッセージ表示用の型名
 typeName :: Type -> String
 typeName (TStruct name) = name
@@ -402,8 +395,9 @@ moduleName base
 -- FnSigs と同じく、全fnの本体をコンパイルする前に構築するコンパイル中不変のテーブル
 type Globals = Map String (Loc, Type)
 
--- static の初期値の1要素: 整数、またはアドレスの定数（同じソースの static のシンボル名, バイトオフセット）
-data StaticInit = SInt Int | SAddr String Int
+-- static の初期値の1要素: 整数、アドレスの定数（同じソースの static のシンボル名, バイトオフセット）、
+-- または文字列リテラル（UTF-8 のバイト列）の先頭アドレス（ラベルは codegen が PushStr と同じ表から引く。docs/step059.md 1.1）
+data StaticInit = SInt Int | SAddr String Int | SStr [Int]
   deriving (Show, Eq)
 
 -- static の静的領域に並べるもの: 格納幅を持つ値、または構造体のパディング（バイト数）
@@ -630,7 +624,9 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
       -- コピー先・ストア先は場所によって切り替える（const はメモリを持たないため代入できない）
       (dest, storeInstrs) <- case loc of
         LLocal off -> pure (DestLocal off, storeLocal ty off)
-        LStatic sym -> pure (DestStatic sym, [StoreGlobal (storageWidth ty) sym])
+        LStatic sym
+          | slotCount ty == 1 -> pure (DestStatic sym, [StoreGlobal (storageWidth ty) sym])
+          | otherwise -> pure (DestStatic sym, [LoadGlobalAddr sym, storeInd ty])
         LConst _ -> failC ("cannot assign to constant: " ++ name)
       lift (checkNoLocalStore decls env name expr)
       instrs <-
@@ -1356,15 +1352,9 @@ buildGlobals modName scope structs decls = do
     symbol = mangle modName
     symbolItem (SVal w (SAddr x off)) = SVal w (SAddr (symbol x) off)
     symbolItem item = item
-    -- static の型はスカラー・ポインタ・構造体とその配列（ポインタの初期値は static のアドレスの定数。evalAddrConst 参照）
-    isStaticType (TArray elemTy _) = isStaticType elemTy
-    isStaticType (TPtr _) = True
-    isStaticType (TStruct _) = True
-    isStaticType ty = isScalar ty
+    -- static にはすべての型を書ける
     staticType env vis name tyExpr = do
       ty <- resolveKnownType (scNames scope) env tyExpr
-      -- スライス・&str の定数の初期値はまだ作れない（構造体のフィールドも同じ。docs/step058.md 1.6）
-      when (not (isStaticType ty) || containsSlots structs ty) $ Left ("invalid type for static: " ++ name)
       when (vis == Public) $ checkPublicType scope name tyExpr
       Right ty
 
@@ -1438,7 +1428,13 @@ evalStatic decls lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs
         places <- structLitPlaces decls structTy litName inits
         concat <$> zipWithM (\(off, fieldTy) (_, e2) -> shift off <$> evalInit fieldTy e2) places inits
       _ -> Left ("initializer of " ++ name ++ " is not a constant expression")
+    -- スライス・&str は先頭アドレスと長さの2つの値（docs/step059.md 1.1）
+    evalInit TStr (StrLit str) = let bytes = utf8Bytes str in Right (slots (SStr bytes) (length bytes))
+    evalInit (TSlice elemTy) e1 = do
+      (addr, len) <- evalSliceConst decls consts staticTypes name elemTy e1
+      Right (slots addr len)
     evalInit elemTy e1 = (\v -> [(0, stackBytes structs elemTy, SVal (storageWidth elemTy) v)]) <$> evalElem elemTy e1
+    slots addr len = [(0, 8, SVal W64 addr), (8, 8, SVal W64 (SInt len))]
     -- ポインタ型の要素はアドレスの定数、それ以外は定数式として評価する
     evalElem (TPtr pointeeTy) e1 = evalAddrConst decls consts staticTypes name pointeeTy e1
     evalElem elemTy e1 = do
@@ -1451,14 +1447,26 @@ evalStatic decls lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs
 -- `&X` と、そこから添字（定数式）・フィールドをたどった `&T[i]`・`&S.x`・`&T[i].x` などだけ。アドレスはリンク時（PIEならロード時）まで決まらないため、
 -- VM では評価せずシンボル名とバイトオフセットの組にする
 evalAddrConst :: Decls -> Map String (Int, Type) -> Map String Type -> String -> Type -> Expr -> Either String StaticInit
-evalAddrConst decls consts staticTypes name pointeeTy expr = case expr of
-  AddrOf place -> do
-    (x, off, ty) <- evalPlace place
-    expectPointee ty
-    Right (SAddr x off)
+evalAddrConst decls consts staticTypes name pointeeTy expr = do
+  (x, off, ty) <- evalStaticPlace decls consts staticTypes name expr
+  when (ty /= pointeeTy) $
+    Left ("type mismatch: expected " ++ typeName (TPtr pointeeTy) ++ ", found " ++ typeName (TPtr ty))
+  Right (SAddr x off)
+
+-- スライス &[elemTy] の static の初期値（同じソースの static の配列のアドレスの定数）を、先頭アドレスと長さとして評価する
+evalSliceConst :: Decls -> Map String (Int, Type) -> Map String Type -> String -> Type -> Expr -> Either String (StaticInit, Int)
+evalSliceConst decls consts staticTypes name elemTy expr = do
+  (x, off, ty) <- evalStaticPlace decls consts staticTypes name expr
+  case ty of
+    TArray t len | t == elemTy -> Right (SAddr x off, len)
+    _ -> Left ("type mismatch: expected " ++ typeName (TSlice elemTy) ++ ", found " ++ typeName (TPtr ty))
+
+-- アドレスの定数 `&場所` の、場所の (static の名前, バイトオフセット, 型)
+evalStaticPlace :: Decls -> Map String (Int, Type) -> Map String Type -> String -> Expr -> Either String (String, Int, Type)
+evalStaticPlace decls consts staticTypes name expr = case expr of
+  AddrOf place -> evalPlace place
   _ -> notConst
   where
-    -- 場所の (static の名前, バイトオフセット, 型)
     evalPlace (Var x) = (x,0,) <$> lookupTarget x
     evalPlace (Index base idx) = do
       (x, off, baseTy) <- evalPlace base
@@ -1484,9 +1492,6 @@ evalAddrConst decls consts staticTypes name pointeeTy expr = case expr of
       Nothing
         | Map.member x consts -> Left ("cannot take address of constant: " ++ x)
         | otherwise -> Left ("undeclared variable: " ++ x)
-    expectPointee t
-      | t == pointeeTy = Right ()
-      | otherwise = Left ("type mismatch: expected " ++ typeName (TPtr pointeeTy) ++ ", found " ++ typeName (TPtr t))
     notConst :: Either String a
     notConst = Left ("initializer of " ++ name ++ " is not a constant expression")
 
@@ -1631,7 +1636,9 @@ compileExprTyped ctx expected (Var name) =
       | isAggregate ty -> failC ("struct cannot be used as a value: " ++ name)
       | otherwise -> pure $ case loc of
           LLocal off -> loadLocal ty off
-          LStatic sym -> LoadGlobal (storageWidth ty) sym : loadFixup ty
+          LStatic sym
+            | slotCount ty == 1 -> LoadGlobal (storageWidth ty) sym : loadFixup ty
+            | otherwise -> LoadGlobalAddr sym : loadInd ty
           -- const は評価済み（型の正規形へ揃え済み）の値をそのまま積む
           LConst v -> [Push v]
 -- [let ]xxx = expr + expr; / - / *（加減乗は符号の有無で下位ビットが変わらないため命令を共用し、u32のみ正規化し直す）

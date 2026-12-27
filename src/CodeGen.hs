@@ -1,7 +1,7 @@
 module CodeGen (codegen) where
 
 import Compiler (Instr (..), StaticData, StaticInit (..), StaticItem (..), slotCount)
-import Data.List (elemIndex, groupBy, intercalate, mapAccumL, nub)
+import Data.List (elemIndex, groupBy, intercalate, mapAccumL, nub, union)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe)
@@ -28,13 +28,13 @@ codegen public statics fns mainPart =
       ++ concatMap genFn fns
       ++ maybe [] genMain mainPart
       ++ runtimeErrors
-      ++ dataSection public statics
+      ++ dataSection strLabel public statics
       ++ rodataSection
       ++ strLitSection strLits
       ++ ["    .section .note.GNU-stack,\"\",@progbits"]
   where
-    -- ファイルに現れる文字列リテラル（出現順。同じ内容は1つにまとめる）と、そのラベル
-    strLits = nub [bytes | instrs <- map (\(_, _, is) -> is) fns ++ maybe [] (pure . snd) mainPart, PushStr bytes <- instrs]
+    -- ファイルに現れる文字列リテラル（fn の中、static の初期値の順。同じ内容は1つにまとめる）と、そのラベル
+    strLits = nub [bytes | instrs <- map (\(_, _, is) -> is) fns ++ maybe [] (pure . snd) mainPart, PushStr bytes <- instrs] `union` nub [bytes | (_, _, items) <- statics, SVal _ (SStr bytes) <- items]
     strLabel bytes = strLitLabel (fromMaybe 0 (elemIndex bytes strLits))
     genFn (name, retTy, instrs) =
       globl public name
@@ -171,10 +171,10 @@ runtimeErrors =
   ]
 
 -- static の初期値を .data セクションへ並べる（格納幅ごとに .quad/.long/.byte。static が無ければ何も出力しない）。
--- .data 内のアドレスは PIE でもロード時の再配置（R_X86_64_RELATIVE）で解決される
-dataSection :: [String] -> [StaticData] -> [String]
-dataSection _ [] = []
-dataSection public statics = "    .section .data" : concatMap genStatic statics
+-- strLabel は文字列リテラルのバイト列からラベルを引く関数。.data 内のアドレスは PIE でもロード時の再配置（R_X86_64_RELATIVE）で解決される
+dataSection :: ([Int] -> String) -> [String] -> [StaticData] -> [String]
+dataSection _ _ [] = []
+dataSection strLabel public statics = "    .section .data" : concatMap genStatic statics
   where
     genStatic (name, align, items) =
       globl public name
@@ -188,6 +188,7 @@ dataSection public statics = "    .section .data" : concatMap genStatic statics
       _ -> "    .zero " ++ show (sum [n | SPad n <- items])
     -- アドレスの定数はシンボル（＋オフセット）として書き、リンカ・ローダに埋めさせる
     initValue (SInt v) = show v
+    initValue (SStr bytes) = strLabel bytes
     initValue (SAddr sym 0) = sym
     initValue (SAddr sym off) = sym ++ "+" ++ show off
     directive W64 = ".quad"

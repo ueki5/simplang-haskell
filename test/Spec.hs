@@ -3015,8 +3015,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       fmap (const ()) (compileSource "fn main() -> i64 {\nlet a = [1];\nlet s: &[i64] = &a;\nlet p = &s;\n0\n}") `shouldBe` Right ()
     it "mainはスライスを返せない" $
       compileSource "fn main() -> &[i64] {\nlet a = [1];\n&a\n}" `shouldBe` Left "invalid return type for main: &[i64]"
-    it "staticにスライスは使えない" $
-      compileSource "static S: &[i64] = &T;\nstatic T: [i64; 1] = [1];\nfn main() -> i64 { 0 }" `shouldBe` Left "invalid type for static: S"
+    it "staticのスライス（step059）" $
+      fmap (const ()) (compileSource "static S: &[i64] = &T;\nstatic T: [i64; 1] = [1];\nfn main() -> i64 { 0 }") `shouldBe` Right ()
     it "ローカル配列から作ったスライスを返すとエラー" $
       compileSource "fn f() -> &[i64] { let a = [1, 2]; &a }\nfn main() -> i64 { 0 }" `shouldBe` Left "cannot return reference to local variable: a"
     it "スライスの添字はusize" $
@@ -3773,8 +3773,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       fmap (const ()) (compileSource "fn main() {\nlet s = \"abc\";\nlet p = &s;\n}") `shouldBe` Right ()
       fmap (const ()) (compileSource "fn main() {\nlet a = [\"a\", \"b\"];\n}") `shouldBe` Right ()
       fmap (const ()) (compileSource "fn main() {\nlet x = [1, 2];\nlet s: &[i64] = &x;\nlet a = [s, s];\n}") `shouldBe` Right ()
-    it "staticの&strはエラー" $
-      compileSource "static S: &str = \"a\";\nfn main() {}" `shouldBe` Left "invalid type for static: S"
+    it "staticの&str（step059）" $
+      fmap (const ()) (compileSource "static S: &str = \"a\";\nfn main() {}") `shouldBe` Right ()
     it "constの&strはエラー" $
       compileSource "const S: &str = \"a\";\nfn main() {}" `shouldBe` Left "invalid type for constant: S"
     it "externの仮引数の&strはエラー" $
@@ -4820,9 +4820,9 @@ main = (setUtf8Encoding >>) . hspec $ do
       inMain "let x = [1];\nlet s: &[i64] = &x;\nlet p = &s;\nlet q = &p;\nq[0];" `shouldBe` Left "cannot index into a value of type &&&[i64]"
       inMain "let t = \"a\";\nlet p = &t;\nlet q = &p;\nq.len();" `shouldBe` Left "no method named len for type &&&str"
       inMain "let t = \"a\";\nlet p = &t;\np[0];" `shouldBe` Left "cannot index into a value of type &&str"
-    it "staticの型には（構造体のフィールドとしても）まだ使えない" $ do
-      compileSource "static S: [&str; 1] = [\"a\"];\nfn main() {}" `shouldBe` Left "invalid type for static: S"
-      compileSource "struct A { x: [&[i64]; 1] }\nstruct B { a: A }\nstatic S: [B; 1] = 0;\nfn main() {}" `shouldBe` Left "invalid type for static: S"
+    it "staticの型にも（構造体のフィールドとしても）使える（step059）" $ do
+      compileSource "static S: [&str; 1] = [\"a\"];\nfn main() {}" `shouldBe` Right ()
+      compileSource "struct A { x: [&[i64]; 1] }\nstruct B { a: A }\nstatic T: [i64; 2] = [1, 2];\nstatic S: [B; 1] = [B { a: A { x: [&T] } }];\nfn main() {}" `shouldBe` Right ()
     it "ローカルの&strを指すポインタは返せない・externには構造体へのポインタを渡せる" $ do
       compileSource "fn f() -> &&str { let s = \"a\"; &s }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: s"
       compileSource "struct A { s: &str }\nextern \"C\" { fn f(a: &A, s: &&str); }\nfn main() {}" `shouldBe` Right ()
@@ -4851,6 +4851,59 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRunExit (src "0" "2") `shouldReturn` (ExitSuccess, "3")
       compileSourceAndRunExit (src "1" "1") `shouldReturn` (ExitFailure 1, "index out of bounds")
       compileSourceAndRunExit (src "2" "0") `shouldReturn` (ExitFailure 1, "index out of bounds")
+
+  describe "スライス・&strのstatic（compile・codegen）" $ do
+    let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)
+        str bytes = [SVal W64 (SStr bytes), SVal W64 (SInt (length bytes))]
+    it "先頭アドレスと長さの2つの値にする" $ do
+      compileStatics "static A: [&str; 2] = [\"a\", \"あ\"];\nfn main() {}" `shouldBe` Right [(sym "A", 8, str [97] ++ str [0xE3, 0x81, 0x82])]
+      compileStatics "static T: [[u8; 3]; 2] = [[0; 3]; 2];\nstatic S: &[u8] = &T[1];\nfn main() {}"
+        `shouldBe` Right [(sym "T", 1, replicate 6 (SVal W8 (SInt 0))), (sym "S", 8, [SVal W64 (SAddr (sym "T") 3), SVal W64 (SInt 3)])]
+      compileStatics "struct A { x: u8, s: &str }\nstatic S: A = A { s: \"\", x: 1 };\nfn main() {}" `shouldBe` Right [(sym "S", 8, [SVal W8 (SInt 1), SPad 7] ++ str [])]
+    it "文字列の本体はfnの中のリテラルと共有する" $ do
+      let asm = codegen [] [("S", 8, str [97] ++ str [98] ++ str [97])] [("f", TStr, [PushStr [98], Push 1])] Nothing
+      asm `shouldContain` "S:\n    .quad .LstrLit1, 1, .LstrLit0, 1, .LstrLit1, 1\n"
+      asm `shouldNotContain` ".LstrLit2"
+    it "1つのアドレスから2スロットを読み書きする" $ do
+      let instrs = (\(_, _, is) -> is) <$> (tokenize "static S: &str = \"a\";\nstatic T: &str = \"b\";\nfn main() { S = T; }" >>= parse >>= compileMain)
+      take 4 <$> instrs `shouldBe` Right [LoadGlobalAddr "_SL4main1T", LoadIndSlots 2, LoadGlobalAddr "_SL4main1S", StoreIndSlots 2]
+
+  describe "スライス・&strのstatic（意味論エラー）" $ do
+    let compileWith body = fmap (const ()) (tokenize (staticSlotsDecls ++ body ++ "\nfn main() {}") >>= parse >>= compileMain)
+    it "初期値・ローカルを指すスライスの代入・constの誤り" $ do
+      compileWith "static X: &str = 1;" `shouldBe` Left "type mismatch: expected &str, found integer literal"
+      compileWith "static X: &str = S;" `shouldBe` Left "initializer of X is not a constant expression"
+      compileWith "static X: i64 = \"a\";" `shouldBe` Left "initializer of X is not a constant expression"
+      compileWith "static X: &[i64] = 1;" `shouldBe` Left "initializer of X is not a constant expression"
+      compileWith "static X: &[i64] = V;" `shouldBe` Left "initializer of X is not a constant expression"
+      compileWith "static X: &[i64] = &[1, 2];" `shouldBe` Left "initializer of X is not a constant expression"
+      compileWith "static X: &[u8] = &T;" `shouldBe` Left "type mismatch: expected &[u8], found &[i64; 3]"
+      compileWith "static X: &[i64] = &T[0];" `shouldBe` Left "type mismatch: expected &[i64], found &i64"
+      compileWith "static X: &[i64] = &U[2];" `shouldBe` Left "index out of bounds: the length is 2 but the index is 2"
+      compileWith "static X: &[i64; 2] = &T;" `shouldBe` Left "type mismatch: expected &[i64; 2], found &[i64; 3]"
+      compileWith "static X: [&str; 2] = [\"a\"];" `shouldBe` Left "array length mismatch: expected 2, found 1"
+      compileWith "fn f() { let a = [1]; V = &a; }" `shouldBe` Left "cannot store reference to local variable in static: V"
+      compileWith "fn f() { let a = [1]; R[0] = &a; }" `shouldBe` Left "cannot store reference to local variable in static: R"
+      compileWith "fn f() { let a = [1]; MS[0].v = &a; }" `shouldBe` Left "cannot store reference to local variable in static: MS"
+      compileWith "const X: &str = \"a\";" `shouldBe` Left "invalid type for constant: X"
+
+  describe "compile + codegen + gcc（スライス・&strのstaticの結合テスト）" $ do
+    it "sample/samp059-0.sl" $
+      compileSourceAndRun "struct Token { text: &str, kind: i64 }\n\nstatic GREETING: &str = \"hello\";\nstatic NAMES: [&str; 2] = [\"a\", \"bc\"];\nstatic TABLE: [[i64; 2]; 2] = [[1, 2], [3, 4]];\nstatic ROWS: [&[i64]; 2] = [&TABLE[0], &WIDE];\nstatic WIDE: [i64; 3] = [5, 6, 7];\nstatic KEYWORDS: [Token; 3] = [\n    Token { text: \"if\", kind: 1 },\n    Token { text: \"while\", kind: 2 },\n    Token { text: \"fn\", kind: 3 }\n];\n\nfn find(n: usize) -> i64 {\n    let i: usize = 0;\n    while i < KEYWORDS.len() {\n        if KEYWORDS[i].text.len() == n { return KEYWORDS[i].kind; }\n        i = i + 1;\n    }\n    0\n}\n\nfn main() -> i64 {\n    NAMES[0] = GREETING;\n    find(5) * 1000 + NAMES[0].len() as i64 * 100 + ROWS[0][1] * 10 + ROWS[1].len() as i64\n}\n" `shouldReturn` "2523"
+    it "&str・スライスの読み出し・len・as_ptr・添字" $
+      compileSourceAndRun (staticSlotsDecls ++ "fn main() -> i64 {\nV.len() as i64 + V[2] * 10 + S.len() as i64 * 100 + E.len() as i64 * 1000 + *S.as_ptr() as i64 * 10000 + D[2].len() as i64 * 10000000\n}") `shouldReturn` "22270633"
+    it "行・フィールドの配列・後で定義するstaticを指すスライスの配列" $
+      compileSourceAndRun (staticSlotsDecls ++ "fn main() -> i64 {\nR[0][1] + R[1].len() as i64 * 10 + R[2][3] * 100 + R[1][4] * 1000\n}") `shouldReturn` "8957"
+    it "幅の混在した構造体の配列とコピー・値渡し" $
+      compileSourceAndRun (staticSlotsDecls ++ "fn main() -> i64 {\nlet r = (MS[0].a + MS[0].b) as i64 + MS[0].s.len() as i64 * 10 + MS[1].s.len() as i64 * 100 + MS[1].v[1] * 1000 + MS[0].v.len() as i64 * 10000;\nlet m = MS[1];\nMS[1] = MS[0];\nr * 100 + len(m) * 10 + len(MS[1])\n}") `shouldReturn` "5551376"
+    it "書き込み・アドレス経由の書き込み" $
+      compileSourceAndRun (staticSlotsDecls ++ "fn main() -> i64 {\nS = \"abcd\";\nV = &U[0];\nlet p = &S;\n*p = \"xyz\";\nV[1] = 50;\nlet q = &V;\nS.len() as i64 + V.len() as i64 * 10 + U[0][1] * 100 + q.len() as i64 * 10000 + (*PS).len() as i64 * 100000 + PS.len() as i64 * 1000000\n}") `shouldReturn` "3325023"
+    it "自分自身を指すstaticを番兵にした木" $
+      compileSourceAndRun (staticSlotsDecls ++ "fn main() -> i64 {\nsum(&ROOT)\n}") `shouldReturn` "12"
+    it "文字列の表示・fnの中の同じ内容のリテラル" $
+      compileSourceAndRun (staticSlotsDecls ++ "fn main() -> &str {\nlet t = \"あい\";\nS = \"\";\nif S.len() == 0 { t } else { S }\n}") `shouldReturn` "あい"
+    it "範囲外の添字は実行時エラー" $
+      compileSourceAndRunExit (staticSlotsDecls ++ "fn main() -> i64 {\nlet i: usize = 2;\nR[0][i]\n}") `shouldReturn` (ExitFailure 1, "index out of bounds")
 
   describe "構造体の static（compile・codegen）" $ do
     let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)
@@ -4939,6 +4992,12 @@ main = (setUtf8Encoding >>) . hspec $ do
           readProcess (dir </> "prog") [] "" `shouldReturn` expected
         failsWith files expected = withSources files $ \dir ->
           build (BuildOpts [dir </> "main.sl"] (dir </> "main.o") ObjOnly Nothing) `shouldReturn` Left (expected dir)
+    it "&str・スライスの pub static（step059）" $
+      runs
+        [ ("main.sl", "import \"tok.sl\";\nstatic MINE: &str = \"ab\";\nfn main() -> i64 { NAME = \"xyz\"; VIEW[0] = 9; name_len() * 1000 + (TOKS[1].text.len() * 100 + MINE.len() * 10) as i64 + first() }"),
+          ("tok.sl", "pub struct Tok { pub text: &str }\nstatic DATA: [i64; 2] = [1, 2];\npub static NAME: &str = \"ab\";\npub static VIEW: &[i64] = &DATA;\npub static TOKS: [Tok; 2] = [Tok { text: \"a\" }, Tok { text: \"hello\" }];\npub fn name_len() -> i64 { NAME.len() as i64 }\npub fn first() -> i64 { DATA[0] }")
+        ]
+        "3529\n"
     it "&str・スライスのフィールドを持つ pub struct（step058）" $
       runs
         [ ("main.sl", "import \"tok.sl\";\nfn main() -> i64 { let a = [3, 4]; let t = make(\"abc\", &a); let u = Tok { text: \"hello\", v: t.v }; (t.text.len() * 100 + u.text.len() * 10) as i64 + u.v[1] }"),
@@ -5049,6 +5108,11 @@ sym = mangle testModule
 
 -- 単一ソース（import なし）をコンパイルし、(main以外のfn, mainの戻り値型, mainの命令列) を返す。main は必須。
 -- 命令列を検査するテスト用（static の初期値・公開シンボルは返さない）
+-- スライス・&strのstaticのテストで使う定義
+staticSlotsDecls :: String
+staticSlotsDecls =
+  "struct B { p: u8, arr: [i64; 4] }\nstruct M { a: u8, s: &str, b: u8, v: &[i64] }\nstruct Tree { v: i64, kids: &[Tree] }\nstatic S: &str = \"あい\";\nstatic E: &str = \"\";\nstatic T: [i64; 3] = [1, 2, 3];\nstatic U: [[i64; 2]; 2] = [[4, 5], [6, 7]];\nstatic V: &[i64] = &T;\nstatic R: [&[i64]; 3] = [&U[1], &LATE, &BX.arr];\nstatic MS: [M; 2] = [M { v: &LATE, b: 2, s: \"x\", a: 1 }, M { a: 3, s: \"hello\", b: 4, v: &U[0] }];\nstatic BX: B = B { p: 1, arr: [1, 1, 1, 9] };\nstatic LATE: [i64; 5] = [0, 0, 0, 0, 8];\nstatic D: [&str; 3] = [\"--\"; 3];\nstatic PS: &&str = &S;\nstatic LEAF: [Tree; 1] = [Tree { v: 0, kids: &LEAF }];\nstatic KIDS: [Tree; 2] = [Tree { v: 3, kids: &LEAF }, Tree { v: 4, kids: &LEAF }];\nstatic ROOT: Tree = Tree { v: 5, kids: &KIDS };\nfn sum(t: &Tree) -> i64 { if t == &LEAF[0] { return 0; } let n = t.v; let i: usize = 0; while i < t.kids.len() { n = n + sum(&t.kids[i]); i = i + 1; } n }\nfn len(m: M) -> i64 { (m.s.len() + m.v.len()) as i64 }\n"
+
 -- スライス・&strの要素・フィールド・ポインタのテストで使う定義
 slotsDecls :: String
 slotsDecls =

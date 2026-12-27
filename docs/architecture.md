@@ -75,7 +75,7 @@ data Ctx     = Ctx { ctxDecls :: Decls, ctxEnv :: Env, ctxCursor :: Int, ctxLoop
 data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fsExtern :: Bool }  -- 仮引数の型, 戻り値型, 呼び出すシンボル名, extern "C" の宣言か
 type FnSigs  = Map String FnSig             -- fn 名 → シグネチャ
 type Globals = Map String (Loc, Type)       -- const/static 名 → (LConst 値 / LStatic 名, 型)
-data StaticInit = SInt Int | SAddr String Int   -- static の初期値の要素：整数 / アドレスの定数（シンボル名, バイトオフセット）
+data StaticInit = SInt Int | SAddr String Int | SStr [Int]   -- static の初期値の要素：整数 / アドレスの定数（シンボル名, バイトオフセット） / 文字列リテラルの先頭アドレス（UTF-8 のバイト列）
 data StaticItem = SVal Width StaticInit | SPad Int   -- 静的領域に並べるもの：格納幅を持つ値 / 構造体のパディング（バイト数）
 type StaticData = (String, Int, [StaticItem])    -- static の初期値（シンボル名, アラインメント, 値とパディングの列）
 data CompiledModule = CompiledModule { cmStatics :: [StaticData], cmFns :: [(String, Type, [Instr])], cmMain :: Maybe (Type, [Instr]) }  -- fn は (名前, 戻り値の型, 命令列)
@@ -197,7 +197,6 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 期待型が `TSlice T` で、式の推論型が `TPtr (TArray T N)` なら、`compileExprTyped` の入口で式を配列へのポインタとしてコンパイルし `Push N` を続ける（unsized coercion。型推論 `inferMaybeType` では変換しない）
 - 配列の要素・構造体のフィールドに置いたスライス・`&str` は、`leaves` が usize 2つ（オフセット 0 と 8）に分けるので、コピー・値渡し・値返しは他の値と同じ展開で済む。式の値を書き込む `writeValue` は、後ろのスロットから順に書き込む
 - スライス・`&str` へのポインタ（`isSlotsPtr`）は、添字（`arrayBase`）と `len`・`as_ptr`（`methodRecvType`）で1段だけ `Deref` を補う
-- static の型は、`containsSlots` でフィールド・要素までたどり、スライス・`&str` を含めばエラーにする
 - スライスどうしの比較（要素に持つ配列を含む。`arrayLeafType` で判定する）は `compileCompare` でエラー、main の戻り値のスライスは `buildFnSigs` でエラーにする
 - let の初期化（`compileLetInit`）で、配列の要素型が2スロットの型（型注釈の無い `let a = [s, t];` で推論されたもの）ならエラーにする（配列の要素は1スロットが前提）
 - `&str`（`TStr`）は2スロットの値としてスライスと同じ仕組みを使う。文字列リテラル `StrLit` は、`utf8Bytes` で UTF-8 のバイト列にして `PushStr バイト列; Push バイト長` にする。添字アクセス（`arrayBase`）・比較はエラー
@@ -222,7 +221,9 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 評価は、評価済みの const だけを含む Env で `compileExprTyped` にかけて命令列にし、VM（`run`、→ 8）で実行する。型検査・ラップアラウンドは通常の式と同じになる。結果は型の正規形（i32 は符号拡張、u8・u32 はゼロ拡張）に揃える
 - static の配列は要素ごとに評価する（`[e; N]` は e を1回評価して N 個並べる。配列の配列は末端の値の並びへ平らにする）。構造体はフィールドごとに評価する。リテラルの検査（`structLitPlaces`）は fn の中の `compileStructLit` と共用する
 - `evalStatic` は末端の値を（先頭からのオフセット, 格納サイズ, 値）の並びとして求め、オフセットの順に並べて、隙間と末尾をパディング（`SPad`）で埋める。codegen は構造体の配置を知らなくてよい
-- ポインタ型の要素は `evalAddrConst` がアドレスの定数として評価する。受け付けるのは同じソースの static の `&X`（`SAddr X 0`）と `&T[i]`・`&T[i][j]`・`&S.x`（`SAddr T (i × 要素のバイト数)`。添字・フィールドの段ごとにオフセットを足す。i は `evalConstExpr` で usize として評価し、範囲を検査する）。アドレスはロード時まで決まらないので VM は使わない
+- スライス・`&str` は、先頭アドレスと長さの2つの `SVal W64` にする。`&str` の先頭アドレスは `SStr バイト列` で、codegen が `PushStr` と同じ文字列リテラルの表からラベルを引く（同じ内容の文字列は fn の中のものとも共有する）。スライスは `evalSliceConst` が static の配列のアドレスの定数として評価し、長さは型から得る
+- スライス・`&str` の static の読み書きは、`LoadGlobalAddr S` と `LoadIndSlots`・`StoreIndSlots`（`LoadGlobal`・`StoreGlobal` は1スロットの値だけ）
+- ポインタ型の要素は `evalAddrConst` がアドレスの定数として評価する（場所の評価は `evalStaticPlace` で、スライスと共用する）。受け付けるのは同じソースの static の `&X`（`SAddr X 0`）と `&T[i]`・`&T[i][j]`・`&S.x`（`SAddr T (i × 要素のバイト数)`。添字・フィールドの段ごとにオフセットを足す。i は `evalConstExpr` で usize として評価し、範囲を検査する）。アドレスはロード時まで決まらないので VM は使わない
 - const の型はスカラーだけなので長さを含まない（`traverse (const Nothing)` で変換できなければ `invalid type for constant`）。static の型と `[e; N]` の長さは、const を評価した後に同じソースの const（と、長さに書けば「定数でない」とするための static）だけの Env で解決する
 
 ### 5.10 配列の長さの解決
