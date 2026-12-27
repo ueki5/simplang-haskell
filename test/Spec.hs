@@ -1625,8 +1625,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "fn main() -> i64 {\nlet a: [i64; 2] = 1;\n0\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found integer literal"
     it "配列全体へ配列でない値を代入するとエラー" $
       compileSource "fn main() -> i64 {\nlet a = [1, 2];\na = 3;\n0\n}" `shouldBe` Left "type mismatch: expected [i64; 2], found integer literal"
-    it "配列リテラルをlet初期化以外で使うとエラー" $
-      compileSource "fn main() -> i64 {\n[1, 2][0]\n}" `shouldBe` Left "cannot index into a value of type [i64; 2]"
+    it "配列リテラルへの直接の添字は書ける（step057）" $
+      compileSource "fn main() -> i64 {\n[1, 2][0]\n}" `shouldBe` Right ()
     it "配列でない値への添字はエラー" $
       compileSource "fn main() {\nlet x = 1;\nx[0]\n}" `shouldBe` Left "cannot index into a value of type i64"
     it "mainの戻り値に配列型は使えない" $
@@ -4372,9 +4372,9 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "fn f() -> [&str; 2] { [\"a\", \"b\"] }\nfn main() {}" `shouldBe` Left "array of str is not supported"
     it "extern \"C\" の戻り値には従来どおり配列型を書けない" $
       compileSource "extern \"C\" { fn h() -> [i64; 2]; }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: [i64; 2] (h)"
-    it "戻り値の配列への直接の添字・メソッドは書けない（スコープ外）" $ do
-      compileSource "fn f() -> [i64; 2] { [1, 2] }\nfn main() -> i64 { f()[0] }" `shouldBe` Left "cannot index into a value of type [i64; 2]"
-      compileSource "fn f() -> [i64; 2] { [1, 2] }\nfn main() -> usize { f().len() }" `shouldBe` Left "no method named len for type [i64; 2]"
+    it "戻り値の配列への直接の添字・メソッドは書ける（step057）" $ do
+      compileSource "fn f() -> [i64; 2] { [1, 2] }\nfn main() -> i64 { f()[0] }" `shouldBe` Right ()
+      compileSource "fn f() -> [i64; 2] { [1, 2] }\nfn main() -> usize { f().len() }" `shouldBe` Right ()
     it "引数の個数の誤り" $
       compileSource "fn f(n: i64) -> [i64; 2] { [n, n] }\nfn main() { let a = f(); }" `shouldBe` Left "wrong number of arguments for f: expected 1, found 0"
 
@@ -4600,7 +4600,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       inMain "p.z;" `shouldBe` Left "no field named z in Point"
       inMain "p.x.y;" `shouldBe` Left "no field named y for type i64"
       inMain "let q = &p; let r = &q; r.x;" `shouldBe` Left "no field named x for type &&Point"
-      inMain "Point { x: 1, y: 2 }.x;" `shouldBe` Left "cannot access field of a temporary struct value: x"
+      inMain "Point { x: 1, y: 2 }.x;" `shouldBe` Right ()
       inMain "let b: bool = p.x;" `shouldBe` Left "type mismatch: expected bool, found i64"
     it "構造体の型の不一致・値としての使用" $ do
       inMain "let n: i64 = p;" `shouldBe` Left "type mismatch: expected i64, found Point"
@@ -4693,7 +4693,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "pub fn h() -> [Point; 2] { [g(), g()] }\nfn main() {}" `shouldBe` Left "private struct in public interface: Point (h)"
       compileSource "extern \"C\" { fn h() -> Point; }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: Point (h)"
     it "戻り値への直接のフィールドの参照・比較" $ do
-      compileSource "fn main() { g().x; }" `shouldBe` Left "cannot access field of a temporary struct value: x"
+      compileSource "fn main() { g().x; }" `shouldBe` Right ()
       compileSource "fn main() { g() == g(); }" `shouldBe` Left "cannot compare structs"
     it "仮引数の構造体のフィールドを指すポインタを返す" $
       compileSource "fn h(p: Point) -> &i64 { &p.x }\nfn main() {}" `shouldBe` Left "cannot return reference to local variable: p"
@@ -4719,6 +4719,82 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRun
         "struct Point { x: i64, y: i64 }\nfn g(a: i64, p: Point, b: u8, s: &[i64], q: [Point; 2], c: i64, r: Point) -> Point {\nPoint { x: a + p.x + b as i64 + s[1] + q[1].y, y: c * r.y + s.len() as i64 }\n}\nfn main() -> i64 {\nlet s = [5, 6, 7];\nlet p = g(1, Point { x: 2, y: 3 }, 4, &s, [Point { x: 8, y: 9 }, Point { x: 10, y: 11 }], 12, Point { x: 13, y: 14 });\np.x * 1000 + p.y\n}"
         `shouldReturn` "24171"
+
+  describe "一時値への直接のフィールドの参照・添字（parse）" $ do
+    it "ブロック・if・リテラル・関数呼び出しに続けて書ける" $ do
+      let parseLet src = splitMain <$> (tokenize ("fn main() { let v = " ++ src ++ "; }") >>= parse)
+          letV e = Right ([], [SLetInferred "v" e], UnitLit)
+          block e = Block ([], e)
+      parseLet "f().a[0].x" `shouldBe` letV (Field (Index (Field (Call "f" []) "a") (Lit 0)) "x")
+      parseLet "{ a }[0]" `shouldBe` letV (Index (block (Var "a")) (Lit 0))
+      parseLet "if c { a } else { b }.x" `shouldBe` letV (Field (If [(Var "c", ([], Var "a"))] (Just ([], Var "b"))) "x")
+
+  describe "一時値への直接のフィールドの参照・添字（compile）" $ do
+    it "関数呼び出しの値は一時領域へ作り、そのアドレスを基底にする" $ do
+      let mainInstrs src = (\(_, _, is) -> is) <$> (tokenize src >>= parse >>= compileMain)
+          instrs = mainInstrs "fn f() -> [i64; 2] { [1, 2] }\nfn main() -> i64 { f()[1] }"
+      fmap (takeWhile (/= Push 1)) instrs `shouldBe` Right [LoadAddr (-16), ICall "_SL4main1f" 1 1, IPop, LoadAddr (-16)]
+
+  describe "一時値への直接のフィールドの参照・添字（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+        inMain body = compileSource (tempDecls ++ "fn main() {\n" ++ body ++ "\n}")
+    it "一時値の一部のアドレスは取れない" $ do
+      inMain "let p = &rect(1).min;" `shouldBe` Left "cannot take address of a temporary value"
+      inMain "let p: &i64 = &rect(1).min.x;" `shouldBe` Left "cannot take address of a temporary value"
+      inMain "&arr(1)[0];" `shouldBe` Left "cannot take address of a temporary value"
+      inMain "&rect(1).ws[0];" `shouldBe` Left "cannot take address of a temporary value"
+      inMain "&Point { x: 1, y: 2 }.x;" `shouldBe` Left "cannot take address of a temporary value"
+      inMain "&[1, 2][0];" `shouldBe` Left "cannot take address of a temporary value"
+      inMain "&{ O }.x;" `shouldBe` Left "cannot take address of a temporary value"
+      inMain "let s: &[i64] = &rect(1).ws;" `shouldBe` Left "cannot take address of a temporary value"
+      inMain "&pts()[0].x;" `shouldBe` Left "cannot take address of a temporary value"
+    it "一時値の一部へは代入できない" $ do
+      inMain "rect(1).min.x = 1;" `shouldBe` Left "cannot assign to a temporary value"
+      inMain "rect(1).min = O;" `shouldBe` Left "cannot assign to a temporary value"
+      inMain "arr(1)[0] = 1;" `shouldBe` Left "cannot assign to a temporary value"
+      inMain "pts()[0].x = 1;" `shouldBe` Left "cannot assign to a temporary value"
+      inMain "[1, 2][0] = 3;" `shouldBe` Left "cannot assign to a temporary value"
+      inMain "rect(1).ws = arr(1);" `shouldBe` Left "cannot assign to a temporary value"
+    it "添字の範囲・型" $ do
+      inMain "arr(1)[3];" `shouldBe` Left "index out of bounds: the length is 3 but the index is 3"
+      inMain "[1, 2][5];" `shouldBe` Left "index out of bounds: the length is 2 but the index is 5"
+      inMain "arr(1)[true];" `shouldBe` Left "type mismatch: expected usize, found bool"
+      inMain "let x: u8 = arr(1)[0];" `shouldBe` Left "type mismatch: expected u8, found i64"
+      inMain "let x: bool = [1, 2][0];" `shouldBe` Left "type mismatch: expected bool, found i64"
+      inMain "let x: [u8; 3] = [[1, 2], [3, 4]][0];" `shouldBe` Left "type mismatch: expected [u8; 3], found [i64; 2]"
+    it "フィールドの誤り" $ do
+      inMain "rect(1).z;" `shouldBe` Left "no field named z in Rect"
+      inMain "rect(1).min.z;" `shouldBe` Left "no field named z in Point"
+      inMain "arr(1).x;" `shouldBe` Left "no field named x for type [i64; 3]"
+      inMain "rect(1)[0];" `shouldBe` Left "cannot index into a value of type Rect"
+      inMain "rect(1).len();" `shouldBe` Left "no method named len for type Rect"
+
+  describe "compile + codegen + gcc（一時値への直接のフィールドの参照・添字の結合テスト）" $ do
+    it "sample/samp057-0.sl" $
+      compileSourceAndRun "struct Point { x: i64, y: i64 }\nstruct Rect { min: Point, max: Point, ws: [i64; 3] }\n\nfn rect(d: i64) -> Rect {\n    Rect { min: Point { x: d, y: 2 }, max: Point { x: 10, y: 20 }, ws: [7, 8, 9] }\n}\n\nfn rev(a: [i64; 3]) -> [i64; 3] { [a[2], a[1], a[0]] }\n\nfn main() -> i64 {\n    let i: usize = 1;\n    let a = rect(1).max.x;\n    let b = rect(1).ws[i];\n    let c = rev([1, 2, 3])[0];\n    let d = [100, 200][i];\n    let p = rect(5).min;\n    a + b + c + d + p.x + rev(rect(1).ws).len() as i64\n}\n" `shouldReturn` "229"
+    it "関数・リテラル・ブロック・ifの値への .x・[i]" $
+      compileSourceAndRun (tempDecls ++ "fn main() -> i64 {\nlet c = true;\nlet p = Point { x: 7, y: 8 };\nlet a = [1, 2];\nlet v = if c { a } else { [3, 4] }[1];\nlet w = { let t = [8, 9]; t }[0];\nrect(1).min.x + arr(2)[1] * 10 + v * 100 + w * 1000 + Point { x: 5, y: 6 }.y * 10000 + { p }.x * 100000 + if c { p } else { O }.y * 1000000\n}") `shouldReturn` "8768231"
+    it "フィールドと添字の連鎖" $
+      compileSourceAndRun (tempDecls ++ "fn main() -> i64 {\nlet i: usize = 1;\npts()[i].x + rect(4).ws[i] * 10 + rect(1).max.y * 100 + [pts(), pts()][1][i].y * 10000 + [rect(6)][0].ws[2] * 100000\n}") `shouldReturn` "842053"
+    it ".len() は一時値を評価する" $
+      compileSourceAndRun (tempDecls ++ "fn main() -> i64 {\nlet n = arr(1).len() + rect(2).ws.len() * 10 + [arr(3)][0].len() * 100 + [idx(4), 2].len() * 1000;\nn as i64 * 10000 + LOG\n}") `shouldReturn` "23331234"
+    it "評価は1回で、一時値 → 添字の順" $
+      compileSourceAndRun (tempDecls ++ "fn main() -> i64 {\nlet v = arr(1)[idx(2)] + rect(3).ws[idx(4)];\nv * 10000 + LOG\n}") `shouldReturn` "61234"
+    it "添字の式のブロック・別の一時値が一時領域を壊さない" $
+      compileSourceAndRun (tempDecls ++ "fn main() -> i64 {\nlet a = arr(10)[{ let k = [7, 7, 7, 1]; k[3] as usize }];\nlet b = arr(20)[arr(0)[2] as usize];\nlet c = pts()[[0, 1][arr(1)[0] as usize]].x;\na * 1000 + b * 10 + c\n}") `shouldReturn` "11223"
+    it "一時値の一部の配列どうしの比較" $
+      compileSourceAndRun (tempDecls ++ "fn main() -> i64 {\nlet n = 0;\nif rect(1).ws == rect(1).ws { n = n + 1; }\nif rect(1).ws != rect(2).ws { n = n + 10; }\nif rect(3).ws == arr(3) { n = n + 100; }\nif [3, 4, 5] == rect(3).ws { n = n + 1000; }\nif rect(1).ws == rect(2).ws { n = n + 10000; }\nif [arr(1), arr(2)][1] == rect(2).ws { n = n + 100000; }\nn\n}") `shouldReturn` "101111"
+    it "一時値の一部のコピー・値渡し・値返し・式文" $
+      compileSourceAndRun (tempDecls ++ "fn main() -> i64 {\nlet p = rect(5).max;\np = pts()[1];\nlet m = [[0; 3]; 2];\nm[idx(1)] = rect(6).ws;\nm[0] = [arr(1), arr(7)][1];\nrect(1).min;\narr(1)[0];\np.x + m[1][2] * 10 + m[0][0] * 100 + add(rect(8).min, pts()[0]) * 1000 + first(9).x * 100000\n}") `shouldReturn` "909783"
+    it "ポインタを経由した先の読み書き・アドレスの取得" $
+      compileSourceAndRun (tempDecls ++ "fn main() -> i64 {\nrefs().p.x = 30;\nrefs().a[1] = 60;\nlet q = &refs().p.y;\n*q = 40;\nlet r = &refs().a[0];\n*r = 50;\n*refs().p = Point { x: refs().p.x + 1, y: O.y };\nO.x + O.y * 100 + T[0] * 10000 + T[1] * 1000000 + (*refs().p).x\n}") `shouldReturn` "60504062"
+    it "ループの条件と本体" $
+      compileSourceAndRun (tempDecls ++ "fn main() -> i64 {\nlet i: usize = 0;\nlet s = 0;\nwhile (i as i64) < rect(1).ws[2] {\ns = s * 10 + arr(i as i64)[i] + Point { x: 1, y: 2 }.x;\ni = i + 1;\n}\ns\n}") `shouldReturn` "135"
+    it "型の決まらない配列リテラルの要素は使う側の型に合わせる" $
+      compileSourceAndRun (tempDecls ++ "fn main() -> i64 {\nlet x: u8 = [250, 251][1];\nlet y = [[1, 2], [3, 4]][1][0] + x;\nlet z: [u8; 2] = [[1, 2], [3, 4]][1];\nlet w: i32 = { [5, 6] }[0];\nlet t = [1, 5000000000][1];\ny as i64 + z[1] as i64 * 1000 + w as i64 * 10000 + t\n}") `shouldReturn` "5000054254"
+    it "範囲外の添字は実行時エラー" $ do
+      compileSourceAndRunExit (tempDecls ++ "fn main() -> i64 {\nlet i: usize = 3;\narr(1)[i]\n}") `shouldReturn` (ExitFailure 1, "index out of bounds")
+      compileSourceAndRunExit (tempDecls ++ "fn main() -> i64 {\nlet i: usize = 1;\n[rect(1)][i].ws.len() as i64\n}") `shouldReturn` (ExitFailure 1, "index out of bounds")
 
   describe "構造体の static（compile・codegen）" $ do
     let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)
@@ -4911,6 +4987,11 @@ sym = mangle testModule
 
 -- 単一ソース（import なし）をコンパイルし、(main以外のfn, mainの戻り値型, mainの命令列) を返す。main は必須。
 -- 命令列を検査するテスト用（static の初期値・公開シンボルは返さない）
+-- 一時値への直接のフィールドの参照・添字のテストで使う定義（LOG は呼び出しの順序と回数の記録）
+tempDecls :: String
+tempDecls =
+  "struct Point { x: i64, y: i64 }\nstruct Rect { min: Point, max: Point, ws: [i64; 3] }\nstruct Ref { p: &Point, a: &[i64; 2] }\nstatic O: Point = Point { x: 3, y: 4 };\nstatic T: [i64; 2] = [5, 6];\nstatic LOG: i64 = 0;\nfn rect(d: i64) -> Rect { LOG = LOG * 10 + d; Rect { min: Point { x: d, y: 2 }, max: Point { x: 10, y: 20 }, ws: [d, d + 1, d + 2] } }\nfn arr(d: i64) -> [i64; 3] { LOG = LOG * 10 + d; [d, d + 1, d + 2] }\nfn pts() -> [Point; 2] { [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }] }\nfn refs() -> Ref { Ref { p: &O, a: &T } }\nfn idx(d: i64) -> usize { LOG = LOG * 10 + d; 1 }\nfn add(a: Point, b: Point) -> i64 { a.x + b.x }\nfn first(d: i64) -> Point { if d == 0 { return pts()[0]; } rect(d).min }\n"
+
 compileMain :: Program -> Either String ([(String, Type, [Instr])], Type, [Instr])
 compileMain prog = do
   when (null [() | FnDecl _ "main" _ _ _ <- progFns prog]) $ Left "missing function: main"
