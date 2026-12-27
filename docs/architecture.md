@@ -88,7 +88,7 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - `parseEquality` から `parsePrimary` までは、構造体リテラルを許すか（`StructLits`）を引数に持つ。if・while の条件式（`parseCond`）では許さず、`名前 {` の `{` を本体の始まりとして残す。括弧・添字・実引数・ブロックの中は `parseExpr` で読むので許す
 - 組み込みの型名でない型名は `TStruct 名前` にする（`parseType`）。定義の有無は compile 側の `checkKnownTypes` が検査する（`unsupported type: Foo`）
 - `parseCast` は `as` の後の型が整数型でなければパース時にエラーにする
-- 型（`parseTypeAnnotation`）：`&` の直後が `[` なら要素型を読み、`]` が続けばスライス `TSlice`、`;` が続けば配列へのポインタ。`&` のない `[T]`、`&&[T]`、スライス・配列の要素にスライスを置く形はパース時にエラーにする。`&` の直後の識別子 `str` は `TStr` にする（`str` は予約語にせず、`str` 単独・`&&str`・`[&str; N]`・`&[&str]` はエラー）
+- 型（`parseTypeAnnotation`）：`&` の直後が `[` なら要素型を読み、`]` が続けばスライス `TSlice`、`;` が続けば配列へのポインタ。`&` のない `[T]` はパース時にエラーにする。`&` の直後の識別子 `str` は `TStr` にする（`str` は予約語にせず、`str` 単独はエラー）
 - 配列の長さ（型の `[T; N]` と式の `[e; N]`）は `parseArrayLen` が式として読み、`TypeExpr`・`ArrayRepeat` に式のまま入れる（評価はコンパイラが行う。→ 5.10）。リテラルの 0 だけはパース時にエラーにする
 - `parseCast` は読んだ `TypeExpr` を `traverse (const Nothing)` で長さを含まない `Type` に変換する
 - ブロック（`parseBlockBody`）：`{` の直後から `stmt* expr? }` を読んで `Body` を返す。fn 本体・ブロック式・if の各分岐と else・while の本体で共用する
@@ -158,7 +158,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - `addressOf` に渡す `hint` は参照先の期待型で、型の決まらない配列リテラル（`[1, 2][0]`）の要素の型を決めるのに使う（`fitsType` で合うときだけ採用し、合わなければ既定の i64 とする）
 - 一時値の一部（`isTemporaryPart`。`.x`・`[i]` の基底を配列・構造体である限りさかのぼって一時値に行き着くもの）は、`&` の対象（`checkNotTemporaryPart`）・代入の左辺（`SAssignPlace`）ならエラー
 - `&x` は `LoadAddr off`（static なら `LoadGlobalAddr name`）、`&*p` は `p` の値そのもの、`&a[i]` は要素アドレス、`&s.x` は構造体のアドレス（`p.x` なら `p` の値）にフィールドのオフセットを足したもの（ローカル変数ならコンパイル時に足して `LoadAddr` 1つにする）
-- 読み出しは `LoadInd`、場所式への書き込みは `StoreInd`。`StoreInd` はアドレス（先頭）、値の順に pop する
+- 読み出しは `LoadInd`、場所式への書き込みは `StoreInd`。`StoreInd` はアドレス（先頭）、値の順に pop する。スライス・`&str` は、1つのアドレスから n スロットを読み書きする `LoadIndSlots n`・`StoreIndSlots n` を使う（型からの選択は `loadInd`・`storeInd`）
 - 場所式への代入（`SAssignPlace`）は、右辺の値 → 場所式のアドレス → `StoreInd` の順に命令を並べる（右辺を先に評価する。Rust と同じ）。右辺の期待型にするため、`addressOf` は先に呼んで左辺の型を得る（コンパイル時の検査は左辺が先）
 - `checkNoLocalRef`：fn の return 式・末尾式が直接 `&ローカル変数` / `&ローカル配列[i]` ならエラー（`&ローカル配列[i][j]` は `aggregateRoot` で添字・フィールドの基底を配列・構造体である限りたどる。`&static` は可。ブロックは末尾式をたどり、ブロック内の変数も `blockEnv` でローカルとして見る）。main は対象外
 - `checkNoLocalStore`：static への代入（`SAssign`、左辺の添字・フィールドの基底をたどって static に行き着く `SAssignPlace`）で、右辺が直接ローカルを指すならエラー。main も対象
@@ -195,9 +195,12 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 配列・構造体の値返し（sret。以下「配列」は構造体を含む）：配列を返す fn は、呼び出し側が用意した戻り先のアドレスを隠し引数（第1引数、スロット 0）で受け取り、通常の引数は1つずつ後ろへずれる。呼ばれる側（`compileFnDecl`）は戻り先のアドレスを仮引数の領域の下の戻り先スロットへ `StoreArg 0 W64` し（本体の変数はその下から置く）、末尾式・`return` の式（`compileReturnValue`）を `compileAggregateInto` で `DestIndirect 戻り先スロット 0`（2つ目は戻り先の先頭からのオフセット）へ書き込んでから `Load W64 戻り先スロット` を積む（1スロットの値として `epilogueRet` が `%rax` で返す。codegen は変えない）。`ReturnCtx` は戻り先スロットを持つ。呼び出し（`compileAggregateCall`。`compileAggregateInto` が関数呼び出しのときに呼ぶ）は、書き込み先のアドレス（`LoadAddr off` か `Load W64 戻り先スロット`）・通常の実引数の順に積み、`ICall sym (n + 1) 1` の後に戻ってきたアドレスを `IPop` で捨てる。書き込み先は名前から触れない領域に限るので、`let a = f();` は a の領域、代入・比較・実引数・式文（`SExpr` の値が配列なら一時領域へ `compileAggregateInto` して捨てる）は一時領域（`aggregateOperand`）を戻り先にする
 - 呼び出しは `ICall 名前 引数のスロット数 戻り値のスロット数`。fn の命令列は戻り値の型と一緒に codegen へ渡す（`cmFns`）
 - 期待型が `TSlice T` で、式の推論型が `TPtr (TArray T N)` なら、`compileExprTyped` の入口で式を配列へのポインタとしてコンパイルし `Push N` を続ける（unsized coercion。型推論 `inferMaybeType` では変換しない）
-- スライスへのポインタ（`&s`）は `checkNotSlicePointee` でエラー、スライスどうしの比較は `compileCompare` でエラー、main の戻り値のスライスは `buildFnSigs` でエラーにする
+- 配列の要素・構造体のフィールドに置いたスライス・`&str` は、`leaves` が usize 2つ（オフセット 0 と 8）に分けるので、コピー・値渡し・値返しは他の値と同じ展開で済む。式の値を書き込む `writeValue` は、後ろのスロットから順に書き込む
+- スライス・`&str` へのポインタ（`isSlotsPtr`）は、添字（`arrayBase`）と `len`・`as_ptr`（`methodRecvType`）で1段だけ `Deref` を補う
+- static の型は、`containsSlots` でフィールド・要素までたどり、スライス・`&str` を含めばエラーにする
+- スライスどうしの比較（要素に持つ配列を含む。`arrayLeafType` で判定する）は `compileCompare` でエラー、main の戻り値のスライスは `buildFnSigs` でエラーにする
 - let の初期化（`compileLetInit`）で、配列の要素型が2スロットの型（型注釈の無い `let a = [s, t];` で推論されたもの）ならエラーにする（配列の要素は1スロットが前提）
-- `&str`（`TStr`）は2スロットの値としてスライスと同じ仕組みを使う。文字列リテラル `StrLit` は、`utf8Bytes` で UTF-8 のバイト列にして `PushStr バイト列; Push バイト長` にする。添字アクセス（`arrayBase`）・比較・`&s` はエラー
+- `&str`（`TStr`）は2スロットの値としてスライスと同じ仕組みを使う。文字列リテラル `StrLit` は、`utf8Bytes` で UTF-8 のバイト列にして `PushStr バイト列; Push バイト長` にする。添字アクセス（`arrayBase`）・比較はエラー
 - `e.as_ptr()` の戻り値の型は `&u8`（`methodResultType`）。変数なら先頭のスロットを `Load`、それ以外は評価して長さを `IPop` で捨てる
 
 ### 5.8 整数の表現と命令選択
