@@ -95,6 +95,9 @@ data Expr
     ArrayRepeat Expr Expr
   | -- 添字アクセス `a[i]`（添字はusize型）
     Index Expr Expr
+  | -- 添字の位置の範囲 `a[1..3]`（基底, 開始, 終了。省略した端は Nothing）。値ではなく大きさの決まらない場所で、
+    -- `&` を付けた AddrOf (SliceRange ..) だけが部分スライスになる（docs/step061.md 1.2）
+    SliceRange Expr (Maybe Expr) (Maybe (RangeEnd, Expr))
   | -- メソッド呼び出し `e.name(args)`（受け付けるメソッドと型の組み合わせはcompile側で検査する）
     MethodCall Expr String [Expr]
   | -- 構造体リテラル `Point { x: 1, y: 2 }`（フィールドは書いた順。`Point { x }` は `x: Var "x"` へ脱糖する）
@@ -748,12 +751,28 @@ parseAssignStmt name tokens = do
   rest' <- expectToken TSemicolon rest
   Right (SAssign name expr, rest')
 
--- '[' の直後から expr ']' を読む（'[' は呼び出し側で消費済み、']' はここで消費する）
-parseIndexTarget :: [Token] -> ParseResult Expr
-parseIndexTarget tokens = do
-  (idx, rest) <- parseExpr tokens
-  rest' <- expectToken TRBracket rest
-  Right (idx, rest')
+-- '[' の直後から expr ']' か範囲 ']' を読み、基底 base の添字・部分スライスにする（'[' は呼び出し側で消費済み、']' はここで消費する）。
+-- range ::= expr? '..' expr? | expr? '..=' expr
+parseSubscript :: Expr -> [Token] -> ParseResult Expr
+parseSubscript base tokens = case tokens of
+  (TDotDot : _) -> parseRange Nothing tokens
+  (TDotDotEq : _) -> parseRange Nothing tokens
+  _ -> do
+    (idx, rest) <- parseExpr tokens
+    case rest of
+      (TDotDot : _) -> parseRange (Just idx) rest
+      (TDotDotEq : _) -> parseRange (Just idx) rest
+      _ -> close (Index base idx) rest
+  where
+    -- 開始より後（tokens は `..` か `..=` から始まる）
+    parseRange start (TDotDot : TRBracket : rest) = Right (SliceRange base start Nothing, rest)
+    parseRange start (TDotDot : rest) = parseEnd start ExclusiveEnd rest
+    parseRange _ (TDotDotEq : TRBracket : _) = Left "inclusive range with no end"
+    parseRange start rest = parseEnd start InclusiveEnd (drop 1 rest)
+    parseEnd start rangeEnd ts = do
+      (end, rest) <- parseExpr ts
+      close (SliceRange base start (Just (rangeEnd, end))) rest
+    close e ts = (e,) <$> expectToken TRBracket ts
 
 -- place-assign-stmt ::= expr '=' expr ';'（左辺と '=' は呼び出し側で消費済み。左辺が場所式かどうかはcompile側で検査する）
 parsePlaceAssignStmt :: Expr -> [Token] -> ParseResult Stmt
@@ -975,17 +994,22 @@ parseFactor sl tokens = do
   (expr, rest) <- parsePrimary sl tokens
   parsePostfixRest expr rest
 
--- postfix ::= primary ('[' expr ']' | '.' IDENT '(' (expr (',' expr)*)? ')' | '.' IDENT)*
+-- postfix ::= primary ('[' expr ']' | '[' range ']' | '.' IDENT '(' (expr (',' expr)*)? ')' | '.' IDENT)*
 parsePostfixRest :: Expr -> [Token] -> ParseResult Expr
 parsePostfixRest expr (TLBracket : rest) = do
-  (idx, rest') <- parseIndexTarget rest
-  parsePostfixRest (Index expr idx) rest'
+  (expr', rest') <- parseSubscript (autoRef expr) rest
+  parsePostfixRest expr' rest'
 parsePostfixRest expr (TDot : TIdent name : TLParen : rest) = do
   (args, rest') <- parseArgList rest
-  parsePostfixRest (MethodCall expr name args) rest'
+  parsePostfixRest (MethodCall (autoRef expr) name args) rest'
 parsePostfixRest expr (TDot : TIdent name : rest) = parsePostfixRest (Field expr name) rest
 parsePostfixRest _ (TDot : _) = Left "expected field name or method call after '.'"
 parsePostfixRest expr rest = Right (expr, rest)
+
+-- 添字・メソッドの受け手の `a[1..3]` は、`&` があるものとして読む（`a[1..3][0]` は `(&a[1..3])[0]`。docs/step061.md 1.2）
+autoRef :: Expr -> Expr
+autoRef e@(SliceRange {}) = AddrOf e
+autoRef e = e
 
 -- primary ::= INT | INT ('i64' | 'i32' | 'u64' | 'u32' | 'usize') | 'true' | 'false' | '(' ')' | IDENT | IDENT '(' (expr (',' expr)*)? ')'
 --           | '(' expr ')' | '[' expr (',' expr)* ']' | '[' expr ';' expr ']' | STRING | expr-with-block

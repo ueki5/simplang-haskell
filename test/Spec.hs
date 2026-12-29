@@ -4982,6 +4982,153 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "値は()で、末尾式や変数の初期化式に書ける" $
       runMain "let u: () = for i in 0..2 {};\nlet v = for i in 0..2 { if i == 1 { break; } };\nif u == v { 1 } else { 0 }" `shouldReturn` "1"
 
+  describe "部分スライス（parse）" $ do
+    let parseTail src = (\(_, _, e) -> e) . splitMain <$> (tokenize ("fn main() {\n" ++ src ++ "\n}") >>= parse)
+        a = Var "a"
+        range s e = SliceRange a s e
+        one = Just (Lit 1)
+        upto k = Just (k, Lit 3)
+    it "6種の範囲" $ do
+      parseTail "&a[1..3]" `shouldBe` Right (AddrOf (range one (upto ExclusiveEnd)))
+      parseTail "&a[1..=3]" `shouldBe` Right (AddrOf (range one (upto InclusiveEnd)))
+      parseTail "&a[1..]" `shouldBe` Right (AddrOf (range one Nothing))
+      parseTail "&a[..3]" `shouldBe` Right (AddrOf (range Nothing (upto ExclusiveEnd)))
+      parseTail "&a[..=3]" `shouldBe` Right (AddrOf (range Nothing (upto InclusiveEnd)))
+      parseTail "&a[..]" `shouldBe` Right (AddrOf (range Nothing Nothing))
+    it "後に添字・範囲・メソッドが続けば & を補う" $ do
+      parseTail "a[1..][0]" `shouldBe` Right (Index (AddrOf (range one Nothing)) (Lit 0))
+      parseTail "(a[1..])[0]" `shouldBe` Right (Index (AddrOf (range one Nothing)) (Lit 0))
+      parseTail "a[1..].len()" `shouldBe` Right (MethodCall (AddrOf (range one Nothing)) "len" [])
+      parseTail "&a[1..][..3]" `shouldBe` Right (AddrOf (SliceRange (AddrOf (range one Nothing)) Nothing (upto ExclusiveEnd)))
+    it "端は任意の式（構造体リテラルも書ける）" $
+      parseTail "&a[P { n: 1 }.n + 1..b]" `shouldBe` Right (AddrOf (range (Just (Add (Field (StructLit "P" [("n", Lit 1)]) "n") (Lit 1))) (Just (ExclusiveEnd, Var "b"))))
+    it "構文エラー" $ do
+      parseTail "&a[1..=]" `shouldBe` Left "inclusive range with no end"
+      parseTail "&a[..=]" `shouldBe` Left "inclusive range with no end"
+      parseTail "&a[1..2..3]" `shouldBe` Left "expected TRBracket, got: TDotDot"
+
+  describe "部分スライス（compile・codegen）" $ do
+    let instrsOf src = (\(_, _, is) -> is) <$> (tokenize src >>= parse >>= compileMain)
+    it "配列は長さを定数で積み、省略した開始は0を積む" $ do
+      let program range = "fn main() { let a = [1i32, 2]; let s = &a[" ++ range ++ "]; }"
+          code instrs = Right ([Push 1, Store W32 (-8), Push 2, Store W32 (-4), LoadAddr (-8), Push 2] ++ instrs ++ [Store W64 (-16), Store W64 (-24), Push 0, Label ".Lfn_end0"])
+      instrsOf (program "1..2") `shouldBe` code [Push 1, Push 2, ISliceRange (Just ExclusiveEnd) 4]
+      instrsOf (program "..=1") `shouldBe` code [Push 0, Push 1, ISliceRange (Just InclusiveEnd) 4]
+      instrsOf (program "1..") `shouldBe` code [Push 1, ISliceRange Nothing 4]
+    it "要素の大きさは実サイズ" $ do
+      let src = "struct P { a: u8, b: i64, c: i32 }\nfn f(a: &[u8], b: &[&i64], c: &[&str], d: &[P], e: &[[i64; 4]]) { a[1..].len(); b[1..].len(); c[1..].len(); d[1..].len(); e[1..].len(); }\nfn main() { }"
+          sizes (fns, _, _) = [size | (_, _, is) <- fns, ISliceRange _ size <- is]
+      sizes <$> (tokenize src >>= parse >>= compileMain) `shouldBe` Right [1, 8, 16, 24, 32]
+    it "範囲のエラー処理は添字と分ける" $
+      (codegenMain [] TUnit [LoadAddr (-8), Push 1, Push 0, ISliceRange Nothing 8, IPop, IPop, Push 0]) `shouldSatisfy` isInfixOf "ja    .Lslice_error"
+
+  describe "部分スライス（意味論エラー）" $ do
+    let decls = "static T: [i64; 3] = [1, 2, 3];\nstatic V: &[i64] = &T;\nstruct P { n: i64 }\nfn arr() -> [i64; 3] { T }\n"
+        inMain body = fmap (const ()) (tokenize (decls ++ "fn main() {\nlet a = [1, 2, 3, 4];\nlet s: &[i64] = &a;\n" ++ body ++ "\n}") >>= parse >>= compileMain)
+        inFn fn = fmap (const ()) (tokenize (decls ++ fn ++ "\nfn main() { }") >>= parse >>= compileMain)
+        needsRef = Left "slice type must be used behind a reference: &[T]"
+    it "リテラルの端が配列の長さを超える" $ do
+      inMain "&a[1..9];" `shouldBe` Left "slice range out of bounds: the length is 4 but the range end is 9"
+      inMain "&a[..5usize];" `shouldBe` Left "slice range out of bounds: the length is 4 but the range end is 5"
+      inMain "&a[..=4];" `shouldBe` Left "slice range out of bounds: the length is 4 but the inclusive range end is 4"
+      inMain "&a[5..];" `shouldBe` Left "slice range out of bounds: the length is 4 but the range start is 5"
+      inMain "&a[5..s.len()];" `shouldBe` Left "slice range out of bounds: the length is 4 but the range start is 5"
+      inMain "let p = &a; &p[..5];" `shouldBe` Left "slice range out of bounds: the length is 4 but the range end is 5"
+    it "リテラルの開始 > 終了（スライスでも検査する）" $ do
+      inMain "&a[3..1];" `shouldBe` Left "slice range starts at 3 but ends at 1"
+      inMain "&s[3..1];" `shouldBe` Left "slice range starts at 3 but ends at 1"
+      inMain "&s[3..=1];" `shouldBe` Left "slice range starts at 3 but ends at 1"
+    it "空の範囲・長さちょうどの端は書ける" $ do
+      inMain "&a[4..]; &a[4..4]; &a[..4]; &a[..=3]; &a[2..=1]; &a[4..=3]; &s[9..]; &s[..9];" `shouldBe` Right ()
+    it "& が無い" $ do
+      inMain "let t = a[1..3];" `shouldBe` needsRef
+      inMain "let t: [i64; 2] = a[1..3];" `shouldBe` needsRef
+      inMain "let t: &[i64] = a[1..3];" `shouldBe` needsRef
+      inMain "a[1..3] = a;" `shouldBe` needsRef
+      inMain "*a[1..3];" `shouldBe` needsRef
+      inMain "a[1..3] == a[1..3];" `shouldBe` needsRef
+      inMain "a[1..3];" `shouldBe` needsRef
+      inMain "a[1..3].n;" `shouldBe` needsRef
+    it "配列・スライスでない" $ do
+      inMain "let x = 1; &x[1..];" `shouldBe` Left "cannot slice a value of type i64"
+      inMain "&5[1..];" `shouldBe` Left "cannot slice a value of type integer literal"
+      inMain "&\"abc\"[0..1];" `shouldBe` Left "cannot slice a value of type &str"
+      inMain "\"abc\"[0..1].len();" `shouldBe` Left "cannot slice a value of type &str"
+      inMain "let p = P { n: 1 }; &p[..];" `shouldBe` Left "cannot slice a value of type P"
+      inMain "let p = &&s; &p[..];" `shouldSatisfy` isLeft
+    it "型" $ do
+      inMain "&a[0i32..];" `shouldBe` Left "type mismatch: expected usize, found i32"
+      inMain "let n = 2; &a[..n];" `shouldBe` Left "type mismatch: expected usize, found i64"
+      inMain "let t: &[i64; 2] = &a[1..3];" `shouldBe` Left "type mismatch: expected &[i64; 2], found &[i64]"
+      inMain "let t: &[i32] = &a[1..3];" `shouldBe` Left "type mismatch: expected &[i32], found &[i64]"
+    it "一時値の部分スライスは作れない" $ do
+      inMain "&arr()[1..];" `shouldBe` Left "cannot take address of a temporary value"
+      inMain "arr()[1..].len();" `shouldBe` Left "cannot take address of a temporary value"
+      inMain "&[1, 2, 3][1..];" `shouldBe` Left "cannot take address of a temporary value"
+    it "ダングリング" $ do
+      inFn "fn f() -> &[i64] { let a = [1, 2, 3]; &a[1..] }" `shouldBe` Left "cannot return reference to local variable: a"
+      inFn "fn f() -> &[i64] { let a = [1, 2, 3]; return &a[1..][..1]; }" `shouldBe` Left "cannot return reference to local variable: a"
+      inFn "fn f() -> &i64 { let a = [1, 2, 3]; &a[1..][0] }" `shouldBe` Left "cannot return reference to local variable: a"
+      inFn "fn f() -> &i64 { let a = [P { n: 1 }]; &a[..][0].n }" `shouldBe` Left "cannot return reference to local variable: a"
+      inFn "fn f() -> &[i64] { let a = [[1, 2], [3, 4]]; &a[1][..] }" `shouldBe` Left "cannot return reference to local variable: a"
+      inMain "V = &a[1..];" `shouldBe` Left "cannot store reference to local variable in static: V"
+    it "呼び出し元・static を指すものは返せる" $ do
+      inFn "fn f(s: &[i64]) -> &[i64] { &s[1..][..1] }" `shouldBe` Right ()
+      inFn "fn f(p: &[i64; 3]) -> &[i64] { &p[1..] }" `shouldBe` Right ()
+      inFn "fn f(s: &[i64]) -> &i64 { &s[1..][0] }" `shouldBe` Right ()
+      inFn "fn f() -> &[i64] { &T[1..] }" `shouldBe` Right ()
+      inFn "fn f() -> &[i64] { let a = [&T[..], &T[1..]]; &a[0][1..] }" `shouldBe` Right ()
+    it "staticの初期値には書けない" $ do
+      inFn "static W: &[i64] = &T[1..3];" `shouldBe` Left "initializer of W is not a constant expression"
+      inFn "static W: &i64 = &T[1..][0];" `shouldBe` Left "initializer of W is not a constant expression"
+
+  describe "compile + codegen + gcc（部分スライスの結合テスト）" $ do
+    it "sample/samp061-0.sl" $
+      compileSourceAndRun "fn sum(s: &[i64]) -> i64 {\n    let n = 0;\n    for i in 0..s.len() { n = n + s[i]; }\n    n\n}\n\nfn sum_rec(s: &[i64]) -> i64 {\n    if s.len() == 0 { 0 } else { s[0] + sum_rec(&s[1..]) }\n}\n\nfn main() -> i64 {\n    let a = [10, 20, 30, 40, 50];\n    let t = &a[1..4];\n    t[0] = 21;\n    sum(t) * 1000\n        + sum(&a[..=1]) * 10\n        + sum_rec(&t[1..])\n        + a[5..].len() as i64\n}\n" `shouldReturn` "91380"
+    let decls = "static LOG: i64 = 0;\nstatic T: [i64; 4] = [1, 2, 3, 4];\nstatic V: &[i64] = &T;\nstruct P { a: u8, b: i64, c: i32 }\nstruct H { x: [i64; 4], s: &[i64] }\nfn e(x: usize) -> usize { LOG = LOG * 10 + x as i64; x }\nfn id(s: &[i64]) -> &[i64] { LOG = LOG * 10 + 9; s }\nfn d(s: &[i64]) -> i64 { let n = 0; for i in 0..s.len() { n = n * 10 + s[i]; } n }\n"
+        program ty body = decls ++ "fn main() -> " ++ ty ++ " {\nlet a = [1, 2, 3, 4];\nlet s: &[i64] = &a;\n" ++ body ++ "\n}"
+        runMain body = compileSourceAndRun (program "i64" body)
+        fails body = compileSourceAndRunExit (program "i64" body) `shouldReturn` (ExitFailure 1, "slice range out of bounds")
+    it "6種の範囲（配列）" $
+      compileSourceAndRun (program "bool" "d(&a[1..3]) == 23 == (d(&a[1..=3]) == 234) == (d(&a[1..]) == 234) == (d(&a[..3]) == 123) == (d(&a[..=0]) == 1) == (d(&a[..]) == 1234)") `shouldReturn` "true"
+    it "6種の範囲（スライス、実行時に決まる端）" $
+      runMain "let i: usize = 1; let j: usize = 2;\nif d(&s[i..j]) != 2 { return 1; }\nif d(&s[i..=j]) != 23 { return 2; }\nif d(&s[i..]) != 234 { return 3; }\nif d(&s[..j]) != 12 { return 4; }\nif d(&s[..=j]) != 123 { return 5; }\nif d(&s[..]) != 1234 { return 6; }\n0" `shouldReturn` "0"
+    it "空の部分スライス" $
+      runMain "let n = s.len();\nlet m = n - 1;\n(s[n..].len() + s[n..n].len() + s[2..2].len() + s[n..=m].len() + s[..0].len() + a[4..][..].len()) as i64" `shouldReturn` "0"
+    it "部分スライスの部分スライス・書き込み" $
+      runMain "let t = &a[1..];\nlet u = &t[1..];\nu[0] = 7;\na[..2][1] = 8;\nlet p = &a[3..][0];\n*p = 9;\nd(&a) * 100 + d(&a[1..][1..][..1])" `shouldReturn` "187907"
+    it "いろいろな基底" $
+      runMain "let p = &a;\nlet q = &s;\nlet rows = [[1, 2], [3, 4]];\nlet ss = [&a[..1], &a[2..]];\nlet h = H { x: [5, 6, 7, 8], s: &a[1..] };\nlet hp = &h;\nlet r = [d(&p[2..]), d(&(*p)[3..]), d(&q[2..]), d(&rows[1][1..]), d(&ss[1][1..]), d(&h.x[2..]), d(&hp.s[1..]), d(&T[2..]), d(&V[3..]), d(&id(s)[2..])];\nlet w = [34, 4, 34, 4, 4, 78, 34, 34, 4, 34];\nif r == w { 1 } else { 0 }" `shouldReturn` "1"
+    it "要素の大きさ（u8・i32・bool・構造体・配列・&str）" $
+      runMain "let b = [1u8, 2, 3];\nlet c = [1i32, 2, 3];\nlet f = [false, true, false];\nlet ps = [P { a: 1, b: 2, c: 3 }, P { a: 4, b: 5, c: 6 }, P { a: 7, b: 8, c: 9 }];\nlet m = [[1, 2, 3], [4, 5, 6]];\nlet n = [\"a\", \"bc\", \"def\"];\nif !f[1..][0] { return 0; }\nb[1..][1] as i64 * 100000 + c[2..][0] as i64 * 10000 + ps[1..][1].b * 1000 + ps[1..=1][0].c as i64 * 100 + m[1..][0][2] * 10 + n[1..][1].len() as i64" `shouldReturn` "338663"
+    it "&strの部分スライスの要素を表示する" $
+      compileSourceAndRun (program "&str" "let n = [\"a\", \"い\", \"c\"];\nn[1..][0]") `shouldReturn` "い"
+    it "関数の中でstaticへ代入する" $
+      runMain "V = &T[1..3];\nT[1] = 9;\nd(V)" `shouldReturn` "93"
+    it "評価順は基底 → 開始 → 終了で、1回だけ評価する" $
+      runMain "let t = &id(s)[e(1)..e(3)];\nLOG * 100 + d(t)" `shouldReturn` "91323"
+    it "式の途中・関数の引数の途中でも使える" $
+      runMain "1 + 2 * d(&a[{ let k: usize = 2; k }..]) + { let x = 10; x + d(&s[if x == 10 { 3 } else { 0 }..]) }" `shouldReturn` "83"
+    it "範囲の検査は端の評価の後に行う" $ do
+      let runLines = buildAndRun $ \binPath -> (\(code, out, _) -> (code, lines out)) <$> readProcessWithExitCode binPath [] ""
+      runLines "extern \"C\" { fn puts(s: &u8) -> i32; }\nfn f() -> usize { puts(\"end\".as_ptr()); 1 }\nfn main() { let a = [1, 2]; let i: usize = 5; a[i..f()].len(); }" `shouldReturn` (ExitFailure 1, ["end", "slice range out of bounds"])
+    it "実行時エラー（配列）" $ do
+      fails "let i: usize = 3; let j: usize = 2; d(&a[i..j])"
+      fails "let j: usize = 5; d(&a[..j])"
+      fails "let i: usize = 5; d(&a[i..])"
+    it "実行時エラー（スライス）" $ do
+      fails "d(&s[..5])"
+      fails "d(&s[5..])"
+      fails "d(&s[1..3][..3])"
+      fails "let i: usize = 0; d(&s[i - 1..])"
+    it "実行時エラー（..=）" $ do
+      fails "d(&s[..=4])"
+      fails "let m: usize = 0; d(&s[..=m - 1])"
+      fails "let m: usize = 0; d(&s[m..=m - 1])"
+      fails "let i: usize = 3; let j: usize = 1; d(&s[i..=j])"
+    it "部分スライスの添字の範囲外は index out of bounds" $
+      compileSourceAndRunExit (program "i64" "a[1..3][2]") `shouldReturn` (ExitFailure 1, "index out of bounds")
+
   describe "構造体の static（compile・codegen）" $ do
     let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)
         padded = [SVal W8 (SInt 1), SPad 7, SVal W64 (SInt 2), SVal W8 (SInt 3), SPad 3, SVal W32 (SInt (-4)), SVal W32 (SInt 1), SPad 4]
