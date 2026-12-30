@@ -5,7 +5,7 @@ import Data.List (elemIndex, groupBy, intercalate, mapAccumL, nub, union)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe)
-import Parser (Signedness (..), Type, TypeOf (..), Width (..))
+import Parser (RangeEnd (..), Signedness (..), Type, TypeOf (..), Width (..))
 
 -- -- Debug Printサンプル（pTraceShow: 純粋関数内, pTraceShowM: モナド内）
 -- import Debug.Pretty.Simple (pTraceShow, pTraceShowM)
@@ -152,7 +152,7 @@ printfEpilogue label =
     "    ret"
   ]
 
--- ゼロ除算・配列の範囲外アクセス時のエラー処理は全関数で共通、ファイル全体で一度だけ出力する。
+-- ゼロ除算・配列の範囲外アクセス・部分スライスの不正な範囲のエラー処理は全関数で共通、ファイル全体で一度だけ出力する。
 -- ユーザーの fn・static のシンボル名は _SL で始まる（Compiler の mangle）ので、puts・exit は常に libc のものに解決される
 runtimeErrors :: [String]
 runtimeErrors =
@@ -165,6 +165,12 @@ runtimeErrors =
     ".Lindex_error:",
     "    andq  $-16, %rsp",
     "    leaq  .Lidxerrmsg(%rip), %rdi",
+    "    call  puts",
+    "    movl  $1, %edi",
+    "    call  exit",
+    ".Lslice_error:",
+    "    andq  $-16, %rsp",
+    "    leaq  .Lsliceerrmsg(%rip), %rdi",
     "    call  puts",
     "    movl  $1, %edi",
     "    call  exit"
@@ -223,7 +229,9 @@ rodataSection =
     ".Lerrmsg:",
     "    .string \"division by zero\"",
     ".Lidxerrmsg:",
-    "    .string \"index out of bounds\""
+    "    .string \"index out of bounds\"",
+    ".Lsliceerrmsg:",
+    "    .string \"slice range out of bounds\""
   ]
 
 fmtLabel :: Signedness -> Width -> String
@@ -319,6 +327,7 @@ stackDelta (IBoundsCheck _) = 0
 stackDelta (StoreInd _) = -2
 stackDelta (ICall _ n r) = r - n
 stackDelta IBoundsCheckDyn = -1
+stackDelta (ISliceRange end _) = maybe (-1) (const (-2)) end
 stackDelta (LoadIndSlots n) = n - 1
 stackDelta (StoreIndSlots n) = -(n + 1)
 stackDelta INip = -1
@@ -668,6 +677,35 @@ genInstr IBoundsCheckDyn =
     "    jae   .Lindex_error",
     "    pushq %rax"
   ]
+-- %rsi = 先頭アドレス、%rcx = 長さ、%rax = 開始、%rdx = 終了（終了を含まない形に揃える）。比較はすべて符号なし。
+-- `..=` は、終了 < 長さ を確かめてから1を足す（usize の最大値でも一周しない）
+genInstr (ISliceRange end elemSize) =
+  ["    popq  %rdx" | Just _ <- [end]]
+    ++ [ "    popq  %rax",
+         "    popq  %rcx",
+         "    popq  %rsi"
+       ]
+    ++ ( case end of
+           Just ExclusiveEnd ->
+             [ "    cmpq  %rcx, %rdx",
+               "    ja    .Lslice_error"
+             ]
+           Just InclusiveEnd ->
+             [ "    cmpq  %rcx, %rdx",
+               "    jae   .Lslice_error",
+               "    incq  %rdx"
+             ]
+           Nothing -> ["    movq  %rcx, %rdx"]
+       )
+    ++ [ "    cmpq  %rdx, %rax",
+         "    ja    .Lslice_error",
+         "    subq  %rax, %rdx",
+         "    movabsq $" ++ show elemSize ++ ", %rcx",
+         "    imulq %rcx, %rax",
+         "    addq  %rsi, %rax",
+         "    pushq %rax",
+         "    pushq %rdx"
+       ]
 -- 複数スロットの値の間接読み書き（スロット i はアドレスの先の 8i バイト目）
 genInstr (LoadIndSlots n) =
   "    popq  %rax" : ["    pushq " ++ slotAddr "%rax" i | i <- [0 .. n - 1]]

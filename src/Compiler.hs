@@ -89,6 +89,10 @@ data Instr
   | -- 操作スタックの [長さ, 添字]（先頭が添字）をpopし、添字が符号なしで長さ以上なら範囲外エラー（.Lindex_error）へ
     -- ジャンプする。範囲内なら添字だけをpushし直す（スライスの添字アクセス 用。長さが実行時に決まる）
     IBoundsCheckDyn
+  | -- 操作スタックの [先頭アドレス, 長さ, 開始, 終了]（先頭が終了。省略（Nothing）なら終了は積まず、長さとする）をpopし、
+    -- 範囲を検査して部分スライスの [先頭アドレス, 長さ] をpushする。Int は要素の大きさ（バイト）。
+    -- 範囲が不正なら範囲エラー（.Lslice_error）へジャンプする（docs/step061.md 1.4）
+    ISliceRange (Maybe RangeEnd) Int
   | -- 操作スタック先頭を残し、2段目を捨てる（スライスの長さだけを取り出す s.len() 用）
     INip
   | -- 操作スタック先頭を捨てる（式文の値の破棄 用）
@@ -643,6 +647,7 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
         Index base _ -> checkStore base
         Field base _ -> checkStore base
         Deref _ -> pure ()
+        SliceRange {} -> failC sliceNeedsRef
         _ -> failC "invalid left-hand side of assignment"
       -- 一時値の一部へ書いても、書いた値を読む手段が無い（docs/step057.md 1.4）
       when (isTemporaryPart decls env lhs) $ failC "cannot assign to a temporary value"
@@ -902,16 +907,19 @@ checkNoLocalStore decls env target expr = case lookupVar target env of
   _ -> Right ()
 
 -- 添字・フィールドの基底を、配列・構造体である限りたどって行き着く変数（`a` / `a[i]` / `a[i].x` … の a）。
--- 途中にポインタ・スライスがあれば、その先は別の場所なので Nothing（docs/step052.md 1.7）
+-- 途中にポインタ・スライスがあれば、その先は別の場所なので Nothing（docs/step052.md 1.7）。
+-- ただし部分スライス `&a[1..]` は a を指すことが式から分かるので、その基底をたどる（docs/step061.md 1.6）
 aggregateRoot :: Decls -> Env -> Expr -> Maybe String
 aggregateRoot _ _ (Var name) = Just name
+aggregateRoot decls env (AddrOf (SliceRange base _ _)) = aggregateRoot decls env base
 aggregateRoot decls env e
   | Just base <- placeBase e, Right (Just ty) <- inferMaybeType decls env e, isAggregate ty = aggregateRoot decls env base
   | otherwise = Nothing
 
--- 添字・フィールドの参照の基底
+-- 添字・部分スライス・フィールドの参照の基底
 placeBase :: Expr -> Maybe Expr
 placeBase (Index base _) = Just base
+placeBase (SliceRange base _ _) = Just base
 placeBase (Field base _) = Just base
 placeBase _ = Nothing
 
@@ -930,7 +938,7 @@ checkNotTemporaryPart :: Decls -> Env -> Expr -> Either String ()
 checkNotTemporaryPart decls env place =
   when (isTemporaryPart decls env place) $ Left "cannot take address of a temporary value"
 
--- 式が直接ローカル変数（仮引数を含む）を指すポインタ（`&x` / `&a[i]` / `&s.x` / `&a[i].x` など。a・s はローカルの配列・構造体）であれば、その変数名を返す。
+-- 式が直接ローカル変数（仮引数を含む）を指すポインタ（`&x` / `&a[i]` / `&a[1..]` / `&s.x` / `&a[i].x` など。a・s はローカルの配列・構造体）であれば、その変数名を返す。
 -- ブロック・if はその末尾式をたどる（ブロック内で宣言した変数もローカル変数として見る）
 isLocalRef :: Decls -> Env -> Expr -> Maybe String
 isLocalRef decls env (AddrOf place) =
@@ -1081,6 +1089,12 @@ inferTyOf decls env expr = go expr
       Right (ITKnown ty)
     -- 構造体リテラルの型は書かれた名前で決まる（フィールドの検査は命令列を作るときに行う）
     go (StructLit name _) = ITKnown . TStruct <$> structLitKey decls name
+    -- &a[1..3] の型は &[T]（配列でもスライスでも。&[T; N] にはならない）
+    go (AddrOf e@(SliceRange base _ _)) = do
+      checkNotTemporaryPart decls env e
+      ITKnown . TSlice <$> (go base >>= sliceElemType)
+    -- & の無い a[1..3] は大きさの決まらない [T] 型で、値にも場所にもできない
+    go (SliceRange base _ _) = (go base >>= sliceElemType) >> Left sliceNeedsRef
     -- &lvalue の型は lvalue 自身の型を TPtr で包んだもの（placeType に委譲する）
     go (AddrOf e) = do
       checkNotTemporaryPart decls env e
@@ -1131,6 +1145,21 @@ inferTyOf decls env expr = go expr
       ta <- go a
       tb <- go b
       unifyInferTy ta tb
+
+-- 範囲で部分スライスを作れる型（配列・スライスと、それらへのポインタ）の要素の型
+sliceElemType :: InferTy -> Either String Type
+sliceElemType t = case t of
+  ITKnown (TArray elemTy _) -> Right elemTy
+  ITKnown (TPtr (TArray elemTy _)) -> Right elemTy
+  ITKnown (TSlice elemTy) -> Right elemTy
+  ITKnown (TPtr (TSlice elemTy)) -> Right elemTy
+  ITArray elemTy _ -> Right (defaultInferTy elemTy)
+  ITKnown other -> Left ("cannot slice a value of type " ++ typeName other)
+  ITIntLit -> Left "cannot slice a value of type integer literal"
+
+-- & の無い a[1..3] のエラー（型注釈の [T] と同じメッセージ）
+sliceNeedsRef :: String
+sliceNeedsRef = "slice type must be used behind a reference: &[T]"
 
 -- 構造体リテラルに書かれた名前を、解決済みの型で使う名前にする
 structLitKey :: Decls -> String -> Either String String
@@ -1246,6 +1275,7 @@ placeType decls env (Deref e) = do
   case t of
     TPtr inner -> Right inner
     other -> Left ("type mismatch: expected pointer, found " ++ typeName other)
+placeType decls env e@(SliceRange {}) = inferTyOf decls env e >> Left sliceNeedsRef
 placeType _ _ e = Left ("invalid operand for &: not an lvalue: " ++ show e)
 
 -- `*e` の場所式で、e の（確定した）型を求める
@@ -1775,6 +1805,21 @@ compileExprTyped ctx expected (Call name args) =
                 ++ (if isExtern then externRetFixup retTy else [])
             )
 
+-- [let ]xxx = &a[1..3];（基底の先頭アドレス・長さ・開始・終了の順に積み、部分スライスの2スロットにする）
+compileExprTyped ctx expected e@(AddrOf (SliceRange base start end)) = do
+  ty <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
+  when (ty /= expected) $
+    failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
+  (elemTy, baseLen, baseInstrs, cursor) <- arrayBase ctx Nothing base
+  lift (checkLiteralSliceRange baseLen start end)
+  let compileBound = compileExprTyped ctx {ctxCursor = cursor} TUsize
+      lenInstrs = case baseLen of
+        StaticLen len -> [Push len]
+        DynLen -> []
+  startInstrs <- maybe (pure [Push 0]) compileBound start
+  endInstrs <- maybe (pure []) (compileBound . snd) end
+  pure (baseInstrs ++ lenInstrs ++ startInstrs ++ endInstrs ++ [ISliceRange (fst <$> end) (stackBytes (ctxStructs ctx) elemTy)])
+compileExprTyped ctx _ e@(SliceRange {}) = lift (inferTyOf (ctxDecls ctx) (ctxEnv ctx) e) >> failC sliceNeedsRef
 -- [let ]xxx = &lvalue;（lvalueの実効アドレスを計算する。expectedはlvalue自身の型をTPtrで包んだものでなければならない）
 compileExprTyped ctx expected (AddrOf e) = do
   lift (checkNotTemporaryPart (ctxDecls ctx) (ctxEnv ctx) e)
@@ -2163,6 +2208,7 @@ mayHaveEffects e = case e of
   AddrOf a -> mayHaveEffects a
   Cast a _ -> mayHaveEffects a
   Index a b -> any mayHaveEffects [a, b]
+  SliceRange a start end -> any mayHaveEffects (a : maybeToList start ++ maybeToList (snd <$> end))
   Field a _ -> mayHaveEffects a
   StructLit _ inits -> any (mayHaveEffects . snd) inits
   Add a b -> any mayHaveEffects [a, b]
@@ -2247,12 +2293,40 @@ indexAddr ctx hint base idx = do
         StaticLen len -> IBoundsCheck len
         DynLen -> IBoundsCheckDyn
   pure (elemTy, baseInstrs ++ idxInstrs ++ [check, Push elemSize, IMul W64, IAdd W64], cursor)
-  where
-    literalIndex (Lit n) = Just n
-    literalIndex (LitTyped n TUsize) = Just n
-    literalIndex _ = Nothing
 
--- 添字アクセスの基底の (要素型, 長さ, 先頭アドレス（スライスなら続けて長さ）を積む命令列, 後に使う cursor) を返す。
+-- 整数リテラルの添字・範囲の端の値（コンパイル時の範囲検査用）
+literalIndex :: Expr -> Maybe Int
+literalIndex (Lit n) = Just n
+literalIndex (LitTyped n TUsize) = Just n
+literalIndex _ = Nothing
+
+-- 部分スライスの範囲のうち、リテラルの端だけで不正と分かるものをエラーにする（docs/step061.md 1.3）。
+-- 開始 > 終了 は基底の長さが分からなくても検査する。`..=` は開始 = 終了 + 1（空の範囲）までを認める
+checkLiteralSliceRange :: BaseLen -> Maybe Expr -> Maybe (RangeEnd, Expr) -> Either String ()
+checkLiteralSliceRange baseLen start end = do
+  case (startLit, endLit) of
+    (Just s, Just (rangeEnd, e))
+      | s > e && not (rangeEnd == InclusiveEnd && s - e == 1) ->
+          Left ("slice range starts at " ++ show s ++ " but ends at " ++ show e)
+    _ -> Right ()
+  case baseLen of
+    StaticLen n -> do
+      let len = fromIntegral n
+      case endLit of
+        Just (ExclusiveEnd, e) | e > len -> outOfBounds n "range end" e
+        Just (InclusiveEnd, e) | e >= len -> outOfBounds n "inclusive range end" e
+        _ -> Right ()
+      case startLit of
+        Just s | s > len -> outOfBounds n "range start" s
+        _ -> Right ()
+    DynLen -> Right ()
+  where
+    startLit = toU64 <$> (start >>= literalIndex)
+    endLit = end >>= \(rangeEnd, e) -> (rangeEnd,) . toU64 <$> literalIndex e
+    outOfBounds n what v =
+      Left ("slice range out of bounds: the length is " ++ show n ++ " but the " ++ what ++ " is " ++ show v)
+
+-- 添字アクセス・部分スライスの基底の (要素型, 長さ, 先頭アドレス（スライスなら続けて長さ）を積む命令列, 後に使う cursor) を返す。
 --   配列（変数・*p・a[i]・s.x・一時値） → 先頭アドレス（aggregateAddr）
 --   p      （&[T; N] 型の任意の式）     → 自動デリファレンス（式の値がそのまま先頭アドレス）
 --   s      （&[T] 型の任意の式）        → 式の値（先頭ポインタと長さの2スロット。&&[T] なら *s の値）
