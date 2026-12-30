@@ -1,7 +1,7 @@
 module Main where
 
 import CodeGen (codegen)
-import Compiler (CompiledModule (..), FnSig (..), Imports (..), Instr (..), Loc (..), StaticData, StaticInit (..), StaticItem (..), compile, mangle, moduleName, noImports, run)
+import Compiler (CompiledModule (..), FnSig (..), Imports (..), Instr (..), Loc (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), compile, mangle, moduleName, noImports, run)
 import Control.Exception (bracket)
 import Control.Monad (when)
 import Data.ByteString qualified as BS
@@ -5012,15 +5012,15 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "配列は長さを定数で積み、省略した開始は0を積む" $ do
       let program range = "fn main() { let a = [1i32, 2]; let s = &a[" ++ range ++ "]; }"
           code instrs = Right ([Push 1, Store W32 (-8), Push 2, Store W32 (-4), LoadAddr (-8), Push 2] ++ instrs ++ [Store W64 (-16), Store W64 (-24), Push 0, Label ".Lfn_end0"])
-      instrsOf (program "1..2") `shouldBe` code [Push 1, Push 2, ISliceRange (Just ExclusiveEnd) 4]
-      instrsOf (program "..=1") `shouldBe` code [Push 0, Push 1, ISliceRange (Just InclusiveEnd) 4]
-      instrsOf (program "1..") `shouldBe` code [Push 1, ISliceRange Nothing 4]
+      instrsOf (program "1..2") `shouldBe` code [Push 1, Push 2, ISliceRange (Just ExclusiveEnd) (SliceElems 4)]
+      instrsOf (program "..=1") `shouldBe` code [Push 0, Push 1, ISliceRange (Just InclusiveEnd) (SliceElems 4)]
+      instrsOf (program "1..") `shouldBe` code [Push 1, ISliceRange Nothing (SliceElems 4)]
     it "要素の大きさは実サイズ" $ do
       let src = "struct P { a: u8, b: i64, c: i32 }\nfn f(a: &[u8], b: &[&i64], c: &[&str], d: &[P], e: &[[i64; 4]]) { a[1..].len(); b[1..].len(); c[1..].len(); d[1..].len(); e[1..].len(); }\nfn main() { }"
-          sizes (fns, _, _) = [size | (_, _, is) <- fns, ISliceRange _ size <- is]
+          sizes (fns, _, _) = [size | (_, _, is) <- fns, ISliceRange _ (SliceElems size) <- is]
       sizes <$> (tokenize src >>= parse >>= compileMain) `shouldBe` Right [1, 8, 16, 24, 32]
     it "範囲のエラー処理は添字と分ける" $
-      (codegenMain [] TUnit [LoadAddr (-8), Push 1, Push 0, ISliceRange Nothing 8, IPop, IPop, Push 0]) `shouldSatisfy` isInfixOf "ja    .Lslice_error"
+      (codegenMain [] TUnit [LoadAddr (-8), Push 1, Push 0, ISliceRange Nothing (SliceElems 8), IPop, IPop, Push 0]) `shouldSatisfy` isInfixOf "ja    .Lslice_error"
 
   describe "部分スライス（意味論エラー）" $ do
     let decls = "static T: [i64; 3] = [1, 2, 3];\nstatic V: &[i64] = &T;\nstruct P { n: i64 }\nfn arr() -> [i64; 3] { T }\n"
@@ -5052,8 +5052,6 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "配列・スライスでない" $ do
       inMain "let x = 1; &x[1..];" `shouldBe` Left "cannot slice a value of type i64"
       inMain "&5[1..];" `shouldBe` Left "cannot slice a value of type integer literal"
-      inMain "&\"abc\"[0..1];" `shouldBe` Left "cannot slice a value of type &str"
-      inMain "\"abc\"[0..1].len();" `shouldBe` Left "cannot slice a value of type &str"
       inMain "let p = P { n: 1 }; &p[..];" `shouldBe` Left "cannot slice a value of type P"
       inMain "let p = &&s; &p[..];" `shouldSatisfy` isLeft
     it "型" $ do
@@ -5128,6 +5126,93 @@ main = (setUtf8Encoding >>) . hspec $ do
       fails "let i: usize = 3; let j: usize = 1; d(&s[i..=j])"
     it "部分スライスの添字の範囲外は index out of bounds" $
       compileSourceAndRunExit (program "i64" "a[1..3][2]") `shouldReturn` (ExitFailure 1, "index out of bounds")
+
+  describe "&strの部分スライス（compile・codegen）" $ do
+    let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { " ++ body ++ " }") >>= parse >>= compileMain)
+        pops = [IPop, IPop, Push 0, Label ".Lfn_end0"]
+    it "値の2スロットに両端を続け、文字列の単位で切る" $ do
+      instrsOf "&\"abc\"[1..2];" `shouldBe` Right ([PushStr [97, 98, 99], Push 3, Push 1, Push 2, ISliceRange (Just ExclusiveEnd) SliceStr] ++ pops)
+      instrsOf "&\"abc\"[1..];" `shouldBe` Right ([PushStr [97, 98, 99], Push 3, Push 1, ISliceRange Nothing SliceStr] ++ pops)
+    it "境界の検査は文字列だけ、範囲の検査の後に出す" $ do
+      let code unit = lines (codegenMain [] TUnit [PushStr [97], Push 1, Push 0, Push 1, ISliceRange (Just ExclusiveEnd) unit, IPop, IPop, Push 0])
+          errorJumps ls = [w | l <- ls, [j, w] <- [words l], j `elem` ["ja", "jl"]]
+      errorJumps (code SliceStr) `shouldBe` [".Lslice_error", ".Lslice_error", ".Lstr_boundary_error", ".Lstr_boundary_error"]
+      errorJumps (code (SliceElems 1)) `shouldBe` [".Lslice_error", ".Lslice_error"]
+
+  describe "&strの部分スライス（意味論エラー）" $ do
+    let inMain body = fmap (const ()) (tokenize ("static V: &str = \"abc\";\nstruct H { name: &str }\nfn g() -> H { H { name: \"abc\" } }\nfn main() {\nlet s = \"abc\";\n" ++ body ++ "\n}") >>= parse >>= compileMain)
+        inFn fn = fmap (const ()) (tokenize (fn ++ "\nfn main() { }") >>= parse >>= compileMain)
+        needsRef = Left "str type must be used behind a reference: &str"
+    it "& が無い" $ do
+      inMain "let t = s[1..3];" `shouldBe` needsRef
+      inMain "let t: &str = s[1..3];" `shouldBe` needsRef
+      inMain "let p = &s; p[1..3];" `shouldBe` needsRef
+      inMain "s[1..3] = s;" `shouldBe` needsRef
+      inMain "*s[1..3];" `shouldBe` needsRef
+    it "リテラルの開始 > 終了" $
+      inMain "&s[3..1];" `shouldBe` Left "slice range starts at 3 but ends at 1"
+    it "型" $ do
+      inMain "let t: &[u8] = &s[1..];" `shouldBe` Left "type mismatch: expected &[u8], found &str"
+      inMain "let t: &str = &[1u8, 2][1..];" `shouldBe` Left "cannot take address of a temporary value"
+      inMain "&s[0i32..];" `shouldBe` Left "type mismatch: expected usize, found i32"
+      inMain "s[1..][0];" `shouldBe` Left "cannot index into a value of type &str"
+      inMain "&s[1..] == s;" `shouldBe` Left "cannot compare strings"
+      inMain "let p = &s; let q = &p; &q[1..];" `shouldBe` Left "cannot slice a value of type &&&str"
+    it "fnから返せ、staticに代入できる（指す先はローカル変数ではない）" $ do
+      inFn "fn f(s: &str) -> &str { &s[1..] }" `shouldBe` Right ()
+      inFn "fn f() -> &str { let s = \"abc\"; &s[1..][..1] }" `shouldBe` Right ()
+      inFn "fn f() -> &str { let a = [\"abc\"]; &a[0][1..] }" `shouldBe` Right ()
+      inMain "V = &s[1..];" `shouldBe` Right ()
+      inMain "&g().name[1..];" `shouldBe` Right ()
+    it "staticの初期値には書けない" $
+      inFn "static W: &str = &\"abc\"[1..];" `shouldBe` Left "initializer of W is not a constant expression"
+
+  describe "compile + codegen + gcc（&strの部分スライスの結合テスト）" $ do
+    it "sample/samp062-0.sl" $
+      compileSourceAndRun "fn skip(s: &str, n: usize) -> &str { &s[n..] }\n\nfn main() -> &str {\n    let s = \"こんにちは、世界\";\n    let hello = &s[..15];\n    let rest = skip(s, hello.len());\n    &rest[3..]\n}\n" `shouldReturn` "世界"
+    let decls = "static V: &str = \"あいう\";\nstatic LOG: i64 = 0;\nstruct H { name: &str }\nfn g() -> H { H { name: \"xあy\" } }\nfn id(s: &str) -> &str { LOG = LOG * 10 + 9; s }\nfn e(x: usize) -> usize { LOG = LOG * 10 + x as i64; x }\n"
+        -- a(1) あ(3) 𠮷(4) é(2)。境界は 0, 1, 4, 8, 10
+        program ty body = decls ++ "fn main() -> " ++ ty ++ " {\nlet s = \"aあ𠮷é\";\n" ++ body ++ "\n}"
+        runStr body = compileSourceAndRun (program "&str" body)
+        runInt body = compileSourceAndRun (program "i64" body)
+        failsWith msg body = compileSourceAndRunExit (program "&str" body) `shouldReturn` (ExitFailure 1, msg)
+        notBoundary = failsWith "string slice is not on a char boundary"
+        outOfBounds = failsWith "slice range out of bounds"
+    it "6種の範囲と1〜4バイトの文字" $ do
+      runStr "&s[1..4]" `shouldReturn` "あ"
+      runStr "&s[4..=7]" `shouldReturn` "𠮷"
+      runStr "&s[8..]" `shouldReturn` "é"
+      runStr "&s[..1]" `shouldReturn` "a"
+      runStr "&s[..=3]" `shouldReturn` "aあ"
+      runStr "&s[..]" `shouldReturn` "aあ𠮷é"
+    it "空の部分文字列" $
+      runInt "let n = s.len();\n(s[n..].len() + s[4..4].len() + s[..0].len() + s[1..=0].len() + \"\"[..].len() + s[n..][..].len()) as i64" `shouldReturn` "0"
+    it "いろいろな基底" $ do
+      runStr "&s[1..][3..][..4]" `shouldReturn` "𠮷"
+      runStr "&\"あいう\"[3..6]" `shouldReturn` "い"
+      runStr "&V[6..]" `shouldReturn` "う"
+      runStr "let p = &s; &p[8..]" `shouldReturn` "é"
+      runStr "let names = [\"x\", \"あい\"]; &names[1][3..]" `shouldReturn` "い"
+      runStr "let h = g(); let p = &h; &p.name[1..4]" `shouldReturn` "あ"
+      runStr "&g().name[4..]" `shouldReturn` "y"
+      runStr "V = &V[3..]; &V[3..]" `shouldReturn` "う"
+    it "評価順は基底 → 開始 → 終了で、1回だけ評価する" $
+      runInt "let t = &id(s)[e(1)..e(4)];\nLOG * 10 + t.len() as i64" `shouldReturn` "9143"
+    it "文字の途中のすべての位置で、開始・終了とも実行時エラーになる" $ do
+      mapM_ (\i -> notBoundary ("&s[" ++ show i ++ "..]")) [2, 3, 5, 6, 7, 9 :: Int]
+      mapM_ (\i -> notBoundary ("&s[.." ++ show i ++ "]")) [2, 3, 5, 6, 7, 9 :: Int]
+      notBoundary "&s[1..=1]"
+      notBoundary "&s[2..2]"
+      notBoundary "&s[1..][1..]"
+    it "範囲の誤りを先に報告する" $ do
+      outOfBounds "&s[2..11]"
+      outOfBounds "&s[..11]"
+      outOfBounds "&s[..=10]"
+      outOfBounds "&s[11..]"
+      outOfBounds "let i: usize = 3; let j: usize = 2; &s[i..j]"
+      outOfBounds "&s[..4][5..]"
+    it "as_ptr()と長さをwriteに渡すと、部分だけを出力する" $
+      compileSourceAndRun "extern \"C\" { fn write(fd: i32, buf: &u8, n: usize) -> i64; }\nfn main() { let t = &\"こんにちは、世界\"[..15]; write(1, t.as_ptr(), t.len()); }" `shouldReturn` "こんにちは"
 
   describe "構造体の static（compile・codegen）" $ do
     let compileStatics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)

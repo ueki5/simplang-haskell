@@ -1,6 +1,6 @@
 module CodeGen (codegen) where
 
-import Compiler (Instr (..), StaticData, StaticInit (..), StaticItem (..), slotCount)
+import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), slotCount)
 import Data.List (elemIndex, groupBy, intercalate, mapAccumL, nub, union)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -152,7 +152,7 @@ printfEpilogue label =
     "    ret"
   ]
 
--- ゼロ除算・配列の範囲外アクセス・部分スライスの不正な範囲のエラー処理は全関数で共通、ファイル全体で一度だけ出力する。
+-- ゼロ除算・配列の範囲外アクセス・部分スライスの不正な範囲（文字の途中を含む）のエラー処理は全関数で共通、ファイル全体で一度だけ出力する。
 -- ユーザーの fn・static のシンボル名は _SL で始まる（Compiler の mangle）ので、puts・exit は常に libc のものに解決される
 runtimeErrors :: [String]
 runtimeErrors =
@@ -171,6 +171,12 @@ runtimeErrors =
     ".Lslice_error:",
     "    andq  $-16, %rsp",
     "    leaq  .Lsliceerrmsg(%rip), %rdi",
+    "    call  puts",
+    "    movl  $1, %edi",
+    "    call  exit",
+    ".Lstr_boundary_error:",
+    "    andq  $-16, %rsp",
+    "    leaq  .Lboundaryerrmsg(%rip), %rdi",
     "    call  puts",
     "    movl  $1, %edi",
     "    call  exit"
@@ -231,7 +237,9 @@ rodataSection =
     ".Lidxerrmsg:",
     "    .string \"index out of bounds\"",
     ".Lsliceerrmsg:",
-    "    .string \"slice range out of bounds\""
+    "    .string \"slice range out of bounds\"",
+    ".Lboundaryerrmsg:",
+    "    .string \"string slice is not on a char boundary\""
   ]
 
 fmtLabel :: Signedness -> Width -> String
@@ -679,7 +687,9 @@ genInstr IBoundsCheckDyn =
   ]
 -- %rsi = 先頭アドレス、%rcx = 長さ、%rax = 開始、%rdx = 終了（終了を含まない形に揃える）。比較はすべて符号なし。
 -- `..=` は、終了 < 長さ を確かめてから1を足す（usize の最大値でも一周しない）
-genInstr (ISliceRange end elemSize) =
+-- 文字列なら、続けて開始・終了が文字の境界にあることを検査する。長さと等しい位置は、バイトを読まずに境界とする。
+-- 継続バイト 0b10xxxxxx は、符号付きで -64 より小さい値（docs/step062.md 1.1）
+genInstr (ISliceRange end unit) =
   ["    popq  %rdx" | Just _ <- [end]]
     ++ [ "    popq  %rax",
          "    popq  %rcx",
@@ -698,14 +708,23 @@ genInstr (ISliceRange end elemSize) =
            Nothing -> ["    movq  %rcx, %rdx"]
        )
     ++ [ "    cmpq  %rdx, %rax",
-         "    ja    .Lslice_error",
-         "    subq  %rax, %rdx",
-         "    movabsq $" ++ show elemSize ++ ", %rcx",
-         "    imulq %rcx, %rax",
-         "    addq  %rsi, %rax",
+         "    ja    .Lslice_error"
+       ]
+    ++ concat [checkBoundary "%rax" ++ concat [checkBoundary "%rdx" | Just _ <- [end]] | SliceStr <- [unit]]
+    ++ ["    subq  %rax, %rdx"]
+    ++ concat [["    movabsq $" ++ show size ++ ", %rcx", "    imulq %rcx, %rax"] | SliceElems size <- [unit]]
+    ++ [ "    addq  %rsi, %rax",
          "    pushq %rax",
          "    pushq %rdx"
        ]
+  where
+    checkBoundary pos =
+      [ "    cmpq  %rcx, " ++ pos,
+        "    je    1f",
+        "    cmpb  $-64, (%rsi," ++ pos ++ ")",
+        "    jl    .Lstr_boundary_error",
+        "1:"
+      ]
 -- 複数スロットの値の間接読み書き（スロット i はアドレスの先の 8i バイト目）
 genInstr (LoadIndSlots n) =
   "    popq  %rax" : ["    pushq " ++ slotAddr "%rax" i | i <- [0 .. n - 1]]
