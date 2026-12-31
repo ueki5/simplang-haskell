@@ -49,6 +49,7 @@ data Token
   | TMinus
   | TStar
   | TSlash
+  | TPercent
   | -- 前置ならアドレス、二項ならビットの AND
     TAmp
   | -- 短絡評価の論理演算子（`&&` は、型と前置の位置では `&` 2つに分けて読む。docs/step066.md 1.2）
@@ -82,6 +83,7 @@ data Expr
   | Sub Expr Expr
   | Mul Expr Expr
   | Div Expr Expr
+  | Rem Expr Expr
   | -- ビット演算とシフト（整数専用。シフト量は左辺と違う整数型でもよい。docs/step065.md）
     BitAnd Expr Expr
   | BitOr Expr Expr
@@ -294,6 +296,7 @@ tokenize (c : cs)
   | c == '-' = (TMinus :) <$> tokenize cs
   | c == '*' = (TStar :) <$> tokenize cs
   | c == '/' = (TSlash :) <$> tokenize cs
+  | c == '%' = (TPercent :) <$> tokenize cs
   | c == '&' = (TAmp :) <$> tokenize cs
   | c == '|' = (TPipe :) <$> tokenize cs
   | c == '^' = (TCaret :) <$> tokenize cs
@@ -462,7 +465,7 @@ intSuffixType suffix = case suffix of
 -- bitand     ::= shift ('&' shift)*
 -- shift      ::= additive (('<<' | '>>') additive)*
 -- additive   ::= multiplicative (('+' | '-') multiplicative)*
--- multiplicative       ::= cast (('*' | '/') cast)*
+-- multiplicative       ::= cast (('*' | '/' | '%') cast)*
 -- cast       ::= factor ('as' type)*（type は整数型（'i32' | 'i64' | 'u32' | 'u64' | 'usize'）のみ）
 -- factor     ::= '-' factor | '!' factor | '&' factor | '*' factor | postfix
 -- postfix    ::= primary ('[' expr ']')*
@@ -1072,7 +1075,7 @@ parseCastRest sl expr (TAs : rest) = do
     Nothing -> Left "invalid cast target: only integer types (i32/i64/u32/u64/usize) are allowed"
 parseCastRest _ expr rest = Right (expr, rest)
 
--- multiplicative ::= cast (('*' | '/') cast)*
+-- multiplicative ::= cast (('*' | '/' | '%') cast)*
 parseMultiplicativeRest :: StructLits -> Expr -> [Token] -> ParseResult Expr
 parseMultiplicativeRest sl left (TStar : rest) = do
   (right, rest') <- parseCast sl rest
@@ -1080,6 +1083,9 @@ parseMultiplicativeRest sl left (TStar : rest) = do
 parseMultiplicativeRest sl left (TSlash : rest) = do
   (right, rest') <- parseCast sl rest
   parseMultiplicativeRest sl (Div left right) rest'
+parseMultiplicativeRest sl left (TPercent : rest) = do
+  (right, rest') <- parseCast sl rest
+  parseMultiplicativeRest sl (Rem left right) rest'
 parseMultiplicativeRest _ left rest = Right (left, rest)
 
 -- factor ::= '-' factor | '!' factor | '&' factor | '*' factor | postfix

@@ -32,6 +32,9 @@ data Instr
   | IDiv Width
   | -- 符号なし除算（u32/u64 用。加減乗は符号の有無で下位ビットが変わらないため専用命令は不要）
     IDivU Width
+  | -- 剰余（符号は被除数に合わせる）。IDiv・IDivU と対になる
+    IRem Width
+  | IRemU Width
   | INeg Width
   | -- ビット演算（正規形どうしなら結果も正規形なので、幅によらず64bitでよい）
     IAnd
@@ -367,7 +370,7 @@ arithFixup Unsigned W32 = [IZext32]
 arithFixup Unsigned W8 = [IZext8]
 arithFixup _ _ = []
 
--- 算術命令（IAdd・ISub・IMul・IDiv・IDivU）の幅。u8 は32bitで計算し、結果を arithFixup で8bitに揃える
+-- 算術命令（IAdd・ISub・IMul・IDiv・IDivU・IRem・IRemU）の幅。u8 は32bitで計算し、結果を arithFixup で8bitに揃える
 -- （被演算子はゼロ拡張済みなので、32bitの加減乗の下位8bitは8bitで計算した結果と一致する）
 opWidth :: Width -> Width
 opWidth W8 = W32
@@ -1124,6 +1127,7 @@ inferTyOf decls env expr = go expr
     go (Sub a b) = combine a b
     go (Mul a b) = combine a b
     go (Div a b) = combine a b
+    go (Rem a b) = combine a b
     go (BitAnd a b) = bitwise "&" a b
     go (BitOr a b) = bitwise "|" a b
     go (BitXor a b) = bitwise "^" a b
@@ -1700,6 +1704,7 @@ isConstExprShape = go
     go (Sub a b) = go a && go b
     go (Mul a b) = go a && go b
     go (Div a b) = go a && go b
+    go (Rem a b) = go a && go b
     go (BitAnd a b) = go a && go b
     go (BitOr a b) = go a && go b
     go (BitXor a b) = go a && go b
@@ -1725,6 +1730,7 @@ exprVars (Add a b) = exprVars a ++ exprVars b
 exprVars (Sub a b) = exprVars a ++ exprVars b
 exprVars (Mul a b) = exprVars a ++ exprVars b
 exprVars (Div a b) = exprVars a ++ exprVars b
+exprVars (Rem a b) = exprVars a ++ exprVars b
 exprVars (BitAnd a b) = exprVars a ++ exprVars b
 exprVars (BitOr a b) = exprVars a ++ exprVars b
 exprVars (BitXor a b) = exprVars a ++ exprVars b
@@ -1842,6 +1848,9 @@ compileExprTyped ctx expected (Mul l r) = compileArith ctx expected l r (\sg w -
 -- [let ]xxx = expr / expr;
 compileExprTyped ctx expected (Div l r) =
   compileArith ctx expected l r (\sg w -> [if sg == Unsigned then IDivU (opWidth w) else IDiv (opWidth w)])
+-- [let ]xxx = expr % expr;
+compileExprTyped ctx expected (Rem l r) =
+  compileArith ctx expected l r (\sg w -> [if sg == Unsigned then IRemU (opWidth w) else IRem (opWidth w)])
 -- [let ]xxx = expr & expr; / | / ^（正規形どうしなら結果も正規形なので、揃え直しは要らない）
 compileExprTyped ctx expected e@(BitAnd l r) = compileBitwise ctx expected e l r IAnd
 compileExprTyped ctx expected e@(BitOr l r) = compileBitwise ctx expected e l r IOr
@@ -2395,6 +2404,7 @@ mayHaveEffects e = case e of
   Sub a b -> any mayHaveEffects [a, b]
   Mul a b -> any mayHaveEffects [a, b]
   Div a b -> any mayHaveEffects [a, b]
+  Rem a b -> any mayHaveEffects [a, b]
   BitAnd a b -> any mayHaveEffects [a, b]
   BitOr a b -> any mayHaveEffects [a, b]
   BitXor a b -> any mayHaveEffects [a, b]
@@ -2570,6 +2580,14 @@ run instrs = go instrs [] Map.empty
     go (IDivU w : rest) (b : a : stack) vars
       | b == 0 = Left "division by zero"
       | otherwise = go rest (divU w a b : stack) vars
+    go (IRem w : rest) (b : a : stack) vars
+      | b == 0 = Left "division by zero"
+      -- 除数が -1 なら常に 0（最小値 `rem` (-1) は Haskell でもあふれるので、割らずに求める）
+      | b == -1 = go rest (0 : stack) vars
+      | otherwise = go rest (trunc w (a `rem` b) : stack) vars
+    go (IRemU w : rest) (b : a : stack) vars
+      | b == 0 = Left "division by zero"
+      | otherwise = go rest (remU w a b : stack) vars
     go (IAnd : rest) (b : a : stack) vars = go rest (a .&. b : stack) vars
     go (IOr : rest) (b : a : stack) vars = go rest ((a .|. b) : stack) vars
     go (IXor : rest) (b : a : stack) vars = go rest (a `xor` b : stack) vars
@@ -2640,3 +2658,9 @@ divU :: Width -> Int -> Int -> Int
 divU W8 a b = divU W32 a b
 divU W32 a b = fromIntegral ((fromIntegral a :: Word32) `quot` (fromIntegral b :: Word32))
 divU W64 a b = fromIntegral (toU64 a `quot` toU64 b)
+
+-- 符号なし剰余
+remU :: Width -> Int -> Int -> Int
+remU W8 a b = remU W32 a b
+remU W32 a b = fromIntegral ((fromIntegral a :: Word32) `rem` (fromIntegral b :: Word32))
+remU W64 a b = fromIntegral (toU64 a `rem` toU64 b)

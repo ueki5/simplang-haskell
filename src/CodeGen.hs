@@ -308,6 +308,8 @@ stackDelta (ISub _) = -1
 stackDelta (IMul _) = -1
 stackDelta (IDiv _) = -1
 stackDelta (IDivU _) = -1
+stackDelta (IRem _) = -1
+stackDelta (IRemU _) = -1
 stackDelta IAnd = -1
 stackDelta IOr = -1
 stackDelta IXor = -1
@@ -431,6 +433,61 @@ argReg8 i = error ("argReg8: parameter index out of range: " ++ show i)
 noArith8 :: String -> [String]
 noArith8 op = error (op ++ " W8: u8 arithmetic must be computed in 32bit (opWidth)")
 
+-- 符号あり除算（商を %rax、剰余を %rdx に求める）。
+-- 除数が-1のときは被除数の符号反転・除数1に置き換える。最小値/-1 で idiv が例外（#DE）を起こすのを避け、
+-- 商は他の演算と同じく最小値へラップアラウンドさせる（negl/negq は最小値を自分自身へラップする）。剰余は 0 になる
+divideSigned :: Width -> [String]
+divideSigned W8 = noArith8 "IDiv/IRem"
+divideSigned W64 =
+  [ "    popq  %rcx",
+    "    cmpq  $0, %rcx",
+    "    je    .Ldiv_zero_error",
+    "    popq  %rax",
+    "    movq  %rax, %rdx",
+    "    negq  %rdx",
+    "    cmpq  $-1, %rcx",
+    "    cmoveq %rdx, %rax",
+    "    movq  $1, %rdx",
+    "    cmoveq %rdx, %rcx",
+    "    cqto",
+    "    idivq %rcx"
+  ]
+divideSigned W32 =
+  [ "    popq  %rcx",
+    "    cmpq  $0, %rcx",
+    "    je    .Ldiv_zero_error",
+    "    popq  %rax",
+    "    movl  %eax, %edx",
+    "    negl  %edx",
+    "    cmpl  $-1, %ecx",
+    "    cmovel %edx, %eax",
+    "    movl  $1, %edx",
+    "    cmovel %edx, %ecx",
+    "    cltd",
+    "    idivl %ecx"
+  ]
+
+-- 符号なし除算（商を %rax、剰余を %rdx に求める）。被除数の上位（%rdx/%edx）をゼロにして divq/divl する
+-- （符号なしでは最小値/-1 の問題は起きない）
+divideUnsigned :: Width -> [String]
+divideUnsigned W8 = noArith8 "IDivU/IRemU"
+divideUnsigned W64 =
+  [ "    popq  %rcx",
+    "    cmpq  $0, %rcx",
+    "    je    .Ldiv_zero_error",
+    "    popq  %rax",
+    "    xorl  %edx, %edx",
+    "    divq  %rcx"
+  ]
+divideUnsigned W32 =
+  [ "    popq  %rcx",
+    "    cmpl  $0, %ecx",
+    "    je    .Ldiv_zero_error",
+    "    popq  %rax",
+    "    xorl  %edx, %edx",
+    "    divl  %ecx"
+  ]
+
 -- 64bit のビット演算
 bitwise :: String -> [String]
 bitwise op =
@@ -460,8 +517,6 @@ genInstr (Push n) =
 genInstr (IAdd W8) = noArith8 "IAdd"
 genInstr (ISub W8) = noArith8 "ISub"
 genInstr (IMul W8) = noArith8 "IMul"
-genInstr (IDiv W8) = noArith8 "IDiv"
-genInstr (IDivU W8) = noArith8 "IDivU"
 genInstr (INeg W8) = noArith8 "INeg"
 genInstr (IAdd W64) =
   [ "    popq  %rax",
@@ -502,59 +557,13 @@ genInstr (IMul W32) =
     "    cltq",
     "    pushq %rax"
   ]
--- 除数が-1のときは被除数の符号反転・除数1に置き換える。最小値/-1 で idiv が例外（#DE）を起こすのを避け、
--- 他の演算と同じく最小値へラップアラウンドさせる（negl/negq は最小値を自分自身へラップする）
-genInstr (IDiv W64) =
-  [ "    popq  %rcx",
-    "    cmpq  $0, %rcx",
-    "    je    .Ldiv_zero_error",
-    "    popq  %rax",
-    "    movq  %rax, %rdx",
-    "    negq  %rdx",
-    "    cmpq  $-1, %rcx",
-    "    cmoveq %rdx, %rax",
-    "    movq  $1, %rdx",
-    "    cmoveq %rdx, %rcx",
-    "    cqto",
-    "    idivq %rcx",
-    "    pushq %rax"
-  ]
-genInstr (IDiv W32) =
-  [ "    popq  %rcx",
-    "    cmpq  $0, %rcx",
-    "    je    .Ldiv_zero_error",
-    "    popq  %rax",
-    "    movl  %eax, %edx",
-    "    negl  %edx",
-    "    cmpl  $-1, %ecx",
-    "    cmovel %edx, %eax",
-    "    movl  $1, %edx",
-    "    cmovel %edx, %ecx",
-    "    cltd",
-    "    idivl %ecx",
-    "    cltq",
-    "    pushq %rax"
-  ]
--- 符号なし除算。被除数の上位（%rdx/%edx）をゼロにして divq/divl する（符号なしでは最小値/-1 の問題は起きない）。
--- divl の結果を %eax へ書くと上位32bitは自動的にゼロになるため、u32 のゼロ拡張済みの値がそのまま得られる
-genInstr (IDivU W64) =
-  [ "    popq  %rcx",
-    "    cmpq  $0, %rcx",
-    "    je    .Ldiv_zero_error",
-    "    popq  %rax",
-    "    xorl  %edx, %edx",
-    "    divq  %rcx",
-    "    pushq %rax"
-  ]
-genInstr (IDivU W32) =
-  [ "    popq  %rcx",
-    "    cmpl  $0, %ecx",
-    "    je    .Ldiv_zero_error",
-    "    popq  %rax",
-    "    xorl  %edx, %edx",
-    "    divl  %ecx",
-    "    pushq %rax"
-  ]
+-- 除算と剰余。idiv/div は商を %rax、剰余を %rdx に同時に返すので、どちらを積むかだけが違う
+genInstr (IDiv w) = divideSigned w ++ ["    cltq" | w == W32] ++ ["    pushq %rax"]
+genInstr (IRem W32) = divideSigned W32 ++ ["    movslq %edx, %rax", "    pushq %rax"]
+genInstr (IRem w) = divideSigned w ++ ["    pushq %rdx"]
+-- divl の結果を %eax・%edx へ書くと上位32bitは自動的にゼロになるため、u32 のゼロ拡張済みの値がそのまま得られる
+genInstr (IDivU w) = divideUnsigned w ++ ["    pushq %rax"]
+genInstr (IRemU w) = divideUnsigned w ++ ["    pushq %rdx"]
 genInstr IAnd = bitwise "andq"
 genInstr IOr = bitwise "orq "
 genInstr IXor = bitwise "xorq"
