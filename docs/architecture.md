@@ -204,11 +204,12 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 呼び出しは `ICall 名前 引数のスロット数 戻り値のスロット数`。fn の命令列は戻り値の型と一緒に codegen へ渡す（`cmFns`）
 - 期待型が `TSlice T` で、式の推論型が `TPtr (TArray T N)` なら、`compileExprTyped` の入口で式を配列へのポインタとしてコンパイルし `Push N` を続ける（unsized coercion。型推論 `inferMaybeType` では変換しない）
 - 配列の要素・構造体のフィールドに置いたスライス・`&str` は、`leaves` が usize 2つ（オフセット 0 と 8）に分けるので、コピー・値渡し・値返しは他の値と同じ展開で済む。式の値を書き込む `writeValue` は、後ろのスロットから順に書き込む
-- スライス・`&str` へのポインタ（`isSlotsPtr`）は、添字（`arrayBase`）と `len`・`as_ptr`（`methodRecvType`）で1段だけ `Deref` を補う
+- スライス・`&str` へのポインタ（`isSlotsPtr`）は、添字（`arrayBase`）とメソッド（`methodRecvType`）で1段だけ `Deref` を補う
 - スライスどうしの比較（要素に持つ配列を含む。`arrayLeafType` で判定する）は `compileCompare` でエラー、main の戻り値のスライスは `buildFnSigs` でエラーにする
 - let の初期化（`compileLetInit`）で、配列の要素型が2スロットの型（型注釈の無い `let a = [s, t];` で推論されたもの）ならエラーにする（配列の要素は1スロットが前提）
 - `&str`（`TStr`）は2スロットの値としてスライスと同じ仕組みを使う。文字列リテラル `StrLit` は、`utf8Bytes` で UTF-8 のバイト列にして `PushStr バイト列; Push バイト長` にする。添字アクセス（`arrayBase`）・比較はエラー
 - `e.as_ptr()` の戻り値の型は `&u8`（`methodResultType`）。変数なら先頭のスロットを `Load`、それ以外は評価して長さを `IPop` で捨てる
+- `&str` だけが持つメソッドは `strMethodArity` に引数の個数とともに並べる。`s.as_bytes()` は、`&str` と `&[u8]` の表現が同じなので、受け手の2スロットをそのまま `&[u8]` の値とする。`s.is_char_boundary(i)` は受け手・引数を積んで `IStrBoundary` を続ける（位置が長さ以上なら、バイトを読まずに長さと等しいかどうかを結果とする）
 
 ### 5.8 整数の表現と命令選択
 

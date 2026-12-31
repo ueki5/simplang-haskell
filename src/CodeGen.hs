@@ -344,6 +344,7 @@ stackDelta (StoreInd _) = -2
 stackDelta (ICall _ n r) = r - n
 stackDelta IBoundsCheckDyn = -1
 stackDelta (ISliceRange end _) = maybe (-1) (const (-2)) end
+stackDelta IStrBoundary = -2
 stackDelta (LoadIndSlots n) = n - 1
 stackDelta (StoreIndSlots n) = -(n + 1)
 stackDelta INip = -1
@@ -765,6 +766,21 @@ genInstr (ISliceRange end unit) =
         "    jl    .Lstr_boundary_error",
         "1:"
       ]
+-- %rsi = 先頭アドレス、%rcx = 長さ、%rdx = 位置。長さと等しければ 1、長さより大きければ 0 とし、どちらもバイトを読まない。
+-- それ以外は、継続バイト（符号付きで -64 より小さい値）でなければ 1（docs/step071.md 1.3）
+genInstr IStrBoundary =
+  [ "    popq  %rdx",
+    "    popq  %rcx",
+    "    popq  %rsi",
+    "    cmpq  %rcx, %rdx",
+    "    sete  %al",
+    "    jae   1f",
+    "    cmpb  $-64, (%rsi,%rdx)",
+    "    setge %al",
+    "1:",
+    "    movzbl %al, %eax",
+    "    pushq %rax"
+  ]
 -- 複数スロットの値の間接読み書き（スロット i はアドレスの先の 8i バイト目）
 genInstr (LoadIndSlots n) =
   "    popq  %rax" : ["    pushq " ++ slotAddr "%rax" i | i <- [0 .. n - 1]]
