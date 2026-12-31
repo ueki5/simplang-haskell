@@ -5858,6 +5858,85 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "const・static・配列の長さ・添字・for の範囲" $
       compileSourceAndRun "const M: u64 = 0xffff_ffff_ffff_ffff;\nstatic S: [u8; 0b11] = [0x0f, 0xF0, 0o10];\nfn main() -> i64 {\nlet n = 0;\nfor i in 0x0..0x3usize { n = n * 1_000 + S[i] as i64; }\nif M == !0 && S[0b10] == 8 { n } else { 0 }\n}" `shouldReturn` "15240008"
 
+  describe "剰余（構文解析）" $ do
+    let expr src = tokenize ("fn main() -> i64 { " ++ src ++ " }") >>= parse
+        same a b = expr a `shouldBe` expr b
+    it "% のトークン" $
+      tokenize "a%b" `shouldBe` Right [TIdent "a", TPercent, TIdent "b"]
+    it "* / と同じ優先順位で左結合" $ do
+      same "2 + 7 % 4 * 3" "2 + ((7 % 4) * 3)"
+      same "20 / 3 % 4" "(20 / 3) % 4"
+      same "20 % 7 % 4" "(20 % 7) % 4"
+      same "a % b == 0" "(a % b) == 0"
+      expr "20 / 3 % 4" `shouldNotBe` expr "20 / (3 % 4)"
+    it "単項の - と as は % より強い" $ do
+      same "-7 % 3" "(-7) % 3"
+      same "a % b as i64" "a % (b as i64)"
+
+  describe "剰余（compile・codegen・VM）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+    let mainInstrs ty body = fmap (\(_, _, is) -> init is) (compileSource ("fn main() -> " ++ ty ++ " { " ++ body ++ " }"))
+    it "型ごとの命令" $
+      mapM_
+        (\(ty, instr) -> mainInstrs ty "7 % 2" `shouldBe` Right [Push 7, Push 2, instr])
+        [("i64", IRem W64), ("i32", IRem W32), ("u64", IRemU W64), ("usize", IRemU W64), ("u32", IRemU W32), ("u8", IRemU W32)]
+    it "剰余のレジスタを積み、ゼロ除算を検査する" $ do
+      let asm sg w instr = codegenMain [] (TyInt sg w) [instr]
+      asm Signed W32 (IRem W32) `shouldContain` "movslq %edx, %rax"
+      asm Signed W64 (IRem W64) `shouldContain` "pushq %rdx"
+      asm Unsigned W32 (IRemU W32) `shouldContain` "pushq %rdx"
+      mapM_ (\i -> asm Signed W64 i `shouldContain` "je    .Ldiv_zero_error") [IRem W64, IRem W32, IRemU W64, IRemU W32]
+    it "VM: 符号は被除数に合わせる" $ do
+      run [Push (-7), Push 3, IRem W64] `shouldBe` Right (-1)
+      run [Push 7, Push (-3), IRem W32] `shouldBe` Right 1
+    it "VM: 最小値 % -1 は 0" $ do
+      run [Push minBound, Push (-1), IRem W64] `shouldBe` Right 0
+      run [Push (-2147483648), Push (-1), IRem W32] `shouldBe` Right 0
+    it "VM: 符号なし" $ do
+      run [Push (-1), Push 10, IRemU W64] `shouldBe` Right 5
+      run [Push 4294967295, Push 10, IRemU W32] `shouldBe` Right 5
+    it "VM: ゼロ除算" $
+      mapM_ (\i -> run [Push 1, Push 0, i] `shouldBe` Left "division by zero") [IRem W64, IRem W32, IRemU W64, IRemU W32]
+
+  describe "剰余（意味論エラー）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+    it "型の不一致" $ do
+      compileSource "fn main() { let a = 1i32 % 2i64; }" `shouldBe` Left "type mismatch: i32 and i64"
+      compileSource "fn main() { let b: bool = 5 % 2; }" `shouldBe` Left "type mismatch: expected bool, found arithmetic expression"
+    it "定数式のゼロ除算" $
+      compileSource "const N: i64 = 1 % 0;\nfn main() {}" `shouldBe` Left "division by zero in constant expression: N"
+
+  describe "compile + codegen + gcc（剰余の結合テスト）" $ do
+    let runAs ty body = compileSourceAndRun ("fn id(n: i64) -> i64 { n }\nfn main() -> " ++ ty ++ " {\n" ++ body ++ "\n}")
+    it "sample/samp069-0.sl" $
+      compileSourceAndRun "fn gcd(a: i64, b: i64) -> i64 { if b == 0 { a } else { gcd(b, a % b) } }\n\nfn digit_sum(n: u32) -> u32 {\n    let s = 0u32;\n    while n != 0 { s = s + n % 10; n = n / 10; }\n    s\n}\n\nfn main() -> i64 {\n    let evens = 0;\n    for i in 0..10 { if i % 2 == 0 { evens = evens + 1; } }\n    gcd(1071, 462) * 1000 + digit_sum(4_294_967_295) as i64 * 10 + evens\n}\n" `shouldReturn` "21575"
+    it "符号の組み合わせ" $ do
+      runAs "i64" "id(-7) % id(3)" `shouldReturn` "-1"
+      runAs "i64" "id(7) % id(-3)" `shouldReturn` "1"
+      runAs "i32" "id(-7) as i32 % id(-3) as i32" `shouldReturn` "-1"
+    it "最小値 % -1 は 0" $ do
+      runAs "i64" "let a = -9223372036854775808; a % id(-1)" `shouldReturn` "0"
+      runAs "i32" "let a = -2147483648i32; a % id(-1) as i32" `shouldReturn` "0"
+    it "符号なし" $ do
+      runAs "u64" "let a = 18446744073709551615u64; a % 10" `shouldReturn` "5"
+      runAs "usize" "let a = 17usize; a % 5" `shouldReturn` "2"
+      runAs "u32" "let a = 4294967295u32; a % 4294967290" `shouldReturn` "5"
+      runAs "u8" "let a = 255u8; a % 16" `shouldReturn` "15"
+    it "32bit の負の剰余をそのまま比較・キャストに使える" $
+      runAs "bool" "let a = -7i32; a % 4 == -3 && (a % 4) as i64 == -3" `shouldReturn` "true"
+    it "両辺は1回ずつ、左から評価する" $
+      compileSourceAndRun "fn f(p: &i64, k: i64, r: i64) -> i64 { *p = *p * 10 + k; r }\nfn main() -> i64 { let n = 0; let r = f(&n, 1, 17) % f(&n, 2, 5); n * 10 + r }" `shouldReturn` "122"
+    it "const・static・配列の長さ" $
+      compileSourceAndRun "const N: i64 = -17 % 5;\nstatic S: [u8; 13 % 5] = [250 % 7, 1, 2];\nfn main() -> i64 { N * 100 - S[0] as i64 * 10 - S.len() as i64 }" `shouldReturn` "-253"
+    it "0 での剰余は実行時エラー" $
+      mapM_
+        ( \ty -> do
+            (code, out) <- compileSourceAndRunExit ("fn main() -> " ++ ty ++ " {\nlet z: " ++ ty ++ " = 0;\n7 % z\n}")
+            out `shouldBe` "division by zero"
+            code `shouldBe` ExitFailure 1
+        )
+        ["i64", "i32", "u64", "u32", "u8"]
+
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"
