@@ -3,6 +3,7 @@ module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globa
 import Control.Monad (foldM, unless, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State (StateT, evalStateT, get, put)
+import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int32)
 import Data.List (isInfixOf, isPrefixOf, sortOn)
@@ -32,6 +33,15 @@ data Instr
   | -- 符号なし除算（u32/u64 用。加減乗は符号の有無で下位ビットが変わらないため専用命令は不要）
     IDivU Width
   | INeg Width
+  | -- ビット演算（正規形どうしなら結果も正規形なので、幅によらず64bitでよい）
+    IAnd
+  | IOr
+  | IXor
+  | -- 左シフト・算術右シフト・論理右シフト（値、シフト量の順に積む）。幅は左辺の型の幅で、W8 もそのまま渡す。
+    -- シフト量は幅で割った余りを使う（VM は定数式のために、範囲外ならエラーにする。docs/step065.md 1.5）
+    IShl Width
+  | ISar Width
+  | IShr Width
   | Load Width Int
   | Store Width Int
   | ICmpEq
@@ -1105,12 +1115,19 @@ inferTyOf decls env expr = go expr
     go (Not e) = do
       t <- go e
       case t of
-        ITKnown ty | isIntType ty -> Left ("type mismatch: expected bool, found " ++ typeName ty)
-        _ -> Right (ITKnown TBool)
+        ITIntLit -> Right t
+        ITKnown ty | ty == TBool || isIntType ty -> Right t
+        _ -> Left ("cannot apply ! to a value of type " ++ typeName (defaultInferTy t))
     go (Add a b) = combine a b
     go (Sub a b) = combine a b
     go (Mul a b) = combine a b
     go (Div a b) = combine a b
+    go (BitAnd a b) = bitwise "&" a b
+    go (BitOr a b) = bitwise "|" a b
+    go (BitXor a b) = bitwise "^" a b
+    -- シフトの型は左辺の型（シフト量の型は問わない。検査は compileShift が行う）
+    go (Shl a _) = go a
+    go (Shr a _) = go a
     -- Eq/Neq は被演算子同士の型を単一化するが、ノード自体の型は常に TBool
     -- （算術演算と異なり、被演算子の型と結果の型が一致しない）
     -- 配列リテラルとの比較では、リテラルの要素の型を他方に合わせるため operandType で検査する
@@ -1205,6 +1222,12 @@ inferTyOf decls env expr = go expr
       ta <- go a
       tb <- go b
       unifyInferTy ta tb
+    -- ビット演算は、論理演算との取り違えを防ぐため bool に使えない（docs/step065.md 1.2）
+    bitwise op a b = do
+      t <- combine a b
+      when (t == ITKnown TBool) $
+        Left ("cannot apply " ++ op ++ " to a value of type bool" ++ (if op == "^" then " (use !=)" else ""))
+      Right t
 
 -- 基底の型から部分スライスの型を決める。作れるのは配列・スライス・&str と、それらへのポインタ
 slicedType :: InferTy -> Either String Type
@@ -1673,6 +1696,11 @@ isConstExprShape = go
     go (Sub a b) = go a && go b
     go (Mul a b) = go a && go b
     go (Div a b) = go a && go b
+    go (BitAnd a b) = go a && go b
+    go (BitOr a b) = go a && go b
+    go (BitXor a b) = go a && go b
+    go (Shl a b) = go a && go b
+    go (Shr a b) = go a && go b
     go (Eq a b) = go a && go b
     go (Neq a b) = go a && go b
     go (Lt a b) = go a && go b
@@ -1691,6 +1719,11 @@ exprVars (Add a b) = exprVars a ++ exprVars b
 exprVars (Sub a b) = exprVars a ++ exprVars b
 exprVars (Mul a b) = exprVars a ++ exprVars b
 exprVars (Div a b) = exprVars a ++ exprVars b
+exprVars (BitAnd a b) = exprVars a ++ exprVars b
+exprVars (BitOr a b) = exprVars a ++ exprVars b
+exprVars (BitXor a b) = exprVars a ++ exprVars b
+exprVars (Shl a b) = exprVars a ++ exprVars b
+exprVars (Shr a b) = exprVars a ++ exprVars b
 exprVars (Eq a b) = exprVars a ++ exprVars b
 exprVars (Neq a b) = exprVars a ++ exprVars b
 exprVars (Lt a b) = exprVars a ++ exprVars b
@@ -1707,7 +1740,7 @@ evalConstExpr consts name ty e = do
   let ctx = Ctx (Decls Map.empty Map.empty Map.empty) [Map.map (\(v, t) -> (LConst v, t)) consts] 0 Nothing Nothing
   instrs <- evalStateT (compileExprTyped ctx ty e) 0
   case run instrs of
-    Left "division by zero" -> Left ("division by zero in constant expression: " ++ name)
+    Left err | err `elem` ["division by zero", "shift amount out of range"] -> Left (err ++ " in constant expression: " ++ name)
     Left err -> Left err
     Right v -> Right $ case intRepr ty of
       Just (Signed, W32) -> trunc W32 v
@@ -1803,6 +1836,13 @@ compileExprTyped ctx expected (Mul l r) = compileArith ctx expected l r (\sg w -
 -- [let ]xxx = expr / expr;
 compileExprTyped ctx expected (Div l r) =
   compileArith ctx expected l r (\sg w -> [if sg == Unsigned then IDivU (opWidth w) else IDiv (opWidth w)])
+-- [let ]xxx = expr & expr; / | / ^（正規形どうしなら結果も正規形なので、揃え直しは要らない）
+compileExprTyped ctx expected e@(BitAnd l r) = compileBitwise ctx expected e l r IAnd
+compileExprTyped ctx expected e@(BitOr l r) = compileBitwise ctx expected e l r IOr
+compileExprTyped ctx expected e@(BitXor l r) = compileBitwise ctx expected e l r IXor
+-- [let ]xxx = expr << expr; / >>（右シフトは、符号あり整数なら算術シフト、符号なし整数なら論理シフト）
+compileExprTyped ctx expected (Shl l r) = compileShift ctx expected l r (\sg w -> IShl w : arithFixup sg w)
+compileExprTyped ctx expected (Shr l r) = compileShift ctx expected l r (\sg w -> [if sg == Unsigned then IShr w else ISar w])
 -- [let ]xxx = -expr;
 compileExprTyped ctx expected (Neg e) =
   case intRepr expected of
@@ -1816,8 +1856,18 @@ compileExprTyped ctx expected (Neg e) =
 compileExprTyped ctx TBool (Not e) = do
   ei <- compileExprTyped ctx TBool e
   pure (ei ++ [INot])
-compileExprTyped _ expected (Not _) =
-  failC ("type mismatch: expected " ++ typeName expected ++ ", found bool")
+-- 整数の ! は、全ビットが 1 の値（正規形）との XOR
+compileExprTyped ctx expected (Not e)
+  | Just repr <- intRepr expected = do
+      ei <- compileExprTyped ctx expected e
+      pure (ei ++ [Push (allOnes repr), IXor])
+  where
+    allOnes (Unsigned, W8) = 0xFF
+    allOnes (Unsigned, W32) = 0xFFFFFFFF
+    allOnes _ = -1
+compileExprTyped ctx expected e@(Not _) = do
+  ty <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
+  failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
 -- [let ]xxx = expr == expr;（被演算子の型は expected とは独立に推論する。ポインタ同士の比較も許可する）
 compileExprTyped ctx expected (Eq l r) = compileCompare ctx expected l r True (const ICmpEq)
 -- [let ]xxx = expr != expr;
@@ -2020,6 +2070,36 @@ compileArith ctx expected l r opInstrs =
       li <- compileExprTyped ctx expected l
       ri <- compileExprTyped ctx expected r
       pure (li ++ ri ++ opInstrs sg w)
+
+-- ビット演算 & | ^ の共通処理。bool どうしなら、型推論（inferTyOf）が専用のエラーにする
+compileBitwise :: Ctx -> Type -> Expr -> Expr -> Expr -> Instr -> CompileM [Instr]
+compileBitwise ctx expected e l r instr = do
+  when (expected == TBool) $ () <$ lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
+  compileArith ctx expected l r (\_ _ -> [instr])
+
+-- シフト << >> の共通処理。シフト量は左辺と違う整数型でもよい（型の決まらないリテラルは i64）。
+-- リテラルのシフト量が左辺の型の幅の範囲外なら、コンパイル時にエラーにする
+compileShift :: Ctx -> Type -> Expr -> Expr -> (Signedness -> Width -> [Instr]) -> CompileM [Instr]
+compileShift ctx expected l r opInstrs =
+  case intRepr expected of
+    Nothing -> failC ("type mismatch: expected " ++ typeName expected ++ ", found arithmetic expression")
+    Just (sg, w) -> do
+      li <- compileExprTyped ctx expected l
+      amountTy <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) r)
+      unless (isIntType amountTy) $ failC ("shift amount must be an integer, found " ++ typeName amountTy)
+      ri <- compileExprTyped ctx amountTy r
+      case literalAmount r of
+        Just n | not (validShiftAmount w n) -> failC ("shift amount out of range for " ++ typeName expected ++ ": " ++ show n)
+        _ -> pure (li ++ ri ++ opInstrs sg w)
+  where
+    literalAmount (Lit n) = Just n
+    literalAmount (LitTyped n _) = Just n
+    literalAmount (Neg e) = negate <$> literalAmount e
+    literalAmount _ = Nothing
+
+-- シフト量 n が、幅 w の値のシフト量として範囲内（0 以上、ビット数未満）か
+validShiftAmount :: Width -> Int -> Bool
+validShiftAmount w n = n >= 0 && n < 8 * widthBytes w
 
 -- 比較演算の共通処理（結果は常にbool。被演算子の型は expected とは独立に推論する）。
 -- allowBool が False（大小比較）なら bool 同士・() 同士の比較を不可とする
@@ -2292,6 +2372,11 @@ mayHaveEffects e = case e of
   Sub a b -> any mayHaveEffects [a, b]
   Mul a b -> any mayHaveEffects [a, b]
   Div a b -> any mayHaveEffects [a, b]
+  BitAnd a b -> any mayHaveEffects [a, b]
+  BitOr a b -> any mayHaveEffects [a, b]
+  BitXor a b -> any mayHaveEffects [a, b]
+  Shl a b -> any mayHaveEffects [a, b]
+  Shr a b -> any mayHaveEffects [a, b]
   Eq a b -> any mayHaveEffects [a, b]
   Neq a b -> any mayHaveEffects [a, b]
   Lt a b -> any mayHaveEffects [a, b]
@@ -2442,6 +2527,10 @@ castInstrs _ W64 _ W64 = []
 run :: [Instr] -> Either String Int
 run instrs = go instrs [] Map.empty
   where
+    -- シフトの結果 result を積む（遅延評価なので、シフト量 n が範囲外なら計算しない）
+    shift w n result rest stack vars
+      | validShiftAmount w n = go rest (result : stack) vars
+      | otherwise = Left "shift amount out of range"
     go [] [v] _ = Right v
     go [] _ _ = Left "invalid stack state after execution"
     go (Push n : rest) stack vars = go rest (n : stack) vars
@@ -2455,6 +2544,12 @@ run instrs = go instrs [] Map.empty
     go (IDivU w : rest) (b : a : stack) vars
       | b == 0 = Left "division by zero"
       | otherwise = go rest (divU w a b : stack) vars
+    go (IAnd : rest) (b : a : stack) vars = go rest (a .&. b : stack) vars
+    go (IOr : rest) (b : a : stack) vars = go rest ((a .|. b) : stack) vars
+    go (IXor : rest) (b : a : stack) vars = go rest (a `xor` b : stack) vars
+    go (IShl w : rest) (b : a : stack) vars = shift w b (trunc (opWidth w) (a `shiftL` b)) rest stack vars
+    go (ISar w : rest) (b : a : stack) vars = shift w b (a `shiftR` b) rest stack vars
+    go (IShr w : rest) (b : a : stack) vars = shift w b (fromIntegral (toU64 a `shiftR` b)) rest stack vars
     go (INeg w : rest) (a : stack) vars = go rest (trunc w (negate a) : stack) vars
     go (Load w off : rest) stack vars =
       case Map.lookup off vars of

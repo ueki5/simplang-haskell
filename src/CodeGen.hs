@@ -308,6 +308,12 @@ stackDelta (ISub _) = -1
 stackDelta (IMul _) = -1
 stackDelta (IDiv _) = -1
 stackDelta (IDivU _) = -1
+stackDelta IAnd = -1
+stackDelta IOr = -1
+stackDelta IXor = -1
+stackDelta (IShl _) = -1
+stackDelta (ISar _) = -1
+stackDelta (IShr _) = -1
 stackDelta (INeg _) = 0
 stackDelta (Store _ _) = -1
 stackDelta ICmpEq = -1
@@ -425,6 +431,25 @@ argReg8 i = error ("argReg8: parameter index out of range: " ++ show i)
 noArith8 :: String -> [String]
 noArith8 op = error (op ++ " W8: u8 arithmetic must be computed in 32bit (opWidth)")
 
+-- 64bit のビット演算
+bitwise :: String -> [String]
+bitwise op =
+  [ "    popq  %rax",
+    "    popq  %rbx",
+    "    " ++ op ++ "  %rbx, %rax",
+    "    pushq %rax"
+  ]
+
+-- シフト。x86 の命令は %cl の下位ビット（64bit なら6ビット、32bit なら5ビット）だけを量として使う。
+-- u8 は32bitで行うので、量を先に3ビットへ切り詰める（docs/step065.md 1.5）。
+-- 32bit の結果は、論理右シフトなら上位32bitが0のまま、それ以外は符号拡張する（u32・u8 は IShl の後で arithFixup がゼロ拡張する）
+shiftBy :: String -> Width -> [String]
+shiftBy op w =
+  ["    popq  %rcx", "    popq  %rax"]
+    ++ ["    andl  $7, %ecx" | w == W8]
+    ++ (if w == W64 then ["    " ++ op ++ "q  %cl, %rax"] else ("    " ++ op ++ "l  %cl, %eax") : ["    cltq" | op /= "shr"])
+    ++ ["    pushq %rax"]
+
 genInstr :: Instr -> [String]
 genInstr (PushStr _) =
   error "PushStr requires the string literal labels; must be generated via genBody, not genInstr"
@@ -530,6 +555,12 @@ genInstr (IDivU W32) =
     "    divl  %ecx",
     "    pushq %rax"
   ]
+genInstr IAnd = bitwise "andq"
+genInstr IOr = bitwise "orq "
+genInstr IXor = bitwise "xorq"
+genInstr (IShl w) = shiftBy "shl" w
+genInstr (ISar w) = shiftBy "sar" w
+genInstr (IShr w) = shiftBy "shr" w
 genInstr (INeg W64) =
   [ "    popq  %rax",
     "    negq  %rax",
