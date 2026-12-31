@@ -1,4 +1,4 @@
-module Compiler (Instr (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, structScope, structKey, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, run) where
+module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, structScope, structKey, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, run) where
 
 import Control.Monad (foldM, unless, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
@@ -90,9 +90,9 @@ data Instr
     -- ジャンプする。範囲内なら添字だけをpushし直す（スライスの添字アクセス 用。長さが実行時に決まる）
     IBoundsCheckDyn
   | -- 操作スタックの [先頭アドレス, 長さ, 開始, 終了]（先頭が終了。省略（Nothing）なら終了は積まず、長さとする）をpopし、
-    -- 範囲を検査して部分スライスの [先頭アドレス, 長さ] をpushする。Int は要素の大きさ（バイト）。
+    -- 範囲を検査して部分スライスの [先頭アドレス, 長さ] をpushする。&str なら端が文字の境界にあることも検査する。
     -- 範囲が不正なら範囲エラー（.Lslice_error）へジャンプする（docs/step061.md 1.4）
-    ISliceRange (Maybe RangeEnd) Int
+    ISliceRange (Maybe RangeEnd) SliceUnit
   | -- 操作スタック先頭を残し、2段目を捨てる（スライスの長さだけを取り出す s.len() 用）
     INip
   | -- 操作スタック先頭を捨てる（式文の値の破棄 用）
@@ -103,6 +103,10 @@ data Instr
     StoreGlobal Width String
   | -- static の実効アドレスを計算しpushする（&STATIC・static配列の添字アクセス 用）
     LoadGlobalAddr String
+  deriving (Show, Eq)
+
+-- 部分スライスの添字の単位: 大きさ（バイト）を持つ要素か、文字列のバイト（端は文字の境界に限る。docs/step062.md 1.2）
+data SliceUnit = SliceElems Int | SliceStr
   deriving (Show, Eq)
 
 -- Code generator
@@ -647,7 +651,7 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
         Index base _ -> checkStore base
         Field base _ -> checkStore base
         Deref _ -> pure ()
-        SliceRange {} -> failC sliceNeedsRef
+        SliceRange target _ _ -> lift (sliceNeedsRef decls env target)
         _ -> failC "invalid left-hand side of assignment"
       -- 一時値の一部へ書いても、書いた値を読む手段が無い（docs/step057.md 1.4）
       when (isTemporaryPart decls env lhs) $ failC "cannot assign to a temporary value"
@@ -1089,12 +1093,12 @@ inferTyOf decls env expr = go expr
       Right (ITKnown ty)
     -- 構造体リテラルの型は書かれた名前で決まる（フィールドの検査は命令列を作るときに行う）
     go (StructLit name _) = ITKnown . TStruct <$> structLitKey decls name
-    -- &a[1..3] の型は &[T]（配列でもスライスでも。&[T; N] にはならない）
+    -- &a[1..3] の型は &[T]（配列でもスライスでも。&[T; N] にはならない）、&str なら &str
     go (AddrOf e@(SliceRange base _ _)) = do
       checkNotTemporaryPart decls env e
-      ITKnown . TSlice <$> (go base >>= sliceElemType)
+      ITKnown <$> (go base >>= slicedType)
     -- & の無い a[1..3] は大きさの決まらない [T] 型で、値にも場所にもできない
-    go (SliceRange base _ _) = (go base >>= sliceElemType) >> Left sliceNeedsRef
+    go (SliceRange base _ _) = sliceNeedsRef decls env base
     -- &lvalue の型は lvalue 自身の型を TPtr で包んだもの（placeType に委譲する）
     go (AddrOf e) = do
       checkNotTemporaryPart decls env e
@@ -1146,20 +1150,27 @@ inferTyOf decls env expr = go expr
       tb <- go b
       unifyInferTy ta tb
 
--- 範囲で部分スライスを作れる型（配列・スライスと、それらへのポインタ）の要素の型
-sliceElemType :: InferTy -> Either String Type
-sliceElemType t = case t of
-  ITKnown (TArray elemTy _) -> Right elemTy
-  ITKnown (TPtr (TArray elemTy _)) -> Right elemTy
-  ITKnown (TSlice elemTy) -> Right elemTy
-  ITKnown (TPtr (TSlice elemTy)) -> Right elemTy
-  ITArray elemTy _ -> Right (defaultInferTy elemTy)
-  ITKnown other -> Left ("cannot slice a value of type " ++ typeName other)
+-- 基底の型から部分スライスの型を決める。作れるのは配列・スライス・&str と、それらへのポインタ
+slicedType :: InferTy -> Either String Type
+slicedType t = case t of
+  ITKnown (TPtr ty) -> maybe (cannotSlice (TPtr ty)) Right (sliceOf ty)
+  ITKnown ty -> maybe (cannotSlice ty) Right (sliceOf ty)
+  ITArray elemTy _ -> Right (TSlice (defaultInferTy elemTy))
   ITIntLit -> Left "cannot slice a value of type integer literal"
+  where
+    sliceOf (TArray elemTy _) = Just (TSlice elemTy)
+    sliceOf (TSlice elemTy) = Just (TSlice elemTy)
+    sliceOf TStr = Just TStr
+    sliceOf _ = Nothing
+    cannotSlice ty = Left ("cannot slice a value of type " ++ typeName ty)
 
--- & の無い a[1..3] のエラー（型注釈の [T] と同じメッセージ）
-sliceNeedsRef :: String
-sliceNeedsRef = "slice type must be used behind a reference: &[T]"
+-- & の無い base[1..3] のエラー（型注釈の [T]・str と同じメッセージ）
+sliceNeedsRef :: Decls -> Env -> Expr -> Either String a
+sliceNeedsRef decls env base = do
+  ty <- inferTyOf decls env base >>= slicedType
+  Left $ case ty of
+    TStr -> "str type must be used behind a reference: &str"
+    _ -> "slice type must be used behind a reference: &[T]"
 
 -- 構造体リテラルに書かれた名前を、解決済みの型で使う名前にする
 structLitKey :: Decls -> String -> Either String String
@@ -1275,7 +1286,7 @@ placeType decls env (Deref e) = do
   case t of
     TPtr inner -> Right inner
     other -> Left ("type mismatch: expected pointer, found " ++ typeName other)
-placeType decls env e@(SliceRange {}) = inferTyOf decls env e >> Left sliceNeedsRef
+placeType decls env (SliceRange base _ _) = sliceNeedsRef decls env base
 placeType _ _ e = Left ("invalid operand for &: not an lvalue: " ++ show e)
 
 -- `*e` の場所式で、e の（確定した）型を求める
@@ -1810,7 +1821,11 @@ compileExprTyped ctx expected e@(AddrOf (SliceRange base start end)) = do
   ty <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
   when (ty /= expected) $
     failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
-  (elemTy, baseLen, baseInstrs, cursor) <- arrayBase ctx Nothing base
+  (unit, baseLen, baseInstrs, cursor) <- case ty of
+    TStr -> strBase
+    _ -> do
+      (elemTy, len, instrs, cur) <- arrayBase ctx Nothing base
+      pure (SliceElems (stackBytes (ctxStructs ctx) elemTy), len, instrs, cur)
   lift (checkLiteralSliceRange baseLen start end)
   let compileBound = compileExprTyped ctx {ctxCursor = cursor} TUsize
       lenInstrs = case baseLen of
@@ -1818,8 +1833,14 @@ compileExprTyped ctx expected e@(AddrOf (SliceRange base start end)) = do
         DynLen -> []
   startInstrs <- maybe (pure [Push 0]) compileBound start
   endInstrs <- maybe (pure []) (compileBound . snd) end
-  pure (baseInstrs ++ lenInstrs ++ startInstrs ++ endInstrs ++ [ISliceRange (fst <$> end) (stackBytes (ctxStructs ctx) elemTy)])
-compileExprTyped ctx _ e@(SliceRange {}) = lift (inferTyOf (ctxDecls ctx) (ctxEnv ctx) e) >> failC sliceNeedsRef
+  pure (baseInstrs ++ lenInstrs ++ startInstrs ++ endInstrs ++ [ISliceRange (fst <$> end) unit])
+  where
+    -- &str は添字の基底（arrayBase）にならないので、値の2スロットをここで積む（&&str は1段だけ参照外しする）
+    strBase = do
+      baseTy <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) base)
+      instrs <- compileExprTyped ctx TStr (if baseTy == TStr then base else Deref base)
+      pure (SliceStr, DynLen, instrs, ctxCursor ctx)
+compileExprTyped ctx _ (SliceRange base _ _) = lift (sliceNeedsRef (ctxDecls ctx) (ctxEnv ctx) base)
 -- [let ]xxx = &lvalue;（lvalueの実効アドレスを計算する。expectedはlvalue自身の型をTPtrで包んだものでなければならない）
 compileExprTyped ctx expected (AddrOf e) = do
   lift (checkNotTemporaryPart (ctxDecls ctx) (ctxEnv ctx) e)

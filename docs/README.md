@@ -78,3 +78,4 @@
 | [step059](step059.md) | スライス・`&str` の static |
 | [step060](step060.md) | for 文と範囲（`for i in 0..n`・`0..=n`） |
 | [step061](step061.md) | 部分スライス（`&a[1..3]`・`&a[1..]`） |
+| [step062](step062.md) | `&str` の部分スライス（`&s[0..3]`） |
