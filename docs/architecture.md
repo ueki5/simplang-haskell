@@ -102,7 +102,7 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - 字句の文字の判定（識別子・空白）は ASCII に限る（`isAsciiAlpha`・`isIdentChar`・`isAsciiSpace`）。文字列リテラルの外の ASCII 以外の文字は `unexpected character: あ (U+3042)` とし、コードポイントを添える
 - 整数リテラル（`integerLiteral`）は、数字に続く英数字と `_` をひとまとまりとして読み、基数の接頭辞・数字・型サフィックスに分ける。サフィックスが無ければ `TInt`、あれば1トークン `TIntSuffixed` にする。基数と `_` は字句解析で消え、値だけが残る。残りがサフィックスでなければ（`10i64x`・`10abc`）エラーにする
 - バイトリテラル `b'a'` も字句解析で `TIntSuffixed 97 u8` にする（`byteLiteral`）。エスケープの解釈は `escapeSequence`
-- 文字列リテラル（`stringLiteral`）はエスケープを処理し、Unicode の文字列の `TString` にする。`escapeSequence` を共用し、`\x` は `\x7F` までに限る。`\u{…}` は `unicodeEscape` が読む。式の位置では `StrLit`、import と extern の ABI ではパスと ABI の文字列として使う
+- 文字列リテラル（`stringLiteral`）はエスケープを処理し、Unicode の文字列の `TString` にする。`escapeSequence` を共用し、`\x` は `\x7F` までに限る。`\u{…}` は `unicodeEscape` が読む。改行はそのまま入れ、行末の `\` は続く空白とともに読み飛ばす（CRLF は `decodeSource` が LF にそろえてある）。式の位置では `StrLit`、import と extern の ABI ではパスと ABI の文字列として使う
 - トップレベル（`parseItems`）は `fn` / `const` / `static` / `extern` / `struct` を混在して読み、`progGlobals`・`progFns`・`progExterns`・`progStructs` に振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる
 - `extern` ブロック（`parseExternBlock`）は ABI の文字列が `"C"` であることを検査し、`'pub'? 'fn' シグネチャ ';'` を `}` まで読む。シグネチャ（名前・仮引数・戻り値型）は fn 定義と共通の `parseFnSignature` で読む。`pub extern` はエラー
 
@@ -277,7 +277,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 
 - 入力の種類を拡張子で判定し、`-p`/`-i`/`-S`/`-c` との組み合わせを検証する（`classifyInputs`）
 - 文字コード：`app/Main.hs` の `main` は、コマンドライン引数を読む前に `setUtf8Encoding` を呼び、GHC のロケール・ファイル名・C との受け渡し・標準出力・標準エラー出力の文字コードを `UTF-8//ROUNDTRIP` にする。テストの `main` も同じ関数を呼ぶ
-- ソースの読み込み（`loadModule`）：バイト列として読み（`Data.ByteString.readFile`）、`decodeSource` が UTF-8 として解読し（`decodeUtf8'`。誤りは `invalid UTF-8 in source file`）、先頭の BOM を取り除いてからパースし、`Module`（表示用のパス `modPath`・正規化したパス `modCanonical`・AST `modProgram`）を返す。`-p` はこれを `showPretty` で整形して書き出す（import の解決・型検査は行わない）
+- ソースの読み込み（`loadModule`）：バイト列として読み（`Data.ByteString.readFile`）、`decodeSource` が UTF-8 として解読し（`decodeUtf8'`。誤りは `invalid UTF-8 in source file`）、先頭の BOM を取り除き、CRLF を LF にそろえてからパースし、`Module`（表示用のパス `modPath`・正規化したパス `modCanonical`・AST `modProgram`）を返す。`-p` はこれを `showPretty` で整形して書き出す（import の解決・型検査は行わない）
 - import の解決（`resolveImports`）：import を書いたソースのディレクトリからの相対パス。同一ファイルの判定は `canonicalizePath`
 - 1ソースのコンパイル（`compileIR`）：ソースのモジュール名（`moduleNameOf`）を求め、**直接** import したソースのシグネチャとグローバル（`buildGlobals` で const を評価したもの）のうち、pub の定義（`publicNames`）だけを集めて `compile` に渡す（`importedDecls`。構造体だけは、import を再帰的にたどった先（`collectSources`）のすべてのソースのものを集める。直接 import していないソースの構造体も、pub の fn の戻り値やフィールドの型として現れるため。名前の対応表には直接 import した pub の構造体だけを入れる。import 先のシグネチャ・グローバルは import 先のモジュール名で作るので、呼ぶ側も定義した側と同じシンボル名を使う。評価はソース全体で行うので、pub の const が非公開の const を参照してもよい。import 先のシグネチャの配列の長さは import 先自身の const で解決する。import 先どうしの pub の同名もここで検査する）。結果は codegen の入力のレコード `CodegenInput`（`public` 公開シンボル・`statics` static の初期値・`fns` main 以外の fn・`mainPart` main）で、`genAsm` がアセンブリに、`showPretty` が `.sli` の中身（pretty-simple の `pShowNoColor` で整形したもの。`.slp` と共通）にする
 - リンクまでの一括処理：入力から import を再帰的にたどって全ソースを集め（`collectSources`、循環可）、main がちょうど1つであることを検査する（`checkLinkUnits`）。fn・static のシンボル名はモジュール名（basename）を含み、basename の一意性は中間ファイル名の検査（`checkIntermediates`）が保証するので、シンボルの重複は検査しない

@@ -356,14 +356,16 @@ escapeSequence (c : _) = Left ("unknown escape sequence: \\" ++ [c])
 escapeSequence [] = Left "invalid byte literal"
 
 -- 文字列リテラルの開きの " より後ろ（閉じる " まで）を読み、エスケープを処理した文字列と残りを返す。
--- \x は \x7F まで（&str は正しい UTF-8 でなければならないため）。\u{…} で Unicode のコードポイントを書ける。改行は書けない
+-- \x は \x7F まで（&str は正しい UTF-8 でなければならないため）。\u{…} で Unicode のコードポイントを書ける。
+-- 改行はそのまま文字列に入る。行末の \ は、改行と続く空白を読み飛ばす（docs/step070.md）。CRLF は読み込み時に LF にそろえてある
 stringLiteral :: String -> Either String (String, String)
 stringLiteral = go []
   where
     go acc ('"' : rest) = Right (reverse acc, rest)
-    go _ ('\n' : _) = Left "unterminated string literal"
+    go _ ('\r' : _) = Left "bare CR not allowed in string literal"
     go _ [] = Left "unterminated string literal"
     go _ ['\\'] = Left "unterminated string literal"
+    go acc ('\\' : '\n' : rest) = go acc (dropWhile (`elem` " \t\n\r") rest)
     go acc ('\\' : 'u' : rest) = do
       (c, rest') <- unicodeEscape rest
       go (c : acc) rest'

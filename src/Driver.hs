@@ -202,11 +202,12 @@ setUtf8Encoding = do
   hSetEncoding stdout enc
   hSetEncoding stderr enc
 
--- ソースのバイト列を UTF-8 として解読する（ロケールによらない）。先頭の BOM は読み飛ばす
+-- ソースのバイト列を UTF-8 として解読する（ロケールによらない）。先頭の BOM は読み飛ばし、
+-- 改行の CRLF は LF にそろえる（文字列リテラルの中身を改行コードによって変えないため。docs/step070.md 1.2）
 decodeSource :: BS.ByteString -> Either String String
 decodeSource bytes = case TE.decodeUtf8' bytes of
   Left _ -> Left "invalid UTF-8 in source file"
-  Right txt -> Right (dropBom (T.unpack txt))
+  Right txt -> Right (dropBom (T.unpack (T.replace (T.pack "\r\n") (T.pack "\n") txt)))
   where
     dropBom ('\xFEFF' : rest) = rest
     dropBom s = s
