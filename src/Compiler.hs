@@ -689,12 +689,13 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
     -- 値が配列・構造体なら、cursor の下の一時領域へ書き込んで捨てる（docs/step051.md 1.5）
     step (env, cursor, acc) (SExpr expr) = do
       ty <- lift (inferType decls env expr)
-      instrs <-
-        if isAggregate ty
-          then do
-            let off = cursor - stackBytes structs ty
-            compileAggregateInto (at env off) ty (DestLocal off) expr
-          else (++ replicate (slotCount ty) IPop) <$> compileExprTyped (at env cursor) ty expr
+      instrs <- case ty of
+        -- 値が () なら、';' の無い with-block 式の文と同じく値を積まない（docs/step063.md 1.4）
+        TUnit -> compileUnitExpr (at env cursor) expr
+        _ | isAggregate ty -> do
+          let off = cursor - stackBytes structs ty
+          compileAggregateInto (at env off) ty (DestLocal off) expr
+        _ -> (++ replicate (slotCount ty) IPop) <$> compileExprTyped (at env cursor) ty expr
       pure (env, cursor, acc ++ instrs)
 
 -- ブロック式 `{ stmts; t }`：新しいスコープで文の列をコンパイルし、その後の Env/cursor で末尾式を期待型でコンパイルする。

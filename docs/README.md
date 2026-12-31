@@ -79,3 +79,4 @@
 | [step060](step060.md) | for 文と範囲（`for i in 0..n`・`0..=n`） |
 | [step061](step061.md) | 部分スライス（`&a[1..3]`・`&a[1..]`） |
 | [step062](step062.md) | `&str` の部分スライス（`&s[0..3]`） |
+| [step063](step063.md) | 値を捨てる with-block 式の文（`{ 1 };`・`if c { 1 } else { 2 };`） |
