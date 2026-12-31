@@ -9,7 +9,7 @@ import Data.Int (Int32)
 import Data.List (isInfixOf, isPrefixOf, sortOn)
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Maybe (listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (isJust, listToMaybe, mapMaybe, maybeToList)
 import Data.Word (Word32, Word64)
 import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), ForIter (..), GlobalDecl (..), GlobalKind (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), intRepr)
 
@@ -106,6 +106,9 @@ data Instr
     -- 範囲を検査して部分スライスの [先頭アドレス, 長さ] をpushする。&str なら端が文字の境界にあることも検査する。
     -- 範囲が不正なら範囲エラー（.Lslice_error）へジャンプする（docs/step061.md 1.4）
     ISliceRange (Maybe RangeEnd) SliceUnit
+  | -- 操作スタックの [先頭アドレス, 長さ, 位置]（先頭が位置）をpopし、文字列のその位置が文字の境界なら 1、
+    -- そうでなければ（長さより大きいときも）0 をpushする（s.is_char_boundary(i) 用。docs/step071.md 1.3）
+    IStrBoundary
   | -- 操作スタック先頭を残し、2段目を捨てる（スライスの長さだけを取り出す s.len() 用）
     INip
   | -- 操作スタック先頭を捨てる（式文の値の破棄 用）
@@ -1281,23 +1284,35 @@ fieldOfType decls mty field = case mty of
         [] -> Left ("no field named " ++ field ++ " in " ++ name)
 
 -- メソッド呼び出しの受け手の型を検査して返す。受け付けるのは配列・配列へのポインタ・スライス・&str の len() と、
--- &str の as_ptr() だけ
+-- &str のメソッド（strMethodArity）だけ
 methodRecvType :: Maybe Type -> String -> [Expr] -> Either String Type
 -- &&[T]・&&str は1段だけ自動で参照外しする
 methodRecvType (Just ty@(TPtr inner)) name args
-  | isSlotsPtr ty, name == "len" || (inner == TStr && name == "as_ptr") = methodRecvType (Just inner) name args
+  | isSlotsPtr ty, name == "len" || (inner == TStr && isJust (strMethodArity name)) = methodRecvType (Just inner) name args
 methodRecvType (Just ty) "len" []
   | isLenType ty = Right ty
 methodRecvType (Just ty) "len" args
   | isLenType ty = Left ("wrong number of arguments for len: expected 0, found " ++ show (length args))
-methodRecvType (Just TStr) "as_ptr" [] = Right TStr
-methodRecvType (Just TStr) "as_ptr" args = Left ("wrong number of arguments for as_ptr: expected 0, found " ++ show (length args))
+methodRecvType (Just TStr) name args
+  | Just arity <- strMethodArity name =
+      if length args == arity
+        then Right TStr
+        else Left ("wrong number of arguments for " ++ name ++ ": expected " ++ show arity ++ ", found " ++ show (length args))
 methodRecvType (Just ty) name _ = Left ("no method named " ++ name ++ " for type " ++ typeName ty)
 methodRecvType Nothing name _ = Left ("no method named " ++ name ++ " for type integer literal")
 
--- メソッドの戻り値の型（len() は usize、as_ptr() は先頭のバイトへのポインタ &u8）
+-- &str だけが持つメソッドの引数の個数
+strMethodArity :: String -> Maybe Int
+strMethodArity "as_ptr" = Just 0
+strMethodArity "as_bytes" = Just 0
+strMethodArity "is_char_boundary" = Just 1
+strMethodArity _ = Nothing
+
+-- メソッドの戻り値の型（len() は usize、as_ptr() は先頭のバイトへのポインタ &u8、as_bytes() は &[u8]）
 methodResultType :: String -> Type -> Type
 methodResultType "as_ptr" _ = TPtr (TyInt Unsigned W8)
+methodResultType "as_bytes" _ = TSlice (TyInt Unsigned W8)
+methodResultType "is_char_boundary" _ = TBool
 methodResultType _ _ = TUsize
 
 -- len() を持つ型
@@ -2021,6 +2036,13 @@ compileExprTyped ctx expected (MethodCall recvExpr name args) = do
     -- s.as_ptr()（&str の先頭ポインタ。変数なら先頭のスロットだけを読み、それ以外は評価して長さを捨てる）
     (Var x, TStr) | name == "as_ptr", Just (LLocal off, _) <- lookupVar x (ctxEnv ctx) -> pure [Load W64 off]
     (_, TStr) | name == "as_ptr" -> (++ [IPop]) <$> compileExprTyped ctx recvTy recv
+    -- s.as_bytes()（&str と &[u8] は同じ表現なので、2スロットの値をそのまま使う。docs/step071.md 1.2）
+    (_, TStr) | name == "as_bytes" -> compileExprTyped ctx recvTy recv
+    -- s.is_char_boundary(i)（受け手 → 引数の順に評価する）
+    (_, TStr) | name == "is_char_boundary" -> do
+      recvInstrs <- compileExprTyped ctx recvTy recv
+      argInstrs <- concat <$> mapM (compileExprTyped ctx TUsize) args
+      pure (recvInstrs ++ argInstrs ++ [IStrBoundary])
     -- 変数なら評価の必要が無い（スライス・&str は長さのスロットだけを読む）
     (Var x, _) | slotCount recvTy == 2, Just (LLocal off, _) <- lookupVar x (ctxEnv ctx) -> pure [Load W64 (off + 8)]
     (Var _, TArray _ n) -> pure [Push n]

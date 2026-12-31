@@ -5170,6 +5170,70 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "部分スライスの添字の範囲外は index out of bounds" $
       compileSourceAndRunExit (program "i64" "a[1..3][2]") `shouldReturn` (ExitFailure 1, "index out of bounds")
 
+  describe "as_bytes・is_char_boundary（compile）" $ do
+    let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { " ++ body ++ " }") >>= parse >>= compileMain)
+        end = [Push 0, Label ".Lfn_end0"]
+    it "as_bytes()は&strの2スロットをそのまま使う" $
+      instrsOf "\"abc\".as_bytes();" `shouldBe` Right ([PushStr [97, 98, 99], Push 3, IPop, IPop] ++ end)
+    it "is_char_boundary()は受け手・引数の順に積む" $
+      instrsOf "\"abc\".is_char_boundary(1);" `shouldBe` Right ([PushStr [97, 98, 99], Push 3, Push 1, IStrBoundary, IPop] ++ end)
+
+  describe "as_bytes・is_char_boundary（意味論エラー）" $ do
+    let inMain body = fmap (const ()) (tokenize ("fn f(b: &[u8]) {}\nfn main() {\nlet s = \"abc\";\nlet a = [1, 2];\n" ++ body ++ "\n}") >>= parse >>= compileMain)
+    it "引数の個数" $ do
+      inMain "s.as_bytes(1);" `shouldBe` Left "wrong number of arguments for as_bytes: expected 0, found 1"
+      inMain "s.is_char_boundary();" `shouldBe` Left "wrong number of arguments for is_char_boundary: expected 1, found 0"
+      inMain "(&s).is_char_boundary(1, 2);" `shouldBe` Left "wrong number of arguments for is_char_boundary: expected 1, found 2"
+    it "引数の型" $
+      inMain "let i = 1; s.is_char_boundary(i);" `shouldBe` Left "type mismatch: expected usize, found i64"
+    it "受け手の型" $ do
+      inMain "a.as_bytes();" `shouldBe` Left "no method named as_bytes for type [i64; 2]"
+      inMain "s.as_bytes().as_bytes();" `shouldBe` Left "no method named as_bytes for type &[u8]"
+      inMain "s.as_bytes().is_char_boundary(0);" `shouldBe` Left "no method named is_char_boundary for type &[u8]"
+      inMain "1.as_bytes();" `shouldBe` Left "no method named as_bytes for type integer literal"
+    it "結果の型" $ do
+      inMain "let t: &str = s.as_bytes();" `shouldBe` Left "type mismatch: expected &str, found &[u8]"
+      inMain "let t: i64 = s.is_char_boundary(0);" `shouldBe` Left "type mismatch: expected i64, found bool"
+    it "&strは&[u8]に暗黙に変換されない" $
+      inMain "f(s);" `shouldBe` Left "type mismatch: expected &[u8], found &str"
+    it "staticの初期値には書けない" $
+      fmap (const ()) (tokenize "static B: &[u8] = \"abc\".as_bytes();\nfn main() {}" >>= parse >>= compileMain)
+        `shouldBe` Left "initializer of B is not a constant expression"
+
+  describe "compile + codegen + gcc（as_bytes・is_char_boundaryの結合テスト）" $ do
+    let decls =
+          "static LOG: i64 = 0;\nstatic V: &str = \"aあ\";\nstatic B: &[u8] = &E;\nstatic E: [u8; 1] = [0];\nstruct H { n: i32, name: &str }\n"
+            ++ "fn id(s: &str) -> &str { LOG = LOG * 10 + 1; s }\nfn at(i: usize) -> usize { LOG = LOG * 10 + 2; i }\nfn bytes(s: &str) -> &[u8] { s.as_bytes() }\n"
+            ++ "fn sum(b: &[u8]) -> i64 { let n = 0; for x in b { n = n + *x as i64; } n }\n"
+            ++ "fn bits(s: &str) -> i64 { let n = 1; for i in 0..=s.len() + 1 { n = n * 2 + if s.is_char_boundary(i) { 1 } else { 0 }; } n }\n"
+        program body = decls ++ "fn main() -> i64 {\n" ++ body ++ "\n}"
+        runMain body = compileSourceAndRun (program body)
+    it "sample/samp071-0.sl" $
+      (readFile "sample/samp071-0.sl" >>= compileSourceAndRun) `shouldReturn` "こんに"
+    it "as_bytes()の添字・長さ・部分スライス・for" $ do
+      runMain "let s = \"aあ\"; let b = s.as_bytes(); b[0] as i64 * 1000000 + b[1] as i64 * 1000 + s.as_bytes()[3] as i64" `shouldReturn` "97227130"
+      runMain "let s = \"aあ\"; (s.as_bytes().len() * 100 + s.as_bytes()[1..].len() * 10 + \"\".as_bytes().len()) as i64" `shouldReturn` "430"
+      runMain "let s = \"aあ\"; sum(s.as_bytes()) * 1000 + sum(&s.as_bytes()[..2])" `shouldReturn` "583324"
+    it "as_bytes()を返す・staticへ代入する" $
+      runMain "B = bytes(\"xyz\"); B[2] as i64 * 10 + B.len() as i64" `shouldReturn` "1223"
+    it "as_bytes()の添字の範囲外は実行時エラー" $ do
+      compileSourceAndRunExit (program "\"abc\".as_bytes()[3] as i64") `shouldReturn` (ExitFailure 1, "index out of bounds")
+      compileSourceAndRunExit (program "\"abcdef\"[..2].as_bytes()[2] as i64") `shouldReturn` (ExitFailure 1, "index out of bounds")
+    it "is_char_boundary()の全位置（1〜4バイトの文字、長さ + 1 まで）" $ do
+      -- 先頭の 1 に続けて、位置 0 から長さ + 1 までの結果を2進で並べる
+      runMain "if bits(\"aéあ😀\") == 0b1_1_10_100_1000_10 { 1 } else { 0 }" `shouldReturn` "1"
+      runMain "if bits(\"\") == 0b1_10 { 1 } else { 0 }" `shouldReturn` "1"
+    it "is_char_boundary()は部分文字列の長さで判定する" $
+      runMain "let t = &\"あいう\"[3..6]; if bits(t) == 0b1_100_10 { 1 } else { 0 }" `shouldReturn` "1"
+    it "is_char_boundary()の大きな位置は false" $
+      runMain "let z = 0usize; if \"abc\".is_char_boundary(z - 1) || \"abc\".is_char_boundary(9223372036854775808) { 1 } else { 0 }" `shouldReturn` "0"
+    it "いろいろな受け手" $
+      runMain "let s = \"aあ\"; let p = &s; let names = [\"x\", s]; let h = H { n: 1, name: s }; let hp = &h;\nlet r = [p.as_bytes()[0], V.as_bytes()[0], names[1].as_bytes()[0], h.name.as_bytes()[0], hp.name.as_bytes()[0], id(s).as_bytes()[0], s[..1].as_bytes()[0]];\nlet t = [p.is_char_boundary(2), V.is_char_boundary(2), names[1].is_char_boundary(2), h.name.is_char_boundary(2), hp.name.is_char_boundary(2), id(s).is_char_boundary(2), s[1..].is_char_boundary(2)];\nif r == [97u8; 7] && t == [false; 7] { 1 } else { 0 }" `shouldReturn` "1"
+    it "受け手 → 引数の順に1回だけ評価する" $
+      runMain "let r = id(\"あ\").is_char_boundary(at(3)); id(\"a\").as_bytes(); if r { LOG } else { 0 }" `shouldReturn` "121"
+    it "式の途中・関数の引数の途中でも使える" $
+      runMain "1 + 2 * (if \"あ\".is_char_boundary({ let k = 3usize; k }) { sum(\"ab\".as_bytes()) } else { 0 })" `shouldReturn` "391"
+
   describe "&strの部分スライス（compile・codegen）" $ do
     let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { " ++ body ++ " }") >>= parse >>= compileMain)
         pops = [IPop, IPop, Push 0, Label ".Lfn_end0"]
