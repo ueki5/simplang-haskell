@@ -136,7 +136,6 @@
 | CI で `-Werror`（警告をエラーとして扱う） | step026 | 小 | 現在は警告 0 件で、`-Wall` は `.cabal` で有効 |
 | HLint の導入と CI での検査 | step026 | 小 | |
 | `.cabal` ファイルの整形（`cabal-gild` など） | step027 | 小 | |
-| `main` のブランチ保護（CI の成功をマージの条件にする） | step026 | 小 | GitHub の画面での設定 |
 | 複数の GHC バージョン・OS での CI | step026 | 小〜中 | 現在は `cabal.project` の GHC と `ubuntu-latest` のみ |
 | 既存コードへの GHC2024 の機能の適用（`\case`・`TupleSections`・`NamedFieldPuns` など） | step038 | 小 | `\case` にできる箇所の例：`Compiler.hs` の `go (Deref e)`、`Driver.hs` の `io` |
 
@@ -183,3 +182,4 @@
 | `for` 文（範囲 `a..b`・`a..=b`） | step007, 008, 009 | step060 |
 | 部分スライス（`&a[1..3]`。端を省略する形・`..=` を含む） | step032, 060 | step061 |
 | `&str` の部分スライス（部分文字列 `&s[0..3]`） | step044, 061 | step062 |
+| `main` のブランチ保護（CI の成功をマージの条件にする） | step026 | GitHub の設定（ルールセット `main`） |
