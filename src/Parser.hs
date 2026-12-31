@@ -6,10 +6,11 @@ import Data.List (stripPrefix)
 import Numeric (showHex)
 
 data Token
-  = TInt Int
+  = -- 値は型の範囲の検査（compile 側の checkLiteralRange）まで、桁あふれしない Integer で持つ
+    TInt Integer
   | -- 'i32'/'i64'/'u32'/'u64'/'usize'サフィックス付き整数リテラル（例: `9999i64`）。空白を挟まず直接連結される。
     -- 型は常に整数型（intRepr が Just を返す型）
-    TIntSuffixed Int Type
+    TIntSuffixed Integer Type
   | TIdent String
   | TLet
   | TIf
@@ -71,9 +72,9 @@ data Token
   deriving (Show, Eq)
 
 data Expr
-  = Lit Int
+  = Lit Integer
   | -- 'i32'/'i64'/'u32'/'u64'/'usize'サフィックスで型を固定した整数リテラル（例: `9999i64`）。Litと異なりexpectedとは無関係に型が確定する
-    LitTyped Int Type
+    LitTyped Integer Type
   | BoolLit Bool
   | -- ユニット値 `()`。fn本体の末尾式の省略や `return;` もパーサでこれへ脱糖する
     UnitLit
@@ -257,13 +258,12 @@ tokenize ('-' : '>' : cs) = (TArrow :) <$> tokenize cs
 -- バイトリテラル b'a'（u8 の型サフィックス付き整数リテラルと同じトークンにする）
 tokenize ('b' : '\'' : cs) = do
   (v, rest) <- byteLiteral cs
-  (TIntSuffixed v (TyInt Unsigned W8) :) <$> tokenize rest
+  (TIntSuffixed (toInteger v) (TyInt Unsigned W8) :) <$> tokenize rest
 tokenize (c : cs)
   | isAsciiSpace c = tokenize cs
   | isDigit c =
       let (digits, rest) = span isDigit (c : cs)
        in case matchIntSuffix rest of
-            -- u64 の最大値のように Int の範囲を超える値は、read が同じビットパターンの負数へラップする
             Just (ty, rest') -> (TIntSuffixed (read digits) ty :) <$> tokenize rest'
             Nothing -> (TInt (read digits) :) <$> tokenize rest
   | isAsciiAlpha c =

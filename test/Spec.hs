@@ -113,8 +113,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       tokenize "9999i64+1" `shouldBe` Right [TIntSuffixed 9999 (TyInt Signed W64), TPlus, TInt 1]
     it "u32/u64サフィックス付き整数リテラルを変換する" $
       tokenize "5u32 7u64" `shouldBe` Right [TIntSuffixed 5 (TyInt Unsigned W32), TIntSuffixed 7 (TyInt Unsigned W64)]
-    it "u64の最大値はInt上で同じビットパターン（-1）として保持する" $
-      tokenize "18446744073709551615u64" `shouldBe` Right [TIntSuffixed (-1) (TyInt Unsigned W64)]
+    it "u64の最大値・2^64以上の値もそのまま保持する" $
+      tokenize "18446744073709551615u64 18446744073709551616" `shouldBe` Right [TIntSuffixed 18446744073709551615 (TyInt Unsigned W64), TInt 18446744073709551616]
     it "u32の後に識別子文字が続く場合はサフィックスとみなさない" $
       tokenize "5u32x" `shouldBe` Right [TInt 5, TIdent "u32x"]
     it "数字の直後が'i64'/'i32'に一致しない識別子ならサフィックスとして扱わずTInt+TIdentのまま" $
@@ -5752,6 +5752,63 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRun "const N: i64 = 0;\nconst B: bool = N != 0 && 10 / N > 1;\nstatic S: [bool; 3] = [B || true, N == 0 && !B, N == 1 || B];\nconst C: bool = (N == 0 || 1 / N == 1) == (true && true);\nfn b(x: bool) -> i64 { if x { 1 } else { 0 } }\nfn main() -> i64 { b(B) * 10000 + b(S[0]) * 1000 + b(S[1]) * 100 + b(S[2]) * 10 + b(C) }" `shouldReturn` "1101"
     it "ポインタへのポインタの型" $
       compileSourceAndRun "fn f(p: &&i64) -> i64 { **p }\nfn main() -> i64 { let x = 5; let p = &x; let pp: &&i64 = &p; let r: &&&i64 = &pp; if f(pp) == 5 && ***r == 5 { f(&p) } else { 0 } }" `shouldReturn` "5"
+
+  describe "整数リテラルの範囲（意味論エラー）" $ do
+    let check body = fmap (const ()) (tokenize body >>= parse >>= compileMain)
+        inMain body = check ("fn main() {\n" ++ body ++ "\n}")
+        outOf ty v = Left ("literal out of range for " ++ ty ++ ": " ++ v)
+        ranges =
+          [ ("i32", "-2147483648", "2147483647", "-2147483649", "2147483648"),
+            ("i64", "-9223372036854775808", "9223372036854775807", "-9223372036854775809", "9223372036854775808"),
+            ("u8", "0", "255", "", "256"),
+            ("u32", "0", "4294967295", "", "4294967296"),
+            ("u64", "0", "18446744073709551615", "", "18446744073709551616"),
+            ("usize", "0", "18446744073709551615", "", "18446744073709551616")
+          ]
+    it "各整数型の最小値・最大値は書け、その外側はエラー" $
+      mapM_
+        ( \(ty, lo, hi, below, above) -> do
+            let annotated v = inMain ("let x: " ++ ty ++ " = " ++ v ++ ";")
+                suffixed v = inMain (v ++ ty ++ ";")
+            mapM_ (\v -> (annotated v, suffixed v) `shouldBe` (Right (), Right ())) [lo, hi]
+            mapM_ (\v -> (annotated v, suffixed v) `shouldBe` (outOf ty v, outOf ty v)) [v | v <- [below, above], v /= ""]
+        )
+        ranges
+    it "- は値に含めて検査する" $ do
+      inMain "let x: i32 = -(2147483648);" `shouldBe` Right ()
+      inMain "let x: i32 = 0 - 2147483648;" `shouldBe` outOf "i32" "2147483648"
+      inMain "let x: u32 = -1;" `shouldBe` Left "cannot apply unary minus to unsigned type u32"
+      inMain "let x: i32 = -1i64;" `shouldBe` Left "type mismatch: expected i32, found i64"
+    it "型の決まらないリテラルは i64" $ do
+      inMain "let x = 5000000000;" `shouldBe` Right ()
+      inMain "let x = 9223372036854775808;" `shouldBe` outOf "i64" "9223372036854775808"
+      inMain "let x = 4294967295 as i32;" `shouldBe` Right ()
+      inMain "let x = 100000000000000000000000000000000000000000;" `shouldBe` outOf "i64" "100000000000000000000000000000000000000000"
+    it "式の中のいろいろな位置" $ do
+      inMain "let x = -1i32; x & 4294967295 == x;" `shouldBe` outOf "i32" "4294967295"
+      inMain "5000000000u32 == 705032704;" `shouldBe` outOf "u32" "5000000000"
+      inMain "let a: [i32; 2] = [1, 2147483648];" `shouldBe` outOf "i32" "2147483648"
+      inMain "for i in 0..2147483648i32 {}" `shouldBe` outOf "i32" "2147483648"
+      inMain "1 << 18446744073709551616;" `shouldBe` outOf "i64" "18446744073709551616"
+      check "fn f(x: u32) {}\nfn main() { f(4294967296); }" `shouldBe` outOf "u32" "4294967296"
+      check "fn main() -> i32 { 2147483648 }" `shouldBe` outOf "i32" "2147483648"
+      check "const C: i32 = 2147483648;\nfn main() {}" `shouldBe` outOf "i32" "2147483648"
+      check "static S: [u32; 2] = [1, 4294967296];\nfn main() {}" `shouldBe` outOf "u32" "4294967296"
+    it "添字・配列の長さ・部分スライスの端" $ do
+      inMain "let a = [1]; a[18446744073709551616];" `shouldBe` outOf "usize" "18446744073709551616"
+      inMain "let a = [1]; a[18446744073709551615];" `shouldBe` Left "index out of bounds: the length is 1 but the index is 18446744073709551615"
+      inMain "let a = [0; 18446744073709551617];" `shouldBe` outOf "usize" "18446744073709551617"
+      inMain "let a = [1]; &a[0..18446744073709551616];" `shouldBe` outOf "usize" "18446744073709551616"
+    it "計算結果のあふれは検査しない" $
+      check "const C: i32 = 2147483647 + 1;\nfn main() -> i32 { C + 2147483647 }" `shouldBe` Right ()
+
+  describe "compile + codegen + gcc（整数リテラルの範囲の結合テスト）" $ do
+    it "sample/samp067-0.sl" $
+      compileSourceAndRun "fn main() -> i64 {\n    let a = -2147483648i32;\n    let b: i32 = 2147483647;\n    let c: u32 = 4294967295;\n    let d = -9223372036854775808;\n    let e = 9223372036854775807;\n    let f: u64 = 18446744073709551615;\n    let n = 0;\n    if a + b == -1 { n = n + 1; }\n    if c + 1 == 0 { n = n + 10; }\n    if d + e == -1 { n = n + 100; }\n    if f as i64 == -1 { n = n + 1000; }\n    n + a as i64 + c as i64\n}\n" `shouldReturn` "2147484758"
+    it "負のマスクとの比較" $
+      compileSourceAndRun "fn main() -> bool { let x = -1i32; x & -1 == x && x & -2147483648 == -2147483648 }" `shouldReturn` "true"
+    it "キャストで意図して切り詰める" $
+      compileSourceAndRun "fn main() -> i32 { 5000000000i64 as i32 }" `shouldReturn` "705032704"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String

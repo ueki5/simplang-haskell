@@ -1797,13 +1797,13 @@ compileExprTyped ctx (TSlice elemTy) e
 compileExprTyped _ expected (Lit n)
   | isIntType expected = do
       lift (checkLiteralRange expected n)
-      pure [Push n]
+      pure [Push (fromInteger n)]
   | otherwise = failC ("type mismatch: expected " ++ typeName expected ++ ", found integer literal")
 -- [let ]xxx = 1234i64; / 1234usize; など（サフィックスで型が確定済み。Varと同様、expectedと食い違えばエラー）
 compileExprTyped _ expected (LitTyped n ty)
   | expected == ty = do
       lift (checkLiteralRange ty n)
-      pure [Push n]
+      pure [Push (fromInteger n)]
   | otherwise = failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
 -- [let ]xxx = true; / false;（bool以外のコンテキストでは不可）
 compileExprTyped _ TBool (BoolLit b) = pure [Push (if b then 1 else 0)]
@@ -1856,7 +1856,11 @@ compileExprTyped ctx expected (Neg e) =
     -- 符号なし整数の符号反転は意味を持たないため不可（Rustと同じ。`0u32 - x` のように明示的に書く）
     Just (Unsigned, _) -> failC ("cannot apply unary minus to unsigned type " ++ typeName expected)
     Just (Signed, w) -> do
-      ei <- compileExprTyped ctx expected e
+      -- 最小値 -2147483648 などを書けるように、リテラルは符号を含めた値で検査する
+      ei <- case e of
+        Lit n -> [Push (fromInteger n)] <$ lift (checkLiteralRange expected (negate n))
+        LitTyped n ty | ty == expected -> [Push (fromInteger n)] <$ lift (checkLiteralRange expected (negate n))
+        _ -> compileExprTyped ctx expected e
       pure (ei ++ [INeg w])
 -- [let ]xxx = expr && expr; / ||（短絡評価。if a { b } else { false }・if a { true } else { b } と同じ命令列にする）
 compileExprTyped ctx TBool (And l r) = compileIf ctx (compileBlock ctx TBool) [(l, ([], r))] (Just ([], BoolLit False))
@@ -2049,10 +2053,16 @@ utf8Bytes = concatMap (encode . fromEnum)
     -- 継続バイト（下位6bit）
     cont c = 0x80 + c `mod` 64
 
--- 整数リテラルの範囲の検査（u8 のみ。範囲が狭く誤りやすいため。他の整数型は検査しない）
-checkLiteralRange :: Type -> Int -> Either String ()
+-- 整数リテラルの範囲の検査。範囲外の値をそのまま積むと正規形にならず、比較などの結果が誤る（docs/step067.md）。
+-- 検査を通った値は、fromInteger で Int のビットパターンにできる（u64 の最大値は -1 になる）
+checkLiteralRange :: Type -> Integer -> Either String ()
 checkLiteralRange ty n = case intRepr ty of
-  Just (Unsigned, W8) | n < 0 || n > 255 -> Left ("literal out of range for u8: " ++ show n)
+  Just (sg, w) | n < lo || n > hi -> Left ("literal out of range for " ++ typeName ty ++ ": " ++ show n)
+    where
+      bits = 8 * widthBytes w
+      (lo, hi) = case sg of
+        Signed -> (negate (2 ^ (bits - 1)), 2 ^ (bits - 1) - 1)
+        Unsigned -> (0, 2 ^ bits - 1)
   _ -> Right ()
 
 -- 整数型（usize を含む）かどうか
@@ -2103,8 +2113,8 @@ compileShift ctx expected l r opInstrs =
         Just n | not (validShiftAmount w n) -> failC ("shift amount out of range for " ++ typeName expected ++ ": " ++ show n)
         _ -> pure (li ++ ri ++ opInstrs sg w)
   where
-    literalAmount (Lit n) = Just n
-    literalAmount (LitTyped n _) = Just n
+    literalAmount (Lit n) = Just (fromInteger n)
+    literalAmount (LitTyped n _) = Just (fromInteger n)
     literalAmount (Neg e) = negate <$> literalAmount e
     literalAmount _ = Nothing
 
@@ -2471,8 +2481,8 @@ indexAddr ctx hint base idx = do
 
 -- 整数リテラルの添字・範囲の端の値（コンパイル時の範囲検査用）
 literalIndex :: Expr -> Maybe Int
-literalIndex (Lit n) = Just n
-literalIndex (LitTyped n TUsize) = Just n
+literalIndex (Lit n) = Just (fromInteger n)
+literalIndex (LitTyped n TUsize) = Just (fromInteger n)
 literalIndex _ = Nothing
 
 -- 部分スライスの範囲のうち、リテラルの端だけで不正と分かるものをエラーにする（docs/step061.md 1.3）。

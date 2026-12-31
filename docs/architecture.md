@@ -221,7 +221,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - シフトは `IShl w`・`ISar w`（符号あり）・`IShr w`（符号なし）で、w は左辺の幅（u8 の `W8` もそのまま渡す）。`IShl` の後だけ `arithFixup` で揃える。範囲外の量は、codegen では x86 の `%cl` の扱いにまかせて幅で割った余りになり（u8 は先に `andl $7, %ecx`）、VM では定数式のために `shift amount out of range` のエラーになる。リテラルの量は `compileShift` が検査する
 - 除算は符号なしなら `IDivU`、大小比較は符号なしなら `ICmpLtU` 等（`cmpInstr`）
 - キャスト（`castInstrs`）：u8 への変換は `IZext8`、32bit への変換はキャスト先の符号で正規化（`ISext32` / `IZext32`）、32→64bit の拡大はキャスト元の符号で拡張、u8 から 64bit と 64bit 同士は命令なし
-- u8 の整数リテラルはコンパイル時に範囲（0〜255）を検査する（`checkLiteralRange`）。他の整数型は検査しない
+- 整数リテラルは、型が決まったところで範囲を検査する（`checkLiteralRange`）。`Neg` の直下のリテラルは符号を含めた値で検査する。トークンと AST では値を `Integer` で持ち（2^64 以上の値も検査できるように）、検査を通った値を `Push` の `Int` のビットパターンにする（u64 の最大値は -1）
 - bool と () は 32bit スロットに格納する（() は常に 0）。u8 は 1 バイト（配列の要素も詰めて置く）。ポインタは指す先によらず 8 バイト（`storageWidth`）
 
 ### 5.9 const/static と定数式の評価
