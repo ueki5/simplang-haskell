@@ -1993,8 +1993,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       tokenize "import \"lib/util.sl\";" `shouldBe` Right [TImport, TString "lib/util.sl", TSemicolon]
     it "閉じられていない文字列リテラルはエラー" $
       tokenize "import \"lib/util.sl;" `shouldBe` Left "unterminated string literal"
-    it "文字列リテラルの途中の改行はエラー" $
-      tokenize "import \"lib\n\";" `shouldBe` Left "unterminated string literal"
+    it "文字列リテラルの途中の改行は文字列に入る（step070）" $
+      tokenize "import \"lib\n\";" `shouldBe` Right [TImport, TString "lib\n", TSemicolon]
     it "importの列とfn定義の列をパースする" $
       parseProgram "import \"a.sl\";\nimport \"lib/b.sl\";\nfn main() {}"
         `shouldBe` Right (Program ["a.sl", "lib/b.sl"] [] [FnDecl Private "main" [] TUnit ([], UnitLit)] [] [])
@@ -3547,6 +3547,13 @@ main = (setUtf8Encoding >>) . hspec $ do
         \dir -> do
           build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
           readProcess (dir </> "prog") [] "" `shouldReturn` "7\n"
+    it "CRLFはLFにそろえる（文字列リテラルの改行・行の継続。step070）" $
+      -- 文字列は "a\n b" + "cd" で、エスケープの \r\n は置き換えない
+      withByteSources [("main.sl", utf8 "fn main() -> &str {\r\n\"a\r\n bc\\\r\n  \r\n  d\\r\\n\"\r\n}\r\n")] $
+        \dir -> do
+          build (BuildOpts [dir </> "main.sl"] (dir </> "main.s") AsmOnly Nothing) `shouldReturn` Right ()
+          asm <- readFile (dir </> "main.s")
+          asm `shouldContain` ".byte 97, 10, 32, 98, 99, 100, 13, 10, 0"
     it "先頭以外のBOMはエラー" $
       withByteSources [("main.sl", utf8 "fn main() -> i64 {\xFEFF 7 }")] $
         \dir -> do
@@ -3737,6 +3744,43 @@ main = (setUtf8Encoding >>) . hspec $ do
       paramTy "&&str" `shouldBe` Right [TPtr TStr]
       paramTy "[&str; 2]" `shouldBe` Right [TArray TStr (Lit 2)]
       paramTy "&[&str]" `shouldBe` Right [TSlice TStr]
+
+  describe "改行を含む文字列リテラル（tokenize）" $ do
+    it "改行・空行・字下げはそのまま文字列に入る" $
+      tokenize "\"a\n  b\n\nc\n\" 1" `shouldBe` Right [TString "a\n  b\n\nc\n", TInt 1]
+    it "行末の\\は改行と続く空白を読み飛ばす" $
+      tokenize "\"a \\\n   \t b\"" `shouldBe` Right [TString "a b"]
+    it "行末の\\の後の空行も読み飛ばす" $
+      tokenize "\"a\\\n\n\n  b\"" `shouldBe` Right [TString "ab"]
+    it "読み飛ばしはエスケープと閉じる\"で止まる" $ do
+      tokenize "\"a\\\n  \\n  b\"" `shouldBe` Right [TString "a\n  b"]
+      tokenize "\"a\\\n  \"" `shouldBe` Right [TString "a"]
+      tokenize "\"a\\\n  \\\n  b\"" `shouldBe` Right [TString "ab"]
+    it "改ページ・垂直タブ・全角空白は読み飛ばさない" $
+      map (\c -> tokenize ("\"a\\\n" ++ [c] ++ " b\"")) "\f\v\x3000"
+        `shouldBe` [Right [TString ('a' : c : " b")] | c <- "\f\v\x3000"]
+    it "\\\\の後の改行は行の継続にならない" $
+      tokenize "\"a\\\\\n b\"" `shouldBe` Right [TString "a\\\n b"]
+    it "\\と改行の間に空白があるとエラー" $
+      tokenize "\"a\\ \n b\"" `shouldBe` Left "unknown escape sequence: \\ "
+    it "LFを伴わないCRはエラー" $
+      tokenize "\"a\rb\"" `shouldBe` Left "bare CR not allowed in string literal"
+    it "閉じないままファイルが終わるとエラー" $
+      map tokenize ["\"a\nb\n", "\"a\\\n", "\"a\\\n  "]
+        `shouldBe` replicate 3 (Left "unterminated string literal")
+    it "バイトリテラルには改行を書けない" $
+      tokenize "b'\n'" `shouldBe` Left "invalid byte literal"
+
+  describe "compile + codegen + gcc（改行を含む文字列リテラルの結合テスト）" $ do
+    let runAll = buildAndRun (\binPath -> readProcess binPath [] "")
+    it "sample/samp070-0.sl" $
+      (readFile "sample/samp070-0.sl" >>= runAll) `shouldReturn` "one two\n"
+    it "改行を含む文字列を表示する" $
+      runAll "fn main() -> &str { \"a\n  b\n\nc\" }" `shouldReturn` "a\n  b\n\nc\n"
+    it "len()は改行を1バイトと数え、読み飛ばした空白を数えない" $
+      runAll "fn main() -> usize { \"あ\n b\".len() * 10 + \"a\\\n   b\".len() }" `shouldReturn` "62\n"
+    it "staticの初期値" $
+      runAll "static S: &str = \"x\ny\";\nfn main() -> &str { S }" `shouldReturn` "x\ny\n"
 
   describe "文字列リテラル・&str（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain

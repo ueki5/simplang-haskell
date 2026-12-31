@@ -52,7 +52,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 
 ## 2. 字句
 
-- ソースファイルの文字コードは **UTF-8**（実行環境のロケールによらない）。UTF-8 として正しくないバイト列を含むとエラー（`invalid UTF-8 in source file`）。ファイル先頭の BOM は読み飛ばす
+- ソースファイルの文字コードは **UTF-8**（実行環境のロケールによらない）。UTF-8 として正しくないバイト列を含むとエラー（`invalid UTF-8 in source file`）。ファイル先頭の BOM は読み飛ばす。改行の CRLF は LF にそろえて読み込む
 - 文字列リテラルの外に書けるのは ASCII の文字だけ。ASCII 以外の文字（日本語の識別子、全角空白など）はエラー（`unexpected character: あ (U+3042)`）
 - 空白は ASCII の空白（スペース・タブ・改行・復帰・改ページ・垂直タブ）
 
@@ -62,7 +62,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 | 識別子 | ASCII の英字で始まり、ASCII の英数字と `_` が続く |
 | 整数リテラル | 10進 `42`、16進 `0xff`（数字は大文字でもよい）、2進 `0b1010`、8進 `0o17`。先頭が `0` だけの `010` は10進の 10。桁を `_` で区切れる（`1_000`・`0x_ff`・`1_`。先頭には書けない）。型サフィックスを空白を挟まずに付けられる（`42i32` `42i64` `42u8` `42u32` `42u64` `42usize`・`0xffu8`・`1_000_i32`）。型と範囲の規則は書き方によらない（→ 4.6）。誤りは `invalid digit in binary literal: 2`・`invalid suffix for integer literal: abc`・`no digits in integer literal: 0x` |
 | バイトリテラル | `b'a'`。型は `u8` で、値は文字のコード（`b'a'` は `97u8` と同じ）。ASCII の文字1つか、エスケープ `\n` `\r` `\t` `\\` `\'` `\"` `\0` `\xHH`（`\x00`〜`\xFF`）を書く |
-| 文字列リテラル | `"..."`。式としての型は `&str`（→ 6.2）。import のパスと extern の ABI の指定にも使う。改行は含められない。ASCII 以外の文字も書ける。エスケープは `\n` `\r` `\t` `\\` `\'` `\"` `\0` `\x00`〜`\x7F`（`\x80` 以上は `out of range hex escape`）、`\u{3042}`（1〜6桁の16進の Unicode のコードポイント。サロゲートと U+10FFFF を超える値は `invalid unicode escape`） |
+| 文字列リテラル | `"..."`。式としての型は `&str`（→ 6.2）。import のパスと extern の ABI の指定にも使う。ASCII 以外の文字も書ける。改行はそのまま LF 1つとして入り、次の行の字下げも入る。行末に `\` を書くと、改行と続く空白（スペース・タブ・改行・復帰）を読み飛ばす。LF を伴わない CR はエラー（`bare CR not allowed in string literal`）。エスケープは `\n` `\r` `\t` `\\` `\'` `\"` `\0` `\x00`〜`\x7F`（`\x80` 以上は `out of range hex escape`）、`\u{3042}`（1〜6桁の16進の Unicode のコードポイント。サロゲートと U+10FFFF を超える値は `invalid unicode escape`） |
 | 記号 | `+ - * / ! & = == != < <= > >= -> ( ) { } [ ] , : ; . .. ..=` |
 
 ## 3. 型
