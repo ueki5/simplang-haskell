@@ -52,7 +52,7 @@ data GlobalKind = GConst | GStatic
 data Visibility = Private | Public                                      -- pub の有無
 
 -- 型
-data Width      = W8 | W32 | W64            -- 整数のビット幅 = codegen のレジスタ幅（W8 は u8 の格納幅としてだけ使い、演算は 32bit）
+data Width      = W8 | W32 | W64            -- 整数のビット幅 = codegen のレジスタ幅（W8 は u8 の格納幅とシフト量の切り詰めにだけ使い、演算は 32bit）
 data Signedness = Signed | Unsigned
 data TypeOf n = TyInt Signedness Width      -- i32 / i64 / u8 / u32 / u64
           | TUsize | TBool | TUnit
@@ -215,6 +215,8 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 操作スタック上の値は常に 64bit で、不変条件は「**i32 は符号拡張済み、u8・u32 はゼロ拡張済み、i64/u64/usize はそのまま**」
 - 加減乗は符号によらず下位ビットが同じなので命令を共用し、u32 は直後に `IZext32`、u8 は `IZext8` を付ける（`arithFixup`）。u8 の算術命令は 32bit で行う（`opWidth` が `W8` を `W32` にする。コード生成に 8bit の算術命令は無い）。u8 の除算は `IDivU W32` で、結果は 0〜255 に収まる。`Load W8`/`LoadInd W8` はゼロ拡張して読む（`movzbq`）ので、u8 の読み出し後の正規化は要らない。`Load W32`/`LoadInd W32` は符号拡張するので、u32 の読み出し後にも `IZext32` を付ける（`loadFixup`）
 - C の関数（`fsExtern`）の戻り値は型の幅より上のビットが不定なので、`ICall` の直後に正規化する（`externRetFixup`：i32 は `ISext32`、u32 は `IZext32`、u8・bool は `IZext8`、`()` は `IPop`・`Push 0`）。simplang の fn は正規形を返すので不要
+- ビット演算 `IAnd`・`IOr`・`IXor` は、正規形どうしなら結果も正規形なので、幅を持たず 64bit で行い、揃え直さない。整数の `!` は全ビットが 1 の値（i32・64bit は -1、u32 は 0xFFFFFFFF、u8 は 255）との `IXor`
+- シフトは `IShl w`・`ISar w`（符号あり）・`IShr w`（符号なし）で、w は左辺の幅（u8 の `W8` もそのまま渡す）。`IShl` の後だけ `arithFixup` で揃える。範囲外の量は、codegen では x86 の `%cl` の扱いにまかせて幅で割った余りになり（u8 は先に `andl $7, %ecx`）、VM では定数式のために `shift amount out of range` のエラーになる。リテラルの量は `compileShift` が検査する
 - 除算は符号なしなら `IDivU`、大小比較は符号なしなら `ICmpLtU` 等（`cmpInstr`）
 - キャスト（`castInstrs`）：u8 への変換は `IZext8`、32bit への変換はキャスト先の符号で正規化（`ISext32` / `IZext32`）、32→64bit の拡大はキャスト元の符号で拡張、u8 から 64bit と 64bit 同士は命令なし
 - u8 の整数リテラルはコンパイル時に範囲（0〜255）を検査する（`checkLiteralRange`）。他の整数型は検査しない

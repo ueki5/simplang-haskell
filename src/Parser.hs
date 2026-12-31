@@ -49,7 +49,12 @@ data Token
   | TMinus
   | TStar
   | TSlash
-  | TAmp
+  | -- 前置ならアドレス、二項ならビットの AND
+    TAmp
+  | TPipe
+  | TCaret
+  | TShl
+  | TShr
   | TLParen
   | TRParen
   | TLBrace
@@ -74,6 +79,12 @@ data Expr
   | Sub Expr Expr
   | Mul Expr Expr
   | Div Expr Expr
+  | -- ビット演算とシフト（整数専用。シフト量は左辺と違う整数型でもよい。docs/step065.md）
+    BitAnd Expr Expr
+  | BitOr Expr Expr
+  | BitXor Expr Expr
+  | Shl Expr Expr
+  | Shr Expr Expr
   | Neg Expr
   | Eq Expr Expr
   | Neq Expr Expr
@@ -81,7 +92,8 @@ data Expr
   | Le Expr Expr
   | Gt Expr Expr
   | Ge Expr Expr
-  | Not Expr
+  | -- bool の論理否定・整数の全ビットの反転（型で区別する）
+    Not Expr
   | -- `expr as i64` / `expr as usize` など（キャスト先は整数型のみ）
     Cast Expr Type
   | Call String [Expr]
@@ -189,7 +201,7 @@ data Program = Program
   }
   deriving (Show, Eq)
 
--- 整数演算・変数のビット幅（codegenのレジスタ幅）。W8 は u8 の格納幅としてだけ使い、
+-- 整数演算・変数のビット幅（codegenのレジスタ幅）。W8 は u8 の格納幅とシフト量の切り詰めにだけ使い、
 -- u8 の演算は32bitで行う（compile 側の opWidth）
 data Width = W8 | W32 | W64 deriving (Show, Eq)
 
@@ -229,6 +241,8 @@ tokenize :: String -> Either String [Token]
 tokenize [] = Right []
 tokenize ('=' : '=' : cs) = (TEq :) <$> tokenize cs
 tokenize ('!' : '=' : cs) = (TNeq :) <$> tokenize cs
+tokenize ('<' : '<' : cs) = (TShl :) <$> tokenize cs
+tokenize ('>' : '>' : cs) = (TShr :) <$> tokenize cs
 tokenize ('<' : '=' : cs) = (TLe :) <$> tokenize cs
 tokenize ('>' : '=' : cs) = (TGe :) <$> tokenize cs
 tokenize ('-' : '>' : cs) = (TArrow :) <$> tokenize cs
@@ -275,6 +289,8 @@ tokenize (c : cs)
   | c == '*' = (TStar :) <$> tokenize cs
   | c == '/' = (TSlash :) <$> tokenize cs
   | c == '&' = (TAmp :) <$> tokenize cs
+  | c == '|' = (TPipe :) <$> tokenize cs
+  | c == '^' = (TCaret :) <$> tokenize cs
   | c == '(' = (TLParen :) <$> tokenize cs
   | c == ')' = (TRParen :) <$> tokenize cs
   | c == '{' = (TLBrace :) <$> tokenize cs
@@ -414,7 +430,11 @@ matchIntSuffix s
 --              ※ 配列の要素型に配列は不可（配列へのポインタ '&' '[' ... は可）
 -- expr       ::= equality
 -- equality   ::= comparison (('==' | '!=') comparison)*
--- comparison ::= additive (('<' | '<=' | '>' | '>=') additive)*
+-- comparison ::= bitor (('<' | '<=' | '>' | '>=') bitor)*
+-- bitor      ::= bitxor ('|' bitxor)*
+-- bitxor     ::= bitand ('^' bitand)*
+-- bitand     ::= shift ('&' shift)*
+-- shift      ::= additive (('<<' | '>>') additive)*
 -- additive   ::= multiplicative (('+' | '-') multiplicative)*
 -- multiplicative       ::= cast (('*' | '/') cast)*
 -- cast       ::= factor ('as' type)*（type は整数型（'i32' | 'i64' | 'u32' | 'u64' | 'usize'）のみ）
@@ -920,27 +940,63 @@ parseEqualityRest sl left (TNeq : rest) = do
   parseEqualityRest sl (Neq left right) rest'
 parseEqualityRest _ left rest = Right (left, rest)
 
--- 大小比較の抽出（等価より高い優先順位、加減算より低い優先順位）
+-- 大小比較の抽出（等価より高い優先順位、ビット演算より低い優先順位）
 parseComparison :: StructLits -> [Token] -> ParseResult Expr
 parseComparison sl tokens = do
-  (left, rest) <- parseAdditive sl tokens
+  (left, rest) <- parseBitOr sl tokens
   parseComparisonRest sl left rest
 
--- comparison ::= additive (('<' | '<=' | '>' | '>=') additive)*
+-- comparison ::= bitor (('<' | '<=' | '>' | '>=') bitor)*
 parseComparisonRest :: StructLits -> Expr -> [Token] -> ParseResult Expr
 parseComparisonRest sl left (TLt : rest) = do
-  (right, rest') <- parseAdditive sl rest
+  (right, rest') <- parseBitOr sl rest
   parseComparisonRest sl (Lt left right) rest'
 parseComparisonRest sl left (TLe : rest) = do
-  (right, rest') <- parseAdditive sl rest
+  (right, rest') <- parseBitOr sl rest
   parseComparisonRest sl (Le left right) rest'
 parseComparisonRest sl left (TGt : rest) = do
-  (right, rest') <- parseAdditive sl rest
+  (right, rest') <- parseBitOr sl rest
   parseComparisonRest sl (Gt left right) rest'
 parseComparisonRest sl left (TGe : rest) = do
-  (right, rest') <- parseAdditive sl rest
+  (right, rest') <- parseBitOr sl rest
   parseComparisonRest sl (Ge left right) rest'
 parseComparisonRest _ left rest = Right (left, rest)
+
+-- ビット演算・シフトの抽出（Rust と同じく、強い順に シフト・AND・XOR・OR。大小比較より高く、加減算より低い優先順位）
+-- bitor ::= bitxor ('|' bitxor)*
+parseBitOr :: StructLits -> [Token] -> ParseResult Expr
+parseBitOr sl tokens = parseBitXor sl tokens >>= uncurry go
+  where
+    go _ (TPipe : TPipe : _) = Left logicalOperatorError
+    go left (TPipe : rest) = parseBitXor sl rest >>= \(right, rest') -> go (BitOr left right) rest'
+    go left rest = Right (left, rest)
+
+-- bitxor ::= bitand ('^' bitand)*
+parseBitXor :: StructLits -> [Token] -> ParseResult Expr
+parseBitXor sl tokens = parseBitAnd sl tokens >>= uncurry go
+  where
+    go left (TCaret : rest) = parseBitAnd sl rest >>= \(right, rest') -> go (BitXor left right) rest'
+    go left rest = Right (left, rest)
+
+-- bitand ::= shift ('&' shift)*
+-- `a && b` を `a & (&b)` と読むと分かりにくい型エラーになるので、専用のエラーにする（`a & &b` が正しい式になることは無い）
+parseBitAnd :: StructLits -> [Token] -> ParseResult Expr
+parseBitAnd sl tokens = parseShift sl tokens >>= uncurry go
+  where
+    go _ (TAmp : TAmp : _) = Left logicalOperatorError
+    go left (TAmp : rest) = parseShift sl rest >>= \(right, rest') -> go (BitAnd left right) rest'
+    go left rest = Right (left, rest)
+
+logicalOperatorError :: String
+logicalOperatorError = "operators && and || are not supported (use an if expression)"
+
+-- shift ::= additive (('<<' | '>>') additive)*
+parseShift :: StructLits -> [Token] -> ParseResult Expr
+parseShift sl tokens = parseAdditive sl tokens >>= uncurry go
+  where
+    go left (TShl : rest) = parseAdditive sl rest >>= \(right, rest') -> go (Shl left right) rest'
+    go left (TShr : rest) = parseAdditive sl rest >>= \(right, rest') -> go (Shr left right) rest'
+    go left rest = Right (left, rest)
 
 -- 加算・減算の抽出
 parseAdditive :: StructLits -> [Token] -> ParseResult Expr

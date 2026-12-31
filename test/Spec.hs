@@ -694,10 +694,10 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "boolに対する算術演算はエラー" $
       compileSource "fn main() -> bool {\ntrue + 1\n}"
         `shouldBe` Left "type mismatch: expected bool, found arithmetic expression"
-    it "整数変数への否定演算子の適用はエラー" $
+    it "整数変数への否定演算子は全ビットの反転" $
       compileSource "fn main() {\nlet x: i32 = 1;\n!x;\n}"
-        `shouldBe` Left "type mismatch: expected bool, found i32"
-    it "整数リテラルへの否定演算子の適用はエラー" $
+        `shouldBe` Right ([], TUnit, [Push 1, Store W32 (-4), Load W32 (-4), Push (-1), IXor, IPop, Push 0, Label ".Lfn_end0"])
+    it "整数リテラルの反転は bool にならない" $
       compileSource "fn main() -> bool {\n!5\n}"
         `shouldBe` Left "type mismatch: expected bool, found integer literal"
     it "比較結果をintコンテキストで使うとエラー" $
@@ -5551,6 +5551,127 @@ main = (setUtf8Encoding >>) . hspec $ do
       runMain "let r = 1 + 2 * { for x in &a { n = n + 10 * { if *x == 1 { continue; } if *x == 3 { break; } *x }; } sum(&a) + n };\nr" `shouldReturn` "287"
     it "10万回繰り返してもスタックがずれない" $
       runMain "for i in 0..100000 { for x in &a { n = n + sum(&a[2..]) - *x; } } n" `shouldReturn` "300000"
+
+  describe "ビット演算・シフト（tokenize・parse）" $ do
+    let parseExprOf src = splitMain <$> (tokenize ("fn main() {\n" ++ src ++ "\n}") >>= parse)
+        isTail src e = parseExprOf src `shouldBe` Right ([], [], e)
+        a = Var "a"
+        b = Var "b"
+        c = Var "c"
+        d = Var "d"
+    it "<< >> は < > <= >= より先に読む" $
+      tokenize "a<<b>>c<=d>=a|b^c&d" `shouldBe` Right [TIdent "a", TShl, TIdent "b", TShr, TIdent "c", TLe, TIdent "d", TGe, TIdent "a", TPipe, TIdent "b", TCaret, TIdent "c", TAmp, TIdent "d"]
+    it "優先順位は強い順に + << & ^ | 比較" $ do
+      "a | b ^ c & d << a + b" `isTail` BitOr a (BitXor b (BitAnd c (Shl d (Add a b))))
+      "a + b >> c & d ^ a | b" `isTail` BitOr (BitXor (BitAnd (Shr (Add a b) c) d) a) b
+      "a & b == c" `isTail` Eq (BitAnd a b) c
+      "a < b | c" `isTail` Lt a (BitOr b c)
+      "a as u32 << b" `isTail` Shl (Cast a (TyInt Unsigned W32)) b
+    it "左結合" $ do
+      "a << b >> c" `isTail` Shr (Shl a b) c
+      "a & b & c" `isTail` BitAnd (BitAnd a b) c
+    it "前置の & * ! と組み合わせる" $ do
+      "a & *b" `isTail` BitAnd a (Deref b)
+      "!a & b" `isTail` BitAnd (Not a) b
+      "*a & b" `isTail` BitAnd (Deref a) b
+    it "&& と || は専用のエラー" $ do
+      let unsupported = Left "operators && and || are not supported (use an if expression)"
+      parseExprOf "a && b" `shouldBe` unsupported
+      parseExprOf "a == 1 || b == 2" `shouldBe` unsupported
+      parseExprOf "if a == 1 && b == 2 {}" `shouldBe` unsupported
+    it "右辺が無ければエラー" $
+      parseExprOf "a |" `shouldSatisfy` isLeft
+
+  describe "ビット演算・シフト（compile・VM・codegen）" $ do
+    let mainInstrs src = (\(_, _, instrs) -> init instrs) <$> (tokenize src >>= parse >>= compileMain)
+    it "& | ^ は揃え直さず、<< だけ揃え直す" $ do
+      mainInstrs "fn main() -> u32 { 6 & 3 }" `shouldBe` Right [Push 6, Push 3, IAnd]
+      mainInstrs "fn main() -> u32 { 1 << 3u8 }" `shouldBe` Right [Push 1, Push 3, IShl W32, IZext32]
+      mainInstrs "fn main() -> u8 { 1 << 3 }" `shouldBe` Right [Push 1, Push 3, IShl W8, IZext8]
+      mainInstrs "fn main() -> i32 { 8 >> 1 }" `shouldBe` Right [Push 8, Push 1, ISar W32]
+      mainInstrs "fn main() -> usize { 8 >> 1 }" `shouldBe` Right [Push 8, Push 1, IShr W64]
+    it "整数の ! は全ビットが1の値とのXOR" $ do
+      mainInstrs "fn main() -> i64 { !5 }" `shouldBe` Right [Push 5, Push (-1), IXor]
+      mainInstrs "fn main() -> u32 { !5 }" `shouldBe` Right [Push 5, Push 4294967295, IXor]
+      mainInstrs "fn main() -> u8 { !5 }" `shouldBe` Right [Push 5, Push 255, IXor]
+    it "VM" $ do
+      run [Push 6, Push 3, IOr] `shouldBe` Right 7
+      run [Push (-8), Push 1, ISar W64] `shouldBe` Right (-4)
+      run [Push (-1), Push 63, IShr W64] `shouldBe` Right 1
+      run [Push 1, Push 31, IShl W32] `shouldBe` Right (-2147483648)
+      run [Push 1, Push 32, IShl W32] `shouldBe` Left "shift amount out of range"
+      run [Push 1, Push (-1), IShr W64] `shouldBe` Left "shift amount out of range"
+    it "u8 のシフト量は3ビットに切り詰める" $ do
+      codegenMain [] (TyInt Unsigned W8) [Push 200, Push 1, IShr W8] `shouldContain` "andl  $7, %ecx"
+      codegenMain [] (TyInt Unsigned W32) [Push 200, Push 1, IShr W32] `shouldNotContain` "andl  $7, %ecx"
+
+  describe "ビット演算・シフト（意味論エラー）" $ do
+    let inMain body = fmap (const ()) (tokenize ("fn main() {\nlet t = true;\nlet x = 1;\nlet p = &x;\nlet i = 1i32;\n" ++ body ++ "\n}") >>= parse >>= compileMain)
+        compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+    it "両辺は同じ整数型" $ do
+      inMain "i & x;" `shouldBe` Left "type mismatch: i32 and i64"
+      inMain "let y: i32 = x | 1;" `shouldBe` Left "type mismatch: expected i32, found i64"
+      inMain "p & p;" `shouldBe` Left "type mismatch: expected &i64, found arithmetic expression"
+      inMain "if x & 1 {}" `shouldBe` Left "type mismatch: expected bool, found arithmetic expression"
+    it "bool には使えない" $ do
+      inMain "t & false;" `shouldBe` Left "cannot apply & to a value of type bool"
+      inMain "if (x > 0) | t {}" `shouldBe` Left "cannot apply | to a value of type bool"
+      inMain "let u: bool = t ^ t;" `shouldBe` Left "cannot apply ^ to a value of type bool (use !=)"
+      inMain "t << 1;" `shouldBe` Left "type mismatch: expected bool, found arithmetic expression"
+    it "!" $ do
+      inMain "!p;" `shouldBe` Left "cannot apply ! to a value of type &i64"
+      inMain "if !x {}" `shouldBe` Left "type mismatch: expected bool, found i64"
+      inMain "let y: i64 = !t;" `shouldBe` Left "type mismatch: expected i64, found bool"
+      inMain "let y: () = !t;" `shouldBe` Left "type mismatch: expected (), found bool"
+    it "シフト量" $ do
+      inMain "x << t;" `shouldBe` Left "shift amount must be an integer, found bool"
+      inMain "i << 32;" `shouldBe` Left "shift amount out of range for i32: 32"
+      inMain "x >> 64u8;" `shouldBe` Left "shift amount out of range for i64: 64"
+      inMain "x << -1;" `shouldBe` Left "shift amount out of range for i64: -1"
+      inMain "1u8 << 8;" `shouldBe` Left "shift amount out of range for u8: 8"
+      inMain "x << 63; i << 31i64; 1u8 << 7;" `shouldBe` Right ()
+    it "定数式のシフト量" $ do
+      compileSource "const N: i64 = 64;\nconst M: i64 = 1 << N;\nfn main() {}" `shouldBe` Left "shift amount out of range in constant expression: M"
+      compileSource "const N: u8 = 32;\nstatic S: u32 = 1 >> N;\nfn main() {}" `shouldBe` Left "shift amount out of range in constant expression: S"
+      compileSource "const N: usize = 64;\nfn main() { let a = [0; 1 << N]; }" `shouldBe` Left "shift amount out of range in constant expression: array length"
+
+  describe "compile + codegen + gcc（ビット演算・シフトの結合テスト）" $ do
+    it "sample/samp065-0.sl" $
+      compileSourceAndRun "fn fnv1a(s: &[u8]) -> u32 {\n    let h = 2166136261u32;\n    for b in s { h = (h ^ *b as u32) * 16777619; }\n    h\n}\n\nfn popcount(x: u32) -> i64 {\n    let n = 0;\n    while x != 0 { n = n + (x & 1) as i64; x = x >> 1; }\n    n\n}\n\nfn main() -> i64 {\n    let s = [b'a', b'b', b'c'];\n    let h = fnv1a(&s);\n    (h >> 16) as i64 * 100 + popcount(h)\n}\n" `shouldReturn` "672715"
+    let runAs ty body = compileSourceAndRun ("fn id(n: i64) -> i64 { n }\nfn main() -> " ++ ty ++ " {\n" ++ body ++ "\n}")
+    it "& | ^ !" $ do
+      runAs "i64" "let a = -6; let b = 11; (a & b) * 10000 + (a | b) * 100 + (a ^ b)" `shouldReturn` "99485"
+      runAs "u32" "let a = 4026531840u32; a ^ 4294967295" `shouldReturn` "268435455"
+      runAs "u32" "let a = 4026531840u32; !a" `shouldReturn` "268435455"
+      runAs "u8" "let a = 200u8; !a | 1" `shouldReturn` "55"
+      runAs "i32" "let a = 5i32; !a" `shouldReturn` "-6"
+      runAs "u64" "let a = 0u64; !a" `shouldReturn` "18446744073709551615"
+    it "右シフトは符号ありなら算術、符号なしなら論理" $ do
+      runAs "i64" "let a = -9; a >> 1" `shouldReturn` "-5"
+      runAs "i32" "let a = -2147483648i32; a >> 31" `shouldReturn` "-1"
+      runAs "u32" "let a = 4294967288u32; a >> 1" `shouldReturn` "2147483644"
+      runAs "u64" "let a = 0u64 - 1; a >> 63" `shouldReturn` "1"
+      runAs "u8" "let a = 200u8; a >> 3" `shouldReturn` "25"
+    it "左シフトはあふれたビットを捨てる" $ do
+      runAs "i32" "let a = 3i32; a << 31" `shouldReturn` "-2147483648"
+      runAs "u32" "let a = 3u32; a << 31" `shouldReturn` "2147483648"
+      runAs "u8" "let a = 200u8; a << 1" `shouldReturn` "144"
+      runAs "i64" "let a = 3; a << 0" `shouldReturn` "3"
+    it "実行時の範囲外のシフト量は幅で割った余りにする" $ do
+      runAs "u8" "let a = 200u8; a << id(9)" `shouldReturn` "144"
+      runAs "u8" "let a = 200u8; a >> id(8)" `shouldReturn` "200"
+      runAs "i32" "let a = 1i32; a << id(33)" `shouldReturn` "2"
+      runAs "i64" "let a = 1; a << id(-1)" `shouldReturn` "-9223372036854775808"
+      runAs "i64" "let a = 1; let n = 64u8; a << n" `shouldReturn` "1"
+    it "結果をそのまま比較・除算・キャストに使える（正規形）" $ do
+      runAs "bool" "let a = 1i32; (a << 31) < 0" `shouldReturn` "true"
+      runAs "bool" "let a = 1u32; (a << 31) > 0" `shouldReturn` "true"
+      runAs "bool" "let a = 0u32; !a == 4294967295" `shouldReturn` "true"
+      runAs "i64" "let a = 255u8; (a << 4) as i64 + (!a) as i64 + (a / (a >> 7)) as i64" `shouldReturn` "495"
+    it "const・static・配列の長さ" $
+      compileSourceAndRun "const F: u32 = 1 << 4 | 1;\nconst G: u8 = !F as u8;\nstatic S: [i64; 1 << 2] = [6 & 3, 6 | 3, 6 ^ 3, -8 >> 1];\nfn main() -> i64 { F as i64 * 1000 + (G as i64) + S[0] + S[1] + S[2] + S[3] + S.len() as i64 }" `shouldReturn` "17252"
+    it "副作用のある両辺を左から順に1回ずつ評価する" $
+      compileSourceAndRun "static L: i64 = 0;\nfn e(x: i64) -> i64 { L = L * 10 + x; x }\nfn main() -> i64 { let r = e(1) << e(2) | e(3) & e(4); L * 10 + r }" `shouldReturn` "12344"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
