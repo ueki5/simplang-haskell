@@ -1118,6 +1118,8 @@ inferTyOf decls env expr = go expr
         ITIntLit -> Right t
         ITKnown ty | ty == TBool || isIntType ty -> Right t
         _ -> Left ("cannot apply ! to a value of type " ++ typeName (defaultInferTy t))
+    go (And _ _) = Right (ITKnown TBool)
+    go (Or _ _) = Right (ITKnown TBool)
     go (Add a b) = combine a b
     go (Sub a b) = combine a b
     go (Mul a b) = combine a b
@@ -1226,7 +1228,7 @@ inferTyOf decls env expr = go expr
     bitwise op a b = do
       t <- combine a b
       when (t == ITKnown TBool) $
-        Left ("cannot apply " ++ op ++ " to a value of type bool" ++ (if op == "^" then " (use !=)" else ""))
+        Left ("cannot apply " ++ op ++ " to a value of type bool" ++ " (use " ++ (if op == "^" then "!=" else op ++ op) ++ ")")
       Right t
 
 -- 基底の型から部分スライスの型を決める。作れるのは配列・スライス・&str と、それらへのポインタ
@@ -1692,6 +1694,8 @@ isConstExprShape = go
     go (Neg e) = go e
     go (Not e) = go e
     go (Cast e _) = go e
+    go (And a b) = go a && go b
+    go (Or a b) = go a && go b
     go (Add a b) = go a && go b
     go (Sub a b) = go a && go b
     go (Mul a b) = go a && go b
@@ -1715,6 +1719,8 @@ exprVars (Var v) = [v]
 exprVars (Neg e) = exprVars e
 exprVars (Not e) = exprVars e
 exprVars (Cast e _) = exprVars e
+exprVars (And a b) = exprVars a ++ exprVars b
+exprVars (Or a b) = exprVars a ++ exprVars b
 exprVars (Add a b) = exprVars a ++ exprVars b
 exprVars (Sub a b) = exprVars a ++ exprVars b
 exprVars (Mul a b) = exprVars a ++ exprVars b
@@ -1734,7 +1740,7 @@ exprVars _ = []
 
 -- 定数式を、評価済みの const だけを含む Env で通常の式と同じくコンパイルし（型検査も同じ規則）、
 -- VM で実行して値を得る。結果は型の正規形（i32 は符号拡張、u32 はゼロ拡張）へ揃える。
--- ブロックは checkConstExpr で拒否済みなので、ラベル番号・cursor・ループ・関数の文脈は使われない
+-- ブロックは checkConstExpr で拒否済みなので、cursor・ループ・関数の文脈は使われない（ラベルは && と || だけが使う）
 evalConstExpr :: Map String (Int, Type) -> String -> Type -> Expr -> Either String Int
 evalConstExpr consts name ty e = do
   let ctx = Ctx (Decls Map.empty Map.empty Map.empty) [Map.map (\(v, t) -> (LConst v, t)) consts] 0 Nothing Nothing
@@ -1852,6 +1858,11 @@ compileExprTyped ctx expected (Neg e) =
     Just (Signed, w) -> do
       ei <- compileExprTyped ctx expected e
       pure (ei ++ [INeg w])
+-- [let ]xxx = expr && expr; / ||（短絡評価。if a { b } else { false }・if a { true } else { b } と同じ命令列にする）
+compileExprTyped ctx TBool (And l r) = compileIf ctx (compileBlock ctx TBool) [(l, ([], r))] (Just ([], BoolLit False))
+compileExprTyped ctx TBool (Or l r) = compileIf ctx (compileBlock ctx TBool) [(l, ([], BoolLit True))] (Just ([], r))
+compileExprTyped _ expected (And _ _) = failC ("type mismatch: expected " ++ typeName expected ++ ", found bool")
+compileExprTyped _ expected (Or _ _) = failC ("type mismatch: expected " ++ typeName expected ++ ", found bool")
 -- [let ]xxx = !expr;
 compileExprTyped ctx TBool (Not e) = do
   ei <- compileExprTyped ctx TBool e
@@ -2368,6 +2379,8 @@ mayHaveEffects e = case e of
   SliceRange a start end -> any mayHaveEffects (a : maybeToList start ++ maybeToList (snd <$> end))
   Field a _ -> mayHaveEffects a
   StructLit _ inits -> any (mayHaveEffects . snd) inits
+  And a b -> any mayHaveEffects [a, b]
+  Or a b -> any mayHaveEffects [a, b]
   Add a b -> any mayHaveEffects [a, b]
   Sub a b -> any mayHaveEffects [a, b]
   Mul a b -> any mayHaveEffects [a, b]
@@ -2527,6 +2540,9 @@ castInstrs _ W64 _ W64 = []
 run :: [Instr] -> Either String Int
 run instrs = go instrs [] Map.empty
   where
+    jump lbl rest stack vars = case dropWhile (/= Label lbl) rest of
+      [] -> Left ("jump target not found: " ++ lbl)
+      rest' -> go rest' stack vars
     -- シフトの結果 result を積む（遅延評価なので、シフト量 n が範囲外なら計算しない）
     shift w n result rest stack vars
       | validShiftAmount w n = go rest (result : stack) vars
@@ -2583,6 +2599,11 @@ run instrs = go instrs [] Map.empty
     go (IPop : rest) (_ : stack) vars = go rest stack vars
     -- ラベルは何もしない（main を含む関数の命令列は末尾に関数末尾ラベルを持つ）
     go (Label _ : rest) stack vars = go rest stack vars
+    -- 前方へのジャンプだけを扱う（定数式の && と || のため。docs/step066.md 1.4）
+    go (JmpIfZero lbl : rest) (v : stack) vars
+      | v == 0 = jump lbl rest stack vars
+      | otherwise = go rest stack vars
+    go (Jmp lbl : rest) stack vars = jump lbl rest stack vars
     go _ _ _ = Left "stack underflow"
 
 -- 実アセンブリの movl/movslq 等が行う切り詰め・符号拡張を再現する

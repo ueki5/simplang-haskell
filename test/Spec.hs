@@ -103,8 +103,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       tokenize "&" `shouldBe` Right [TAmp]
     it "&で始まる識別子とは別トークンとして分割される" $
       tokenize "&a" `shouldBe` Right [TAmp, TIdent "a"]
-    it "&&は2つのTAmpとして分割される（論理積演算子は存在しない）" $
-      tokenize "&&i64" `shouldBe` Right [TAmp, TAmp, TIdent "i64"]
+    it "&&は1つのTAndAndになる（型と前置の位置ではパーサが & 2つに分ける）" $
+      tokenize "&&i64" `shouldBe` Right [TAndAnd, TIdent "i64"]
     it "i64サフィックス付き整数リテラルを変換する" $
       tokenize "9999i64" `shouldBe` Right [TIntSuffixed 9999 (TyInt Signed W64)]
     it "i32サフィックス付き整数リテラルを変換する" $
@@ -5574,11 +5574,6 @@ main = (setUtf8Encoding >>) . hspec $ do
       "a & *b" `isTail` BitAnd a (Deref b)
       "!a & b" `isTail` BitAnd (Not a) b
       "*a & b" `isTail` BitAnd (Deref a) b
-    it "&& と || は専用のエラー" $ do
-      let unsupported = Left "operators && and || are not supported (use an if expression)"
-      parseExprOf "a && b" `shouldBe` unsupported
-      parseExprOf "a == 1 || b == 2" `shouldBe` unsupported
-      parseExprOf "if a == 1 && b == 2 {}" `shouldBe` unsupported
     it "右辺が無ければエラー" $
       parseExprOf "a |" `shouldSatisfy` isLeft
 
@@ -5614,8 +5609,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       inMain "p & p;" `shouldBe` Left "type mismatch: expected &i64, found arithmetic expression"
       inMain "if x & 1 {}" `shouldBe` Left "type mismatch: expected bool, found arithmetic expression"
     it "bool には使えない" $ do
-      inMain "t & false;" `shouldBe` Left "cannot apply & to a value of type bool"
-      inMain "if (x > 0) | t {}" `shouldBe` Left "cannot apply | to a value of type bool"
+      inMain "t & false;" `shouldBe` Left "cannot apply & to a value of type bool (use &&)"
+      inMain "if (x > 0) | t {}" `shouldBe` Left "cannot apply | to a value of type bool (use ||)"
       inMain "let u: bool = t ^ t;" `shouldBe` Left "cannot apply ^ to a value of type bool (use !=)"
       inMain "t << 1;" `shouldBe` Left "type mismatch: expected bool, found arithmetic expression"
     it "!" $ do
@@ -5672,6 +5667,91 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRun "const F: u32 = 1 << 4 | 1;\nconst G: u8 = !F as u8;\nstatic S: [i64; 1 << 2] = [6 & 3, 6 | 3, 6 ^ 3, -8 >> 1];\nfn main() -> i64 { F as i64 * 1000 + (G as i64) + S[0] + S[1] + S[2] + S[3] + S.len() as i64 }" `shouldReturn` "17252"
     it "副作用のある両辺を左から順に1回ずつ評価する" $
       compileSourceAndRun "static L: i64 = 0;\nfn e(x: i64) -> i64 { L = L * 10 + x; x }\nfn main() -> i64 { let r = e(1) << e(2) | e(3) & e(4); L * 10 + r }" `shouldReturn` "12344"
+
+  describe "論理演算 && ||（tokenize・parse）" $ do
+    let parseExprOf src = splitMain <$> (tokenize ("fn main() {\n" ++ src ++ "\n}") >>= parse)
+        isTail src e = parseExprOf src `shouldBe` Right ([], [], e)
+        a = Var "a"
+        b = Var "b"
+        c = Var "c"
+    it "字句" $
+      tokenize "a&&b||c&d|e" `shouldBe` Right [TIdent "a", TAndAnd, TIdent "b", TOrOr, TIdent "c", TAmp, TIdent "d", TPipe, TIdent "e"]
+    it "優先順位は || が最も弱く、次が &&、その次が比較" $ do
+      "a || b && c" `isTail` Or a (And b c)
+      "a && b || c" `isTail` Or (And a b) c
+      "a == b && c < a | b" `isTail` And (Eq a b) (Lt c (BitOr a b))
+      "!a && b" `isTail` And (Not a) b
+    it "左結合" $ do
+      "a && b && c" `isTail` And (And a b) c
+      "a || b || c" `isTail` Or (Or a b) c
+    it "前置の & と区別する" $ do
+      "a & &b" `isTail` BitAnd a (AddrOf b)
+      "a && &b == c" `isTail` And a (Eq (AddrOf b) c)
+      "a && *b" `isTail` And a (Deref b)
+    it "ポインタの型の && は & 2つとして読む" $ do
+      let paramTypes src = (\p -> [map snd params | FnDecl _ _ params _ _ <- progFns p]) <$> (tokenize src >>= parse)
+          i64 = TyInt Signed W64
+      paramTypes "fn f(a: &&i64, b: &&&i64, c: &&[i64], d: &&str) {}"
+        `shouldBe` Right [[TPtr (TPtr i64), TPtr (TPtr (TPtr i64)), TPtr (TSlice i64), TPtr TStr]]
+    it "条件式の括弧の外に構造体リテラルは書けない" $
+      parseExprOf "if a && P { n: 1 } {}" `shouldBe` Left "struct literal is not allowed in condition (surround it with parentheses)"
+    it "右辺が無ければエラー" $
+      parseExprOf "a &&" `shouldSatisfy` isLeft
+
+  describe "論理演算 && ||（compile・VM）" $ do
+    let mainInstrs src = (\(_, _, instrs) -> instrs) <$> (tokenize src >>= parse >>= compileMain)
+    it "if と同じ命令列になる" $ do
+      mainInstrs "fn main() -> bool { true && false }" `shouldBe` mainInstrs "fn main() -> bool { if true { false } else { false } }"
+      mainInstrs "fn main() -> bool { false || true }" `shouldBe` mainInstrs "fn main() -> bool { if false { true } else { true } }"
+      mainInstrs "fn main() -> bool { false || true }"
+        `shouldBe` Right [Push 0, JmpIfZero ".Lif_next2", Push 1, Jmp ".Lif_end1", Label ".Lif_next2", Push 1, Label ".Lif_end1", Label ".Lfn_end0"]
+    it "VMは前方へのジャンプを扱う" $ do
+      run [Push 0, JmpIfZero "a", Push 1, Jmp "b", Label "a", Push 2, Label "b"] `shouldBe` Right 2
+      run [Push 1, JmpIfZero "a", Push 1, Jmp "b", Label "a", Push 2, Label "b"] `shouldBe` Right 1
+      run [Label "a", Jmp "a"] `shouldBe` Left "jump target not found: a"
+
+  describe "論理演算 && ||（意味論エラー）" $ do
+    let inMain body = fmap (const ()) (tokenize ("fn main() {\nlet t = true;\nlet x = 1;\n" ++ body ++ "\n}") >>= parse >>= compileMain)
+    it "両辺は bool" $ do
+      inMain "1 && t;" `shouldBe` Left "type mismatch: expected bool, found integer literal"
+      inMain "t && 1;" `shouldBe` Left "type mismatch: expected bool, found integer literal"
+      inMain "x || t;" `shouldBe` Left "type mismatch: expected bool, found i64"
+      inMain "if t || x {}" `shouldBe` Left "type mismatch: expected bool, found i64"
+      inMain "t & &t;" `shouldSatisfy` isLeft
+    it "結果は bool" $ do
+      inMain "let n: i64 = t && t;" `shouldBe` Left "type mismatch: expected i64, found bool"
+      inMain "let n = t || t; n + 1;" `shouldSatisfy` isLeft
+    it "定数式でも評価しない右辺の型を検査する" $
+      fmap (const ()) (tokenize "const B: bool = false && 1;\nfn main() {}" >>= parse >>= compileMain)
+        `shouldBe` Left "type mismatch: expected bool, found integer literal"
+    it "定数式で右辺を評価するときのゼロ除算" $
+      fmap (const ()) (tokenize "const N: i64 = 0;\nconst B: bool = N == 0 && 10 / N > 1;\nfn main() {}" >>= parse >>= compileMain)
+        `shouldBe` Left "division by zero in constant expression: B"
+
+  describe "compile + codegen + gcc（論理演算 && || の結合テスト）" $ do
+    it "sample/samp066-0.sl" $
+      compileSourceAndRun "fn count_until_zero(a: &[i64]) -> usize {\n    let i: usize = 0;\n    while i < a.len() && a[i] != 0 { i = i + 1; }\n    i\n}\n\nfn is_word(c: u8) -> bool {\n    c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c == b'_'\n}\n\nfn main() -> i64 {\n    let a = [3, 1, 0, 4];\n    let b = [5, 6, 7];\n    let s = [b'x', b'1', b'_', b'Q'];\n    let n = 0;\n    for c in &s { if is_word(*c) { n = n + 1; } }\n    (count_until_zero(&a) * 10 + count_until_zero(&b)) as i64 * 10 + n\n}\n" `shouldReturn` "233"
+    let decls = "static L: i64 = 0;\nfn e(n: i64, r: bool) -> bool { L = L * 10 + n; r }\nfn b(x: bool) -> i64 { if x { 1 } else { 0 } }\nfn at(a: &[i64], i: usize) -> bool { i < a.len() && a[i] > 0 }\nfn div(a: i64, b: i64) -> bool { b == 0 || a / b > 2 }\n"
+        runMain body = compileSourceAndRun (decls ++ "fn main() -> i64 {\nlet a = [1, 0, 3];\nlet t = true;\nlet f = false;\n" ++ body ++ "\n}")
+    it "真理値表" $ do
+      runMain "b(f && f) * 1000 + b(f && t) * 100 + b(t && f) * 10 + b(t && t)" `shouldReturn` "1"
+      runMain "b(f || f) * 1000 + b(f || t) * 100 + b(t || f) * 10 + b(t || t)" `shouldReturn` "111"
+    it "左辺で決まれば右辺を評価しない" $ do
+      runMain "e(1, false) && e(2, true); e(3, true) && e(4, true); e(5, true) || e(6, true); e(7, false) || e(8, true); L" `shouldReturn` "134578"
+      runMain "let r = e(1, true) || e(2, true) && e(3, true); let s = (e(4, false) && e(5, true)) || !e(6, false); L * 100 + b(r) * 10 + b(s)" `shouldReturn` "14611"
+    it "範囲外の添字・ゼロ除算を避ける" $
+      runMain "b(at(&a, 0)) * 10000 + b(at(&a, 1)) * 1000 + b(at(&a, 3)) * 100 + b(div(5, 0)) * 10 + b(div(5, 2))" `shouldReturn` "10010"
+    it "if・while の条件、let、式の途中" $
+      runMain "let i = 0; let n = 0; while i < 10 && !(i > 3 && i * i > 30) { i = i + 1; if i == 2 || i == 4 { n = n + 1; } } let r: bool = i == 6 && n == 2; i * 100 + n * 10 + 1 * b(r)" `shouldReturn` "621"
+    it "右辺のブロックからの break・continue・return" $ do
+      runMain "let n = 0; let s = 0; while true { n = n + 1; let x = 1 + 2 * b(n > 3 && { if n == 4 { continue; } break; true }); s = s + x; } n * 10 + s" `shouldReturn` "53"
+      compileSourceAndRun "fn g(c: bool) -> i64 { 1 + if c || { return 7; false } { 1 } else { 2 } }\nfn main() -> i64 { g(true) * 10 + g(false) }" `shouldReturn` "27"
+    it "繰り返してもスタックがずれない" $
+      runMain "let n = 0; for i in 0..100000 { n = n + 1 * b(at(&a, 0) && (at(&a, 1) || e(0, i >= 0))); } n" `shouldReturn` "100000"
+    it "const・static・配列の長さ" $
+      compileSourceAndRun "const N: i64 = 0;\nconst B: bool = N != 0 && 10 / N > 1;\nstatic S: [bool; 3] = [B || true, N == 0 && !B, N == 1 || B];\nconst C: bool = (N == 0 || 1 / N == 1) == (true && true);\nfn b(x: bool) -> i64 { if x { 1 } else { 0 } }\nfn main() -> i64 { b(B) * 10000 + b(S[0]) * 1000 + b(S[1]) * 100 + b(S[2]) * 10 + b(C) }" `shouldReturn` "1101"
+    it "ポインタへのポインタの型" $
+      compileSourceAndRun "fn f(p: &&i64) -> i64 { **p }\nfn main() -> i64 { let x = 5; let p = &x; let pp: &&i64 = &p; let r: &&&i64 = &pp; if f(pp) == 5 && ***r == 5 { f(&p) } else { 0 } }" `shouldReturn` "5"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String

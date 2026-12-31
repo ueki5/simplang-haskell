@@ -98,6 +98,7 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - with-block 式（`parseExprWithBlock`）：`{`・`if`・`while`・`for` で始まる式（`Block`・`If`・`While`・`For`）を読む。範囲 `a..b` は式でなく、`parseForExpr` が for の一部として、`parseSubscript` が添字の一部として読む。`parsePrimary` と文の判別の両方から使う
 - 文の判別（`parseStmts`）：キーワード、または `IDENT =`（先読み2トークン）で判別する。戻り値は (文の列, 末尾式として読んだ with-block 式, 残りのトークン列)。`{`・`if`・`while`・`for` なら with-block 式を読み、直後が `}` ならそれを末尾式として返し（外側の `parseBlockBody` は読み直さない。読み直すと入れ子の深さに対して指数時間になる）、`;` なら値を捨てる式文 `SExpr`、それ以外は `SExprWithBlock`。どれでもなければ式を試し読みし、次が `=` なら場所式への代入 `SAssignPlace`、`;` なら式文 `SExpr`、それ以外なら文の列の終わり（末尾式）として元のトークン列で戻り、`parseBlockBody` が読み直す
 - 脱糖：ブロック（fn 本体を含む）の末尾式の省略と `return;` は `UnitLit` に、`->` の省略は戻り値型 `TUnit` にする。AST 上は末尾式・return の値が常に存在する
+- `&&` は1つのトークン `TAndAnd` で、二項の位置では論理演算 `And` になる。型（`&&i64`）と前置の位置では、パーサが `TAmp` 2つに分けて読む
 - 字句の文字の判定（識別子・空白）は ASCII に限る（`isAsciiAlpha`・`isIdentChar`・`isAsciiSpace`）。文字列リテラルの外の ASCII 以外の文字は `unexpected character: あ (U+3042)` とし、コードポイントを添える
 - 型サフィックス付き整数リテラル（`9999i64`）は字句解析で1トークン `TIntSuffixed` にまとめる。サフィックスの直後が識別子の構成文字なら（`10i64x`）サフィックスとみなさない
 - バイトリテラル `b'a'` も字句解析で `TIntSuffixed 97 u8` にする（`byteLiteral`）。エスケープの解釈は `escapeSequence`
@@ -215,6 +216,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 操作スタック上の値は常に 64bit で、不変条件は「**i32 は符号拡張済み、u8・u32 はゼロ拡張済み、i64/u64/usize はそのまま**」
 - 加減乗は符号によらず下位ビットが同じなので命令を共用し、u32 は直後に `IZext32`、u8 は `IZext8` を付ける（`arithFixup`）。u8 の算術命令は 32bit で行う（`opWidth` が `W8` を `W32` にする。コード生成に 8bit の算術命令は無い）。u8 の除算は `IDivU W32` で、結果は 0〜255 に収まる。`Load W8`/`LoadInd W8` はゼロ拡張して読む（`movzbq`）ので、u8 の読み出し後の正規化は要らない。`Load W32`/`LoadInd W32` は符号拡張するので、u32 の読み出し後にも `IZext32` を付ける（`loadFixup`）
 - C の関数（`fsExtern`）の戻り値は型の幅より上のビットが不定なので、`ICall` の直後に正規化する（`externRetFixup`：i32 は `ISext32`、u32 は `IZext32`、u8・bool は `IZext8`、`()` は `IPop`・`Push 0`）。simplang の fn は正規形を返すので不要
+- 論理演算 `And`・`Or` は、`if a { b } else { false }`・`if a { true } else { b }` として `compileIf` で作る（命令列は if と同じで、専用の命令は無い）。定数式には if を書けないので、AST では `If` に書き換えず別の構築子にしている
 - ビット演算 `IAnd`・`IOr`・`IXor` は、正規形どうしなら結果も正規形なので、幅を持たず 64bit で行い、揃え直さない。整数の `!` は全ビットが 1 の値（i32・64bit は -1、u32 は 0xFFFFFFFF、u8 は 255）との `IXor`
 - シフトは `IShl w`・`ISar w`（符号あり）・`IShr w`（符号なし）で、w は左辺の幅（u8 の `W8` もそのまま渡す）。`IShl` の後だけ `arithFixup` で揃える。範囲外の量は、codegen では x86 の `%cl` の扱いにまかせて幅で割った余りになり（u8 は先に `andl $7, %ecx`）、VM では定数式のために `shift amount out of range` のエラーになる。リテラルの量は `compileShift` が検査する
 - 除算は符号なしなら `IDivU`、大小比較は符号なしなら `ICmpLtU` 等（`cmpInstr`）
@@ -287,7 +289,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 
 `Compiler.run :: [Instr] -> Either String Int` は中間命令列を直接実行する簡易 VM で、テストと定数式の評価（→ 5.9）で使う。
 アドレスは %rbp=0 とみなしたオフセット値で表現し、`trunc`/`zext32`/`divU` で実機の切り詰め・拡張・符号なし除算を再現する。
-ジャンプ（`Jmp`/`JmpDrop`/`JmpIfZero`）・関数呼び出し（`ICall`）・引数の退避（`StoreArg`）・static の読み書き（`LoadGlobal` 等）は扱わないため、制御構文や関数・static を含む命令列は結合テストで検証する。
+ジャンプは、定数式の `&&`・`||` のために前方への `Jmp`/`JmpIfZero` だけを扱う（飛び先のラベルまで命令を読み飛ばす）。後方へのジャンプ・`JmpDrop`・関数呼び出し（`ICall`）・引数の退避（`StoreArg`）・static の読み書き（`LoadGlobal` 等）は扱わないため、ループや関数・static を含む命令列は結合テストで検証する。
 
 ## 9. テスト
 
