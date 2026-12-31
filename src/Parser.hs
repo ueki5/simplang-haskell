@@ -51,6 +51,9 @@ data Token
   | TSlash
   | -- 前置ならアドレス、二項ならビットの AND
     TAmp
+  | -- 短絡評価の論理演算子（`&&` は、型と前置の位置では `&` 2つに分けて読む。docs/step066.md 1.2）
+    TAndAnd
+  | TOrOr
   | TPipe
   | TCaret
   | TShl
@@ -92,6 +95,9 @@ data Expr
   | Le Expr Expr
   | Gt Expr Expr
   | Ge Expr Expr
+  | -- 短絡評価の論理演算 && / ||（bool 専用）
+    And Expr Expr
+  | Or Expr Expr
   | -- bool の論理否定・整数の全ビットの反転（型で区別する）
     Not Expr
   | -- `expr as i64` / `expr as usize` など（キャスト先は整数型のみ）
@@ -241,6 +247,8 @@ tokenize :: String -> Either String [Token]
 tokenize [] = Right []
 tokenize ('=' : '=' : cs) = (TEq :) <$> tokenize cs
 tokenize ('!' : '=' : cs) = (TNeq :) <$> tokenize cs
+tokenize ('&' : '&' : cs) = (TAndAnd :) <$> tokenize cs
+tokenize ('|' : '|' : cs) = (TOrOr :) <$> tokenize cs
 tokenize ('<' : '<' : cs) = (TShl :) <$> tokenize cs
 tokenize ('>' : '>' : cs) = (TShr :) <$> tokenize cs
 tokenize ('<' : '=' : cs) = (TLe :) <$> tokenize cs
@@ -428,7 +436,9 @@ matchIntSuffix s
 -- return-stmt   ::= 'return' expr? ';'（値を省略した場合は () とする）
 -- type       ::= '&' type | '[' type ';' INT ']' | '(' ')' | 'i32' | 'i64' | 'u32' | 'u64' | 'usize' | 'bool'
 --              ※ 配列の要素型に配列は不可（配列へのポインタ '&' '[' ... は可）
--- expr       ::= equality
+-- expr       ::= logical-or
+-- logical-or ::= logical-and ('||' logical-and)*
+-- logical-and ::= equality ('&&' equality)*
 -- equality   ::= comparison (('==' | '!=') comparison)*
 -- comparison ::= bitor (('<' | '<=' | '>' | '>=') bitor)*
 -- bitor      ::= bitxor ('|' bitxor)*
@@ -733,6 +743,7 @@ parseType ty = Right (TStruct ty)
 parseTypeAnnotation :: [Token] -> ParseResult TypeExpr
 parseTypeAnnotation (TLParen : TRParen : rest) = Right (TUnit, rest)
 -- &str（str は予約語にせず、& の直後にあるときだけ型名とみなす）
+parseTypeAnnotation (TAndAnd : rest) = parseTypeAnnotation (TAmp : TAmp : rest)
 parseTypeAnnotation (TAmp : TIdent "str" : rest) = Right (TStr, rest)
 -- &[T] はスライス、&[T; N] は配列へのポインタ
 parseTypeAnnotation (TAmp : TLBracket : rest) = do
@@ -917,14 +928,29 @@ data StructLits = AllowStructLit | NoStructLit
 
 -- 式の抽出
 parseExpr :: [Token] -> ParseResult Expr
-parseExpr = parseEquality AllowStructLit
+parseExpr = parseOr AllowStructLit
 
 -- if・while の条件式（と for の範囲の端）の抽出。`if x { y }` の '{' を本体の始まりと読むため、括弧などの外には構造体リテラルを
 -- 書けない（Rust と同じ。docs/step053.md 1.4）。括弧・添字・実引数・ブロックの中は parseExpr で読むので書ける
 parseCond :: [Token] -> ParseResult Expr
-parseCond = parseEquality NoStructLit
+parseCond = parseOr NoStructLit
 
--- 等価・非等価の抽出（最低優先順位）
+-- 論理演算の抽出（|| が最も低い優先順位で、次が &&）
+-- logical-or ::= logical-and ('||' logical-and)*
+parseOr :: StructLits -> [Token] -> ParseResult Expr
+parseOr sl tokens = parseAnd sl tokens >>= uncurry go
+  where
+    go left (TOrOr : rest) = parseAnd sl rest >>= \(right, rest') -> go (Or left right) rest'
+    go left rest = Right (left, rest)
+
+-- logical-and ::= equality ('&&' equality)*
+parseAnd :: StructLits -> [Token] -> ParseResult Expr
+parseAnd sl tokens = parseEquality sl tokens >>= uncurry go
+  where
+    go left (TAndAnd : rest) = parseEquality sl rest >>= \(right, rest') -> go (And left right) rest'
+    go left rest = Right (left, rest)
+
+-- 等価・非等価の抽出（論理演算より高い優先順位）
 parseEquality :: StructLits -> [Token] -> ParseResult Expr
 parseEquality sl tokens = do
   (left, rest) <- parseComparison sl tokens
@@ -967,7 +993,6 @@ parseComparisonRest _ left rest = Right (left, rest)
 parseBitOr :: StructLits -> [Token] -> ParseResult Expr
 parseBitOr sl tokens = parseBitXor sl tokens >>= uncurry go
   where
-    go _ (TPipe : TPipe : _) = Left logicalOperatorError
     go left (TPipe : rest) = parseBitXor sl rest >>= \(right, rest') -> go (BitOr left right) rest'
     go left rest = Right (left, rest)
 
@@ -979,16 +1004,11 @@ parseBitXor sl tokens = parseBitAnd sl tokens >>= uncurry go
     go left rest = Right (left, rest)
 
 -- bitand ::= shift ('&' shift)*
--- `a && b` を `a & (&b)` と読むと分かりにくい型エラーになるので、専用のエラーにする（`a & &b` が正しい式になることは無い）
 parseBitAnd :: StructLits -> [Token] -> ParseResult Expr
 parseBitAnd sl tokens = parseShift sl tokens >>= uncurry go
   where
-    go _ (TAmp : TAmp : _) = Left logicalOperatorError
     go left (TAmp : rest) = parseShift sl rest >>= \(right, rest') -> go (BitAnd left right) rest'
     go left rest = Right (left, rest)
-
-logicalOperatorError :: String
-logicalOperatorError = "operators && and || are not supported (use an if expression)"
 
 -- shift ::= additive (('<<' | '>>') additive)*
 parseShift :: StructLits -> [Token] -> ParseResult Expr
@@ -1055,6 +1075,7 @@ parseFactor sl (TMinus : rest) = do
 parseFactor sl (TBang : rest) = do
   (expr, rest') <- parseFactor sl rest
   Right (Not expr, rest')
+parseFactor sl (TAndAnd : rest) = parseFactor sl (TAmp : TAmp : rest)
 parseFactor sl (TAmp : rest) = do
   (expr, rest') <- parseFactor sl rest
   Right (AddrOf expr, rest')
