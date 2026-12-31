@@ -3097,8 +3097,8 @@ main = (setUtf8Encoding >>) . hspec $ do
         `shouldBe` Right ([], [], If [(Block ([], BoolLit True), ([], UnitLit))] Nothing)
     it "文の先頭のブロックの後に二項演算子を続けるとエラー" $
       parseSource "fn main() -> i64 {\n{ 1 } + 2\n}" `shouldBe` Left "unexpected token: TPlus"
-    it "ブロックの後の ; はエラー" $
-      parseSource "fn main() {\n{ 1 };\n}" `shouldBe` Left "unexpected token: TSemicolon"
+    it "ブロックの後に ; があれば値を捨てる式文になる" $
+      parseSource "fn main() {\n{ 1 };\n}" `shouldBe` Right ([], [SExpr (Block ([], Lit 1))], UnitLit)
     it "閉じ括弧の無いブロック式はエラー" $
       parseSource "fn main() -> i64 {\nlet x = { 1;\nx\n}" `shouldSatisfy` isLeft
 
@@ -3259,8 +3259,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       parseSource src `shouldSatisfy` isRight
     it "文の先頭のifの後に二項演算子を続けるとエラー" $
       parseSource "fn main() -> i64 {\nif true { 1 } else { 2 } + 3\n}" `shouldBe` Left "unexpected token: TPlus"
-    it "ifの後の ; はエラー" $
-      parseSource "fn main() {\nif true {};\n}" `shouldBe` Left "unexpected token: TSemicolon"
+    it "ifの後に ; があれば値を捨てる式文になる" $
+      parseSource "fn main() {\nif true {};\n}" `shouldBe` Right ([], [SExpr (If [(BoolLit True, ([], UnitLit))] Nothing)], UnitLit)
 
   describe "if・while 式（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
@@ -5402,6 +5402,61 @@ main = (setUtf8Encoding >>) . hspec $ do
       $ \dir -> do
         build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing) `shouldReturn` Right ()
         readProcess (dir </> "prog") [] "" `shouldReturn` "23\n"
+
+  describe "値を捨てる with-block 式の文（parse）" $ do
+    let inMain body = splitMain <$> (tokenize ("fn main() {\n" ++ body ++ "\n}") >>= parse)
+    it "while・for の後の ; も式文になる" $ do
+      inMain "while false {};" `shouldBe` Right ([], [SExpr (While (BoolLit False) ([], UnitLit))], UnitLit)
+      inMain "for i in 0..2 {};" `shouldBe` Right ([], [SExpr (For "i" (Lit 0) ExclusiveEnd (Lit 2) ([], UnitLit))], UnitLit)
+    it "後に文・末尾式が続く" $
+      inMain "{ 1 }; {} let x = 2; { x }"
+        `shouldBe` Right ([], [SExpr (Block ([], Lit 1)), SExprWithBlock (Block ([], UnitLit)), SLetInferred "x" (Lit 2)], Block ([], Var "x"))
+    it "空文は無い" $ do
+      inMain "{};;" `shouldBe` Left "unexpected token: TSemicolon"
+      inMain "let x = 1;;" `shouldBe` Left "unexpected token: TSemicolon"
+    it "二項演算子は続けられない" $
+      inMain "{ 1 } + 2;" `shouldBe` Left "unexpected token: TPlus"
+
+  describe "値を捨てる with-block 式の文（compile）" $ do
+    let mainInstrs body = (\(_, _, instrs) -> instrs) <$> (tokenize ("fn main() {\n" ++ body ++ "\nlet z = 0;\n}") >>= parse >>= compileMain)
+        sameWithSemicolon stmt = do
+          mainInstrs stmt `shouldSatisfy` isRight
+          mainInstrs (stmt ++ ";") `shouldBe` mainInstrs stmt
+    it "値が () なら ; の有無で命令列は変わらない" $ do
+      sameWithSemicolon "{ let a = 1; }"
+      sameWithSemicolon "if true { let a = 1; } else {}"
+      sameWithSemicolon "while true { break; }"
+      sameWithSemicolon "for i in 0..2 {}"
+    it "値は積んでから捨てる" $
+      mainInstrs "{ 1 };" `shouldBe` Right [Push 1, IPop, Push 0, Store W64 (-8), Push 0, Label ".Lfn_end0"]
+    it "深く入れ子にした ; 付きのブロックをコンパイルする" $ do
+      let n = 200 :: Int
+      (length <$> mainInstrs (concat (replicate n "{ ") ++ "1" ++ concat (replicate n " };"))) `shouldSatisfy` isRight
+
+  describe "値を捨てる with-block 式の文（意味論エラー）" $ do
+    let inMain body = fmap (const ()) (tokenize ("fn main() {\nlet c = true;\n" ++ body ++ "\n}") >>= parse >>= compileMain)
+    it "各分岐の型は一致しなければならない" $ do
+      inMain "if c { 1 } else { true };" `shouldBe` Left "type mismatch: expected bool, found integer literal"
+      inMain "if c { 1 };" `shouldBe` Left "type mismatch: expected (), found integer literal"
+    it "; が無ければ値は () に限る" $
+      inMain "{ 1 } let y = 2;" `shouldBe` Left "type mismatch: expected (), found integer literal"
+    it "fn本体の最後でも ; を付ければ値は捨てられる" $
+      fmap (const ()) (tokenize "fn f(c: bool) -> i64 { if c { 1 } else { 2 }; }\nfn main() {}" >>= parse >>= compileMain)
+        `shouldBe` Left "type mismatch: expected i64, found ()"
+
+  describe "compile + codegen + gcc（値を捨てる with-block 式の文の結合テスト）" $ do
+    it "sample/samp063-0.sl" $
+      compileSourceAndRun "static N: i64 = 0;\n\nfn next() -> i64 { N = N + 1; N }\n\nfn main() -> i64 {\n    let c = true;\n    if c { next() } else { 20 };\n    { next(); [1, 2, 3] };\n    while N < 5 { next(); };\n    { 1 };\n    N\n}\n" `shouldReturn` "5"
+    let decls = "struct P { x: i64, y: i64 }\nstatic N: i64 = 0;\nfn next() -> i64 { N = N + 1; N }\n"
+        runMain body = compileSourceAndRun (decls ++ "fn main() -> i64 {\nlet c = true;\n" ++ body ++ "\n}")
+    it "整数・スライス・配列・構造体の値を捨て、周りの変数を壊さない" $
+      runMain "let a = 7;\nif c { next() } else { 20 };\n{ next(); \"abc\" };\n{ let t = [next(), 2, 3]; t };\nif c { P { x: next(), y: 2 } } else { P { x: 3, y: 4 } };\nlet b = 8;\n{ [9, 9, 9] };\nN * 100 + a * 10 + b" `shouldReturn` "478"
+    it "式の途中・ループの中で繰り返し捨ててもスタックがずれない" $
+      runMain "let s = 0;\nfor i in 0..100000 { s = s + 1 * { { i }; if c { \"ab\" } else { \"c\" }; { [i, i] }; next(); 1 }; };\ns + N" `shouldReturn` "200000"
+    it "捨てるブロックの中からの break・continue" $
+      runMain "let i = 0;\nlet s = 0;\nwhile true { i = i + 1; { if i == 2 { continue; } if i > 4 { break; } i }; s = s * 10 + i; };\ns" `shouldReturn` "134"
+    it "捨てるブロックの中からの return" $
+      compileSourceAndRun "fn f(c: bool) -> i64 { 1 + { { if c { return 5; } 2 }; 10 } }\nfn main() -> i64 { f(true) * 100 + f(false) }" `shouldReturn` "511"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String

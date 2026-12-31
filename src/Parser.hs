@@ -394,8 +394,8 @@ matchIntSuffix s
 -- let-stmt    ::= 'let' IDENT ':' type '=' expr ';' | 'let' IDENT '=' expr ';'
 -- assign-stmt ::= IDENT '=' expr ';'
 -- place-assign-stmt ::= expr '=' expr ';'（左辺は場所式。a[i] / p[i] / (*p)[i] / *p など）
--- expr-stmt  ::= expr ';'
--- with-block-stmt ::= expr-with-block（直後が '}' でない位置。直後が '}' なら外側のブロックの末尾式になる。値は () でなければならない）
+-- expr-stmt  ::= expr ';'（文の先頭の expr-with-block の後に二項演算子は続けられない）
+-- with-block-stmt ::= expr-with-block（直後が '}' でも ';' でもない位置。直後が ';' なら expr-stmt、'}' なら外側のブロックの末尾式になる。値は () でなければならない）
 -- expr-with-block ::= block | if-expr | while-expr | for-expr
 -- if-expr    ::= 'if' expr block ('else' 'if' expr block)* ('else' block)?
 -- while-expr ::= 'while' expr block
@@ -649,12 +649,14 @@ consStmt stmt tokens = do
   (stmts, maybeTail, rest) <- parseStmts tokens
   Right (stmt : stmts, maybeTail, rest)
 
--- '{'/if/while/for で始まる式（with-block 式）を読む。直後が '}' なら外側のブロックの末尾式、それ以外は文とする
+-- '{'/if/while/for で始まる式（with-block 式）を読む。直後が '}' なら外側のブロックの末尾式、
+-- ';' なら値を捨てる式文（docs/step063.md）、それ以外は値が () の文とする
 parseExprWithBlockStmt :: [Token] -> StmtsResult
 parseExprWithBlockStmt tokens = do
   (e, rest) <- parseExprWithBlock tokens
   case rest of
     (TRBrace : _) -> Right ([], Just e, rest)
+    (TSemicolon : rest') -> consStmt (SExpr e) rest'
     _ -> consStmt (SExprWithBlock e) rest
 
 -- expr-with-block ::= block | if-expr | while-expr | for-expr

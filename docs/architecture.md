@@ -95,7 +95,7 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - `parseCast` は読んだ `TypeExpr` を `traverse (const Nothing)` で長さを含まない `Type` に変換する
 - ブロック（`parseBlockBody`）：`{` の直後から `stmt* expr? }` を読んで `Body` を返す。fn 本体・ブロック式・if の各分岐と else・while・for の本体で共用する
 - with-block 式（`parseExprWithBlock`）：`{`・`if`・`while`・`for` で始まる式（`Block`・`If`・`While`・`For`）を読む。範囲 `a..b` は式でなく、`parseForExpr` が for の一部として、`parseSubscript` が添字の一部として読む。`parsePrimary` と文の判別の両方から使う
-- 文の判別（`parseStmts`）：キーワード、または `IDENT =`（先読み2トークン）で判別する。戻り値は (文の列, 末尾式として読んだ with-block 式, 残りのトークン列)。`{`・`if`・`while`・`for` なら with-block 式を読み、直後が `}` ならそれを末尾式として返し（外側の `parseBlockBody` は読み直さない。読み直すと入れ子の深さに対して指数時間になる）、それ以外は `SExprWithBlock`。どれでもなければ式を試し読みし、次が `=` なら場所式への代入 `SAssignPlace`、`;` なら式文 `SExpr`、それ以外なら文の列の終わり（末尾式）として元のトークン列で戻り、`parseBlockBody` が読み直す
+- 文の判別（`parseStmts`）：キーワード、または `IDENT =`（先読み2トークン）で判別する。戻り値は (文の列, 末尾式として読んだ with-block 式, 残りのトークン列)。`{`・`if`・`while`・`for` なら with-block 式を読み、直後が `}` ならそれを末尾式として返し（外側の `parseBlockBody` は読み直さない。読み直すと入れ子の深さに対して指数時間になる）、`;` なら値を捨てる式文 `SExpr`、それ以外は `SExprWithBlock`。どれでもなければ式を試し読みし、次が `=` なら場所式への代入 `SAssignPlace`、`;` なら式文 `SExpr`、それ以外なら文の列の終わり（末尾式）として元のトークン列で戻り、`parseBlockBody` が読み直す
 - 脱糖：ブロック（fn 本体を含む）の末尾式の省略と `return;` は `UnitLit` に、`->` の省略は戻り値型 `TUnit` にする。AST 上は末尾式・return の値が常に存在する
 - 字句の文字の判定（識別子・空白）は ASCII に限る（`isAsciiAlpha`・`isIdentChar`・`isAsciiSpace`）。文字列リテラルの外の ASCII 以外の文字は `unexpected character: あ (U+3042)` とし、コードポイントを添える
 - 型サフィックス付き整数リテラル（`9999i64`）は字句解析で1トークン `TIntSuffixed` にまとめる。サフィックスの直後が識別子の構成文字なら（`10i64x`）サフィックスとみなさない
@@ -140,7 +140,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - `cursor` はスタック上の次の空き位置（%rbp 相対、負の方向へ伸びる）。変数は型の実サイズ（`stackBytes`。i32=4, i64=8, 配列は要素数×要素サイズ）で詰めて配置し、オフセットは `cursor - stackBytes ty`
 - `{}`・if の各分岐・while・for の本体は空のスコープを push して再帰コンパイルし、戻ったら呼び出し前の `Env`/`cursor` で続ける。これでスコープアウトとスタック領域の巻き戻しが同時に実現され、時間的に重ならない兄弟ブロックは同じ領域を再利用する
 - ブロック式（`compileBlock`）は、文の列の後の `Env`/cursor で末尾式を期待型でコンパイルする
-- 値が `()` で、値を使わない式（文の位置の with-block 式・if/while/for の本体の末尾式）は `compileUnitExpr` が値を積まずにコンパイルする。`UnitLit` は命令なし、ブロックは `compileUnitBlock`（文の列＋末尾式を `compileUnitExpr`）、if は各分岐を `compileUnitBlock`、while・for は `compileWhile`・`compileFor` で、それ以外の式は期待型 `()` でコンパイルして `IPop` する
+- 値が `()` で、値を使わない式（文の位置の with-block 式・型が `()` の式文・if/while/for の本体の末尾式）は `compileUnitExpr` が値を積まずにコンパイルする。`UnitLit` は命令なし、ブロックは `compileUnitBlock`（文の列＋末尾式を `compileUnitExpr`）、if は各分岐を `compileUnitBlock`、while・for は `compileWhile`・`compileFor` で、それ以外の式は期待型 `()` でコンパイルして `IPop` する
 - 値を返す if（`compileIf ctx (compileBlock ctx expected)`）は、各分岐で値を積んで `if_end` へ合流する。else が無ければ else の本体を `([], UnitLit)` とする。期待型が `()` の if と while・for 式は、値を積まない形の後に `Push 0` を1つ出す
 - `let` の初期化式は、宣言する変数の領域の下端（`off`）を cursor にしてコンパイルする。初期化式の中のブロックの変数は宣言中の変数より下に置かれ、配列の要素ごとのストアの途中でストア済みの要素を壊さない
 - 同一スコープでの再宣言は `declaredLocally` でエラーにし、外側との同名（シャドーイング）は許可する。ただし let・仮引数・for のループ変数で const/static と同名の変数は宣言できない（`checkNotGlobal`）
@@ -193,7 +193,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 ### 5.7 複数スロットの値とスライス
 
 - 値が操作スタック・引数の位置で占める8バイトのスロットの数を `slotCount :: Type -> Int` で求める（スライスと `&str` は 2、それ以外は 1）。変数の格納場所は `stackBytes`（スライスと `&str` は16バイト。先頭ポインタが `off`、長さが `off+8`）
-- ローカル変数の読み書きは `loadLocal` / `storeLocal` がスロットごとの `Load` / `Store` に展開する（書き込みは最上段の最後のスロットから）。式文はスロット数だけ `IPop` する
+- ローカル変数の読み書きは `loadLocal` / `storeLocal` がスロットごとの `Load` / `Store` に展開する（書き込みは最上段の最後のスロットから）。式文はスロット数だけ `IPop` する（型が `()` なら `compileUnitExpr` を使い、値を積まない）
 - 仮引数のスピル（`StoreArg i`）の i はスロットの通し番号で、スライスは2つの引数の位置を使う。レジスタとスタックにまたがって分かれてもよい（Rust と同じ）
 - 配列・構造体（`isAggregate`）の値渡し（以下「配列」は構造体を含む）：呼び出し側は、配列の実引数ごとに cursor の下の一時領域へ `compileAggregateInto` で写しを作り、`LoadAddr 一時領域` を積む（1スロット）。後の実引数はその下を cursor にしてコンパイルする。呼ばれる側（`compileFnDecl`）は、配列の仮引数の先頭アドレスを仮引数の領域の下の一時スロット（仮引数ごとに別）へ `StoreArg i W64` し、すべての引数をスピルした後に、要素ごとに `Load W64 一時スロット`（+ オフセット）・`LoadInd`・`Store` で仮引数の領域へ写す（写す命令列が引数レジスタを壊しうるため）。仮引数はローカルの配列変数（`LLocal`）になり、本体の変数は仮引数の領域の直下から置く（一時スロットは再利用される）
 - 配列・構造体の値返し（sret。以下「配列」は構造体を含む）：配列を返す fn は、呼び出し側が用意した戻り先のアドレスを隠し引数（第1引数、スロット 0）で受け取り、通常の引数は1つずつ後ろへずれる。呼ばれる側（`compileFnDecl`）は戻り先のアドレスを仮引数の領域の下の戻り先スロットへ `StoreArg 0 W64` し（本体の変数はその下から置く）、末尾式・`return` の式（`compileReturnValue`）を `compileAggregateInto` で `DestIndirect 戻り先スロット 0`（2つ目は戻り先の先頭からのオフセット）へ書き込んでから `Load W64 戻り先スロット` を積む（1スロットの値として `epilogueRet` が `%rax` で返す。codegen は変えない）。`ReturnCtx` は戻り先スロットを持つ。呼び出し（`compileAggregateCall`。`compileAggregateInto` が関数呼び出しのときに呼ぶ）は、書き込み先のアドレス（`LoadAddr off` か `Load W64 戻り先スロット`）・通常の実引数の順に積み、`ICall sym (n + 1) 1` の後に戻ってきたアドレスを `IPop` で捨てる。書き込み先は名前から触れない領域に限るので、`let a = f();` は a の領域、代入・比較・実引数・式文（`SExpr` の値が配列なら一時領域へ `compileAggregateInto` して捨てる）は一時領域（`aggregateOperand`）を戻り先にする
