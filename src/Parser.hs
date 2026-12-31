@@ -2,7 +2,6 @@ module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), E
 
 import Control.Monad (when)
 import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toUpper)
-import Data.List (stripPrefix)
 import Numeric (showHex)
 
 data Token
@@ -261,11 +260,10 @@ tokenize ('b' : '\'' : cs) = do
   (TIntSuffixed (toInteger v) (TyInt Unsigned W8) :) <$> tokenize rest
 tokenize (c : cs)
   | isAsciiSpace c = tokenize cs
-  | isDigit c =
-      let (digits, rest) = span isDigit (c : cs)
-       in case matchIntSuffix rest of
-            Just (ty, rest') -> (TIntSuffixed (read digits) ty :) <$> tokenize rest'
-            Nothing -> (TInt (read digits) :) <$> tokenize rest
+  | isDigit c = do
+      let (literal, rest) = span isIdentChar (c : cs)
+      token <- integerLiteral literal
+      (token :) <$> tokenize rest
   | isAsciiAlpha c =
       let (ident, rest) = span isIdentChar (c : cs)
        in case ident of
@@ -395,21 +393,39 @@ isIdentChar c = isAsciiAlpha c || isDigit c || c == '_'
 isAsciiSpace :: Char -> Bool
 isAsciiSpace c = c `elem` " \t\n\r\f\v"
 
--- 整数リテラル直後の型サフィックス（'i64'/'i32'/'u64'/'u32'/'usize'）を認識する。識別子境界（次の文字が
--- 識別子構成文字でない、または入力終端）まで含めて判定することで、`10i64`は`TIntSuffixed`に、
--- `10i64x`や`10i65`は誤ってサフィックスとして消費せず従来どおり`TInt`+`TIdent`のトークン列にする
-matchIntSuffix :: String -> Maybe (Type, String)
-matchIntSuffix s
-  | Just rest <- stripPrefix "i64" s, boundary rest = Just (TyInt Signed W64, rest)
-  | Just rest <- stripPrefix "i32" s, boundary rest = Just (TyInt Signed W32, rest)
-  | Just rest <- stripPrefix "u64" s, boundary rest = Just (TyInt Unsigned W64, rest)
-  | Just rest <- stripPrefix "u32" s, boundary rest = Just (TyInt Unsigned W32, rest)
-  | Just rest <- stripPrefix "usize" s, boundary rest = Just (TUsize, rest)
-  | Just rest <- stripPrefix "u8" s, boundary rest = Just (TyInt Unsigned W8, rest)
-  | otherwise = Nothing
+-- 整数リテラル（数字に続く英数字と '_' のまとまり）を読む。
+-- integer ::= ('0x' | '0b' | '0o')? 数字と '_' の並び 型サフィックス?
+-- 16進の数字に 'i'・'u' は無いので、サフィックスの始まりは一意に決まる（docs/step068.md 1.4）
+integerLiteral :: String -> Either String Token
+integerLiteral literal = do
+  when (null digits) $ Left ("no digits in integer literal: " ++ prefix ++ body)
+  case filter ((>= base) . toInteger . digitToInt) digits of
+    d : _ -> Left ("invalid digit in " ++ baseName ++ " literal: " ++ [d])
+    [] -> pure ()
+  case suffix of
+    "" -> Right (TInt value)
+    _ -> maybe (Left ("invalid suffix for integer literal: " ++ suffix)) (Right . TIntSuffixed value) (intSuffixType suffix)
   where
-    boundary (ch : _) = not (isIdentChar ch)
-    boundary [] = True
+    (prefix, base, baseName, afterPrefix) = case literal of
+      '0' : 'x' : rest -> ("0x", 16, "hexadecimal", rest)
+      '0' : 'b' : rest -> ("0b", 2, "binary", rest)
+      '0' : 'o' : rest -> ("0o", 8, "octal", rest)
+      _ -> ("", 10, "decimal", literal)
+    isBody ch = ch == '_' || (if base == 16 then isHexDigit ch else isDigit ch)
+    (body, suffix) = span isBody afterPrefix
+    digits = filter (/= '_') body
+    value = foldl (\acc d -> acc * base + toInteger (digitToInt d)) 0 digits
+
+-- 整数リテラルの型サフィックスが表す型
+intSuffixType :: String -> Maybe Type
+intSuffixType suffix = case suffix of
+  "i64" -> Just (TyInt Signed W64)
+  "i32" -> Just (TyInt Signed W32)
+  "u64" -> Just (TyInt Unsigned W64)
+  "u32" -> Just (TyInt Unsigned W32)
+  "usize" -> Just TUsize
+  "u8" -> Just (TyInt Unsigned W8)
+  _ -> Nothing
 
 -- Parser
 --

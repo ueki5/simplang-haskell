@@ -115,12 +115,12 @@ main = (setUtf8Encoding >>) . hspec $ do
       tokenize "5u32 7u64" `shouldBe` Right [TIntSuffixed 5 (TyInt Unsigned W32), TIntSuffixed 7 (TyInt Unsigned W64)]
     it "u64の最大値・2^64以上の値もそのまま保持する" $
       tokenize "18446744073709551615u64 18446744073709551616" `shouldBe` Right [TIntSuffixed 18446744073709551615 (TyInt Unsigned W64), TInt 18446744073709551616]
-    it "u32の後に識別子文字が続く場合はサフィックスとみなさない" $
-      tokenize "5u32x" `shouldBe` Right [TInt 5, TIdent "u32x"]
-    it "数字の直後が'i64'/'i32'に一致しない識別子ならサフィックスとして扱わずTInt+TIdentのまま" $
-      tokenize "10abc" `shouldBe` Right [TInt 10, TIdent "abc"]
-    it "'i64'/'i32'の直後に識別子構成文字が続く場合はサフィックスとして誤消費しない" $
-      tokenize "10i64x" `shouldBe` Right [TInt 10, TIdent "i64x"]
+    it "u32の後に識別子文字が続く場合はエラー" $
+      tokenize "5u32x" `shouldBe` Left "invalid suffix for integer literal: u32x"
+    it "数字の直後の英字が型サフィックスでなければエラー" $
+      tokenize "10abc" `shouldBe` Left "invalid suffix for integer literal: abc"
+    it "'i64'/'i32'の直後に識別子構成文字が続く場合はエラー" $
+      tokenize "10i64x" `shouldBe` Left "invalid suffix for integer literal: i64x"
 
   describe "parse" $ do
     it "整数リテラル" $
@@ -1498,8 +1498,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       tokenize "a[0]" `shouldBe` Right [TIdent "a", TLBracket, TInt 0, TRBracket]
     it "usizeサフィックス付き整数リテラルを変換する" $
       tokenize "5usize" `shouldBe` Right [TIntSuffixed 5 TUsize]
-    it "usizeの後に識別子文字が続く場合はサフィックスとみなさない" $
-      tokenize "5usizex" `shouldBe` Right [TInt 5, TIdent "usizex"]
+    it "usizeの後に識別子文字が続く場合はエラー" $
+      tokenize "5usizex" `shouldBe` Left "invalid suffix for integer literal: usizex"
     let parseSource src = tokenize src >>= fmap splitMain . parse
     it "配列型の型注釈と配列リテラル" $
       parseSource "fn main() -> i64 {\nlet a: [i32; 3] = [1, 2, 3];\n0\n}"
@@ -3570,8 +3570,8 @@ main = (setUtf8Encoding >>) . hspec $ do
     let u8 = TyInt Unsigned W8
     it "型サフィックスu8" $
       tokenize "97u8" `shouldBe` Right [TIntSuffixed 97 u8]
-    it "u8の後が識別子の構成文字ならサフィックスとみなさない" $
-      tokenize "1u8x" `shouldBe` Right [TInt 1, TIdent "u8x"]
+    it "u8の後が識別子の構成文字ならエラー" $
+      tokenize "1u8x" `shouldBe` Left "invalid suffix for integer literal: u8x"
     it "バイトリテラルはu8の整数リテラルになる" $
       tokenize "b'a'" `shouldBe` Right [TIntSuffixed 97 u8]
     it "バイトリテラルのエスケープ" $
@@ -5809,6 +5809,54 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSourceAndRun "fn main() -> bool { let x = -1i32; x & -1 == x && x & -2147483648 == -2147483648 }" `shouldReturn` "true"
     it "キャストで意図して切り詰める" $
       compileSourceAndRun "fn main() -> i32 { 5000000000i64 as i32 }" `shouldReturn` "705032704"
+
+  describe "16進・2進・8進のリテラルと桁区切り（tokenize）" $ do
+    let ints src vs = tokenize src `shouldBe` Right (map TInt vs)
+        u8 = TyInt Unsigned W8
+        i32 = TyInt Signed W32
+    it "基数の接頭辞" $ do
+      ints "0xff 0xFF 0xaB09 0x0" [255, 255, 43785, 0]
+      ints "0b1010 0b0 0o17 0o777" [10, 0, 15, 511]
+      ints "007 010 0" [7, 10, 0]
+      ints "0x1f32 0xb1 0xe" [7986, 177, 14]
+      ints "0x1_0000_0000_0000_0000" [18446744073709551616]
+    it "桁区切り" $
+      ints "1_000 1_ 1__0 0x_ff 0b_1 0b1000_0101 0_1" [1000, 1, 10, 255, 1, 133, 1]
+    it "型サフィックス" $ do
+      tokenize "0xffu8 0b11u8 1_000i32 1_000_i32 0xb1i32"
+        `shouldBe` Right [TIntSuffixed 255 u8, TIntSuffixed 3 u8, TIntSuffixed 1000 i32, TIntSuffixed 1000 i32, TIntSuffixed 177 i32]
+      tokenize "0o17usize 0xffu64" `shouldBe` Right [TIntSuffixed 15 TUsize, TIntSuffixed 255 (TyInt Unsigned W64)]
+    it "直後に記号が続く" $
+      tokenize "0x1..0xf+0b1;0xf.x" `shouldBe` Right [TInt 1, TDotDot, TInt 15, TPlus, TInt 1, TSemicolon, TInt 15, TDot, TIdent "x"]
+    it "'_' と 'b' で始まるものはリテラルではない" $ do
+      tokenize "b1 x0ff" `shouldBe` Right [TIdent "b1", TIdent "x0ff"]
+      tokenize "b'0'" `shouldBe` Right [TIntSuffixed 48 u8]
+      tokenize "_1" `shouldSatisfy` isLeft
+    it "数字が無い" $ do
+      tokenize "0x" `shouldBe` Left "no digits in integer literal: 0x"
+      tokenize "0b_" `shouldBe` Left "no digits in integer literal: 0b_"
+      tokenize "0xu8" `shouldBe` Left "no digits in integer literal: 0x"
+    it "基数に無い数字" $ do
+      tokenize "0b12" `shouldBe` Left "invalid digit in binary literal: 2"
+      tokenize "0o178" `shouldBe` Left "invalid digit in octal literal: 8"
+    it "正しくないサフィックス" $ do
+      tokenize "0xfg" `shouldBe` Left "invalid suffix for integer literal: g"
+      tokenize "0Xff" `shouldBe` Left "invalid suffix for integer literal: Xff"
+      tokenize "0b1e3" `shouldBe` Left "invalid suffix for integer literal: e3"
+      tokenize "1_000x" `shouldBe` Left "invalid suffix for integer literal: x"
+
+  describe "16進・2進・8進のリテラルと桁区切り（意味論エラー）" $ do
+    let inMain body = fmap (const ()) (tokenize ("fn main() {\n" ++ body ++ "\n}") >>= parse >>= compileMain)
+    it "範囲の検査は10進と同じ" $ do
+      inMain "let x: i32 = 0xffff_ffff;" `shouldBe` Left "literal out of range for i32: 4294967295"
+      inMain "0x1ffu8;" `shouldBe` Left "literal out of range for u8: 511"
+      inMain "let x: i32 = -0x8000_0000; let y: u32 = 0xffff_ffff; let z = 0xffff_ffffu32 as i32;" `shouldBe` Right ()
+
+  describe "compile + codegen + gcc（16進・2進・8進のリテラルの結合テスト）" $ do
+    it "sample/samp068-0.sl" $
+      compileSourceAndRun "const FNV_OFFSET: u32 = 0x811c_9dc5;\nconst FLAGS: u8 = 0b1000_0101;\n\nfn byte(x: u32, i: u32) -> u32 { x >> i * 8 & 0xff }\n\nfn main() -> i64 {\n    let sum = byte(FNV_OFFSET, 0) + byte(FNV_OFFSET, 3);\n    let n = if FLAGS & 0b100 != 0 { 1_000 } else { 0 };\n    n + sum as i64 + 0o17\n}\n" `shouldReturn` "1341"
+    it "const・static・配列の長さ・添字・for の範囲" $
+      compileSourceAndRun "const M: u64 = 0xffff_ffff_ffff_ffff;\nstatic S: [u8; 0b11] = [0x0f, 0xF0, 0o10];\nfn main() -> i64 {\nlet n = 0;\nfor i in 0x0..0x3usize { n = n * 1_000 + S[i] as i64; }\nif M == !0 && S[0b10] == 8 { n } else { 0 }\n}" `shouldReturn` "15240008"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
