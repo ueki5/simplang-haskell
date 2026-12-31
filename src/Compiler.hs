@@ -10,7 +10,7 @@ import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (listToMaybe, mapMaybe, maybeToList)
 import Data.Word (Word32, Word64)
-import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), intRepr)
+import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), ForIter (..), GlobalDecl (..), GlobalKind (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), intRepr)
 
 -- -- Debug Printサンプル（pTraceShow: 純粋関数内, pTraceShowM: モナド内）
 -- import Debug.Pretty.Simple (pTraceShow, pTraceShowM)
@@ -720,7 +720,7 @@ compileUnitExpr _ UnitLit = pure []
 compileUnitExpr ctx (Block body) = compileUnitBlock ctx body
 compileUnitExpr ctx (If branches maybeElse) = compileIf ctx (compileUnitBlock ctx) branches maybeElse
 compileUnitExpr ctx (While cond body) = compileWhile ctx cond body
-compileUnitExpr ctx (For name start rangeEnd end body) = compileFor ctx name start rangeEnd end body
+compileUnitExpr ctx (For name iter body) = compileFor ctx name iter body
 compileUnitExpr ctx e = (++ [IPop]) <$> compileExprTyped ctx TUnit e
 
 -- let の初期化式をコンパイルし、オフセット off の変数へストアする命令列を返す。
@@ -779,13 +779,53 @@ compileWhile ctx cond body = do
         ++ [Jmp startLabel, Label endLabel]
     )
 
--- for を展開する（値は積まない）。次に渡す値（カウンタ）と上限を名前の無いスロットに置き、毎回の先頭で「続きがあるかを
--- 調べ、カウンタをループ変数へ写し、カウンタを進める」。本体より前に進めるので、continue は while と同じく先頭へ飛べばよく、
--- 本体でループ変数を書き換えても回数は変わらない。終了を含む範囲は、型の最大値で終わると加算が一周するため、
--- カウンタと上限の大小でなく、続きがあるかのフラグで終わりを決める（docs/step060.md 1.5）
-compileFor :: Ctx -> String -> Expr -> RangeEnd -> Expr -> Body -> CompileM [Instr]
-compileFor ctx name start rangeEnd end body = do
+-- for を展開する（値は積まない）。次に渡す値を名前の無いスロットに置き、毎回の先頭で「続きがあるかを調べ、
+-- 次の値をループ変数へ写し、次へ進める」。本体より前に進めるので、continue は while と同じく先頭へ飛べばよく、
+-- 本体でループ変数を書き換えても回数は変わらない
+compileFor :: Ctx -> String -> ForIter -> Body -> CompileM [Instr]
+compileFor ctx name iter body = do
   lift (checkNotGlobal name (ctxEnv ctx))
+  startLabel <- freshLabel "for_start"
+  endLabel <- freshLabel "for_end"
+  steps <- case iter of
+    ForRange start rangeEnd end -> rangeSteps ctx start rangeEnd end
+    ForEach e -> elementSteps ctx e
+  let bodyCtx =
+        ctx
+          { ctxEnv = Map.singleton name (LLocal (fsVar steps), fsVarType steps) : ctxEnv ctx,
+            ctxCursor = fsCursor steps,
+            ctxLoop = Just (startLabel, endLabel)
+          }
+  bodyInstrs <- compileUnitBlock bodyCtx body
+  pure
+    ( fsSetup steps
+        ++ [Label startLabel]
+        ++ fsHasNext steps
+        ++ [JmpIfZero endLabel]
+        ++ fsNext steps
+        ++ bodyInstrs
+        ++ [Jmp startLabel, Label endLabel]
+    )
+
+-- for の取り出し方（取り出すものの種類によって違う部分）
+data ForSteps = ForSteps
+  { -- ループの前の準備
+    fsSetup :: [Instr],
+    -- 続きがあるか（0 なら終わり）を積む
+    fsHasNext :: [Instr],
+    -- 次の値をループ変数へ写し、次へ進める
+    fsNext :: [Instr],
+    -- ループ変数のオフセットと型
+    fsVar :: Int,
+    fsVarType :: Type,
+    -- 本体の cursor
+    fsCursor :: Int
+  }
+
+-- 範囲 start..end / start..=end。カウンタと上限を置く。終了を含む範囲は、型の最大値で終わると加算が一周するため、
+-- カウンタと上限の大小でなく、続きがあるかのフラグで終わりを決める（docs/step060.md 1.5）
+rangeSteps :: Ctx -> Expr -> RangeEnd -> Expr -> CompileM ForSteps
+rangeSteps ctx start rangeEnd end = do
   -- 端の型は比較と同じく単一化する（どちらも型の決まらないリテラルなら i64）
   ty <- lift (operandType (ctxDecls ctx) (ctxEnv ctx) start end)
   (sg, w) <- maybe (failC ("range bounds must be integers, found " ++ typeName ty)) pure (intRepr ty)
@@ -807,33 +847,48 @@ compileFor ctx name start rangeEnd end body = do
             more
           )
       advance = load counter ++ [Push 1, IAdd (opWidth w)] ++ arithFixup sg w ++ store counter
-  startLabel <- freshLabel "for_start"
-  endLabel <- freshLabel "for_end"
   startInstrs <- compileExprTyped ctx ty start
   endInstrs <- compileExprTyped ctx {ctxCursor = counter} ty end
-  let bodyCtx =
-        ctx
-          { ctxEnv = Map.singleton name (LLocal var, ty) : ctxEnv ctx,
-            ctxCursor = bodyCursor,
-            ctxLoop = Just (startLabel, endLabel)
-          }
-  bodyInstrs <- compileUnitBlock bodyCtx body
   pure
-    ( startInstrs
-        ++ store counter
-        ++ endInstrs
-        ++ store limit
-        ++ setup
-        ++ [Label startLabel]
-        ++ hasNext
-        ++ [JmpIfZero endLabel]
-        ++ load counter
-        ++ store var
-        ++ updateMore
-        ++ advance
-        ++ bodyInstrs
-        ++ [Jmp startLabel, Label endLabel]
-    )
+    ForSteps
+      { fsSetup = startInstrs ++ store counter ++ endInstrs ++ store limit ++ setup,
+        fsHasNext = hasNext,
+        fsNext = load counter ++ store var ++ updateMore ++ advance,
+        fsVar = var,
+        fsVarType = ty,
+        fsCursor = bodyCursor
+      }
+
+-- 配列へのポインタ・スライス e の要素。どちらもスライスとして評価し（&[T; N] は変換される）、その2スロット
+-- （先頭のアドレスと長さ）を、そのまま次の要素のアドレスと残りの個数として使う（docs/step064.md 1.4）
+elementSteps :: Ctx -> Expr -> CompileM ForSteps
+elementSteps ctx e = do
+  iterTy <- lift (inferTyOf (ctxDecls ctx) (ctxEnv ctx) e)
+  elemTy <- case iterTy of
+    ITKnown (TPtr (TArray elemTy _)) -> pure elemTy
+    ITKnown (TSlice elemTy) -> pure elemTy
+    ITIntLit -> failC "cannot iterate over a value of type integer literal"
+    _ -> case defaultInferTy iterTy of
+      ty@(TArray _ _) -> failC ("cannot iterate over " ++ typeName ty ++ " by value (use & to iterate over references)")
+      ty -> failC ("cannot iterate over a value of type " ++ typeName ty)
+  let sliceTy = TSlice elemTy
+      varTy = TPtr elemTy
+      next = ctxCursor ctx - stackBytes (ctxStructs ctx) sliceTy
+      remaining = next + 8
+      var = next - stackBytes (ctxStructs ctx) varTy
+  instrs <- compileExprTyped ctx sliceTy e
+  pure
+    ForSteps
+      { fsSetup = instrs ++ storeLocal sliceTy next,
+        fsHasNext = [Load W64 remaining],
+        fsNext =
+          [Load W64 next, Store W64 var]
+            ++ (Load W64 next : addOffset (stackBytes (ctxStructs ctx) elemTy))
+            ++ [Store W64 next, Load W64 remaining, Push 1, ISub W64, Store W64 remaining],
+        fsVar = var,
+        fsVarType = varTy,
+        fsCursor = var
+      }
 
 -- 仮引数を let と同じ規則でスタックスロットに割り付ける（宣言順どおりに詰める）。
 -- 戻り値: (宣言順の(名前, オフセット, 型)のリスト, 変換後のEnv用スコープ, 最終cursor)

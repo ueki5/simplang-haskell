@@ -39,7 +39,8 @@ data FnDecl     = FnDecl Visibility String [(String, TypeExpr)] TypeExpr Body   
 data ExternFn   = ExternFn Visibility String [(String, TypeExpr)] TypeExpr      -- extern "C" の宣言：公開範囲, 名前, 仮引数, 戻り値型（本体なし）
 type Body       = ([Stmt], Expr)                                        -- 文の列 + 末尾式（fn 本体・ブロック・if/while/for の本体）
 -- Expr の with-block 式：Block Body（ブロック式）、If [(Expr, Body)] (Maybe Body)（if 式）、While Expr Body（while 式）、
--- For String Expr RangeEnd Expr Body（for 式：ループ変数, 開始, 終了を含むか, 終了, 本体。data RangeEnd = ExclusiveEnd | InclusiveEnd）
+-- For String ForIter Body（for 式：ループ変数, 取り出すもの, 本体。data ForIter = ForRange Expr RangeEnd Expr | ForEach Expr、
+-- data RangeEnd = ExclusiveEnd | InclusiveEnd）
 -- 部分スライスの範囲は SliceRange Expr (Maybe Expr) (Maybe (RangeEnd, Expr))（基底, 開始, 終了）で、`&a[1..3]` は AddrOf (SliceRange ..)
 -- Stmt の SExprWithBlock Expr は、with-block 式を ';' 無しで文の位置に置いたもの（値は () でなければならない）
 -- 型注釈は TypeExpr（SLet String TypeExpr Expr など）。繰り返し配列リテラルは ArrayRepeat Expr Expr（長さが定数式）
@@ -149,7 +150,9 @@ main の有無は `compile` では検査しない（main の無いソースも�
 
 - `CompileM = StateT Int (Either String)` の状態がラベル番号のカウンタで、`freshLabel` が `.Lif_end3` のような一意なラベルを払い出す。`Env`/`cursor` と違って巻き戻してはいけない値なので、引数ではなく State で持ち回る
 - `LoopCtx`（直近のループの continue/break ラベル）と `ReturnCtx`（fn 名・戻り値型・fn 末尾ラベル）は普通の引数として渡す。`while`・`for` に入るときだけ `LoopCtx` を差し替える
-- `compileFor` は、カウンタ（次に渡す値）・上限・ループ変数を別々のスロットに置く。毎回の先頭で「続きがあるかを調べる → カウンタをループ変数へ写す → カウンタを進める」を済ませてから本体を実行するので、`continue` は while と同じく先頭のラベルへ飛べばよく、本体でループ変数を書き換えても回数は変わらない。`..=` は、型の最大値で終わると加算が一周して大小比較では終わりを判定できないため、続きがあるかの bool のスロットを加えて判定する（理由は `docs/step060.md` の 1.5）
+- `compileFor` は、毎回の先頭で「続きがあるかを調べる → 次の値をループ変数へ写す → 次へ進める」を済ませてから本体を実行するので、`continue` は while と同じく先頭のラベルへ飛べばよく、本体でループ変数を書き換えても回数は変わらない。取り出すものによって違う部分は `ForSteps` にまとめる
+  - 範囲（`rangeSteps`）：カウンタ（次に渡す値）・上限・ループ変数を別々のスロットに置く。`..=` は、型の最大値で終わると加算が一周して大小比較では終わりを判定できないため、続きがあるかの bool のスロットを加えて判定する（理由は `docs/step060.md` の 1.5）
+  - 要素（`elementSteps`）：式を期待型 `&[T]` でコンパイルし（`&[T; N]` は変換される）、その2スロットをそのまま「次の要素のアドレス」と「残りの個数」として使う。必ず範囲の中を指すので、添字の範囲検査は出さない
 - `return` と末尾式はどちらも fn 末尾ラベルへ合流する
 - `compileIf` は本体をコンパイルする関数を引数に取り、値を返す if（`compileBlock`）と値を使わない if（`compileUnitBlock`）で共用する
 - break/continue は `JmpDrop`、return と if/while/for の内部のジャンプは `Jmp` を出す。式の途中のブロックから抜けると操作スタックに値が残っているため、break/continue はそれを飛び先の深さまで捨てる（→ 6 アライメント）。return は値を積んだまま飛び、その下に残った値はエピローグの `leave` が捨てる

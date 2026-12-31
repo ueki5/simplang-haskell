@@ -12,7 +12,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Lazy qualified as TL
 import Driver (BuildOpts (BuildOpts), CodegenInput (CodegenInput), Mode (..), Module (Module), build, setUtf8Encoding)
-import Parser (Expr (..), ExternFn (..), FnDecl (..), GlobalDecl (..), GlobalKind (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
+import Parser (Expr (..), ExternFn (..), FnDecl (..), ForIter (..), GlobalDecl (..), GlobalKind (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
@@ -4912,11 +4912,10 @@ main = (setUtf8Encoding >>) . hspec $ do
     let parseSource src = splitMain <$> (tokenize ("fn main() {\n" ++ src ++ "\n}") >>= parse)
     it "範囲の端は加減乗除・比較より弱い" $
       parseSource "for i in a + 1..b * 2 { f(i); }\nlet x = 1;"
-        `shouldBe` Right ([], [SExprWithBlock (For "i" (Add (Var "a") (Lit 1)) ExclusiveEnd (Mul (Var "b") (Lit 2)) ([SExpr (Call "f" [Var "i"])], UnitLit)), SLetInferred "x" (Lit 1)], UnitLit)
+        `shouldBe` Right ([], [SExprWithBlock (For "i" (ForRange (Add (Var "a") (Lit 1)) ExclusiveEnd (Mul (Var "b") (Lit 2))) ([SExpr (Call "f" [Var "i"])], UnitLit)), SLetInferred "x" (Lit 1)], UnitLit)
     it "'}' の直前なら末尾式になる" $
-      parseSource "for i in 0..=s.x {}" `shouldBe` Right ([], [], For "i" (Lit 0) InclusiveEnd (Field (Var "s") "x") ([], UnitLit))
+      parseSource "for i in 0..=s.x {}" `shouldBe` Right ([], [], For "i" (ForRange (Lit 0) InclusiveEnd (Field (Var "s") "x")) ([], UnitLit))
     it "構文エラー" $ do
-      parseSource "for x in a {}" `shouldBe` Left "expected '..' or '..=' in for loop"
       parseSource "for i in (0..3) {}" `shouldBe` Left "expected closing parenthesis"
       parseSource "for i 0..3 {}" `shouldBe` Left "expected TIn, got: TInt 0"
       parseSource "for in 0..3 {}" `shouldBe` Left "expected identifier, got: TIn"
@@ -5407,7 +5406,7 @@ main = (setUtf8Encoding >>) . hspec $ do
     let inMain body = splitMain <$> (tokenize ("fn main() {\n" ++ body ++ "\n}") >>= parse)
     it "while・for の後の ; も式文になる" $ do
       inMain "while false {};" `shouldBe` Right ([], [SExpr (While (BoolLit False) ([], UnitLit))], UnitLit)
-      inMain "for i in 0..2 {};" `shouldBe` Right ([], [SExpr (For "i" (Lit 0) ExclusiveEnd (Lit 2) ([], UnitLit))], UnitLit)
+      inMain "for i in 0..2 {};" `shouldBe` Right ([], [SExpr (For "i" (ForRange (Lit 0) ExclusiveEnd (Lit 2)) ([], UnitLit))], UnitLit)
     it "後に文・末尾式が続く" $
       inMain "{ 1 }; {} let x = 2; { x }"
         `shouldBe` Right ([], [SExpr (Block ([], Lit 1)), SExprWithBlock (Block ([], UnitLit)), SLetInferred "x" (Lit 2)], Block ([], Var "x"))
@@ -5457,6 +5456,101 @@ main = (setUtf8Encoding >>) . hspec $ do
       runMain "let i = 0;\nlet s = 0;\nwhile true { i = i + 1; { if i == 2 { continue; } if i > 4 { break; } i }; s = s * 10 + i; };\ns" `shouldReturn` "134"
     it "捨てるブロックの中からの return" $
       compileSourceAndRun "fn f(c: bool) -> i64 { 1 + { { if c { return 5; } 2 }; 10 } }\nfn main() -> i64 { f(true) * 100 + f(false) }" `shouldReturn` "511"
+
+  describe "要素を順に取り出すfor（parse）" $ do
+    let parseSource src = splitMain <$> (tokenize ("fn main() {\n" ++ src ++ "\n}") >>= parse)
+    it "in の式の直後が '{' なら ForEach" $ do
+      parseSource "for x in &a {}" `shouldBe` Right ([], [], For "x" (ForEach (AddrOf (Var "a"))) ([], UnitLit))
+      parseSource "for x in &a[1..3] {}"
+        `shouldBe` Right ([], [], For "x" (ForEach (AddrOf (SliceRange (Var "a") (Just (Lit 1)) (Just (ExclusiveEnd, Lit 3))))) ([], UnitLit))
+    it "構文エラー" $ do
+      parseSource "for x in a; {}" `shouldBe` Left "expected '..', '..=' or '{' in for loop"
+      parseSource "for x in P { n: 1 } {}" `shouldBe` Left "struct literal is not allowed in condition (surround it with parentheses)"
+
+  describe "要素を順に取り出すfor（compile）" $ do
+    let mainInstrs src = (\(_, _, instrs) -> instrs) <$> (tokenize src >>= parse >>= compileMain)
+    it "スライスの2スロットを次の要素のアドレスと残りの個数として使う" $
+      mainInstrs "static T: [i32; 3] = [1, 2, 3];\nfn main() {\nfor x in &T {}\n}"
+        `shouldBe` Right
+          [ LoadGlobalAddr (sym "T"),
+            Push 3,
+            Store W64 (-8),
+            Store W64 (-16),
+            Label ".Lfor_start1",
+            Load W64 (-8),
+            JmpIfZero ".Lfor_end2",
+            Load W64 (-16),
+            Store W64 (-24),
+            Load W64 (-16),
+            Push 4,
+            IAdd W64,
+            Store W64 (-16),
+            Load W64 (-8),
+            Push 1,
+            ISub W64,
+            Store W64 (-8),
+            Jmp ".Lfor_start1",
+            Label ".Lfor_end2",
+            Push 0,
+            Label ".Lfn_end0"
+          ]
+
+  describe "要素を順に取り出すfor（意味論エラー）" $ do
+    let inMain body = fmap (const ()) (tokenize ("struct P { n: i64 }\nstatic G: i64 = 0;\nfn f() -> [i64; 2] { [1, 2] }\nfn main() {\nlet a = [1, 2, 3];\nlet s: &[i64] = &a;\n" ++ body ++ "\n}") >>= parse >>= compileMain)
+    it "配列の値は & を促す" $ do
+      inMain "for x in a {}" `shouldBe` Left "cannot iterate over [i64; 3] by value (use & to iterate over references)"
+      inMain "for x in [1, 2] {}" `shouldBe` Left "cannot iterate over [i64; 2] by value (use & to iterate over references)"
+      inMain "for x in f() {}" `shouldBe` Left "cannot iterate over [i64; 2] by value (use & to iterate over references)"
+    it "取り出せない型" $ do
+      inMain "let p = &a; for x in &p {}" `shouldBe` Left "cannot iterate over a value of type &&[i64; 3]"
+      inMain "for x in &s {}" `shouldBe` Left "cannot iterate over a value of type &&[i64]"
+      inMain "for x in &a[0] {}" `shouldBe` Left "cannot iterate over a value of type &i64"
+      inMain "for x in \"abc\" {}" `shouldBe` Left "cannot iterate over a value of type &str"
+      inMain "let p = P { n: 1 }; for x in p {}" `shouldBe` Left "cannot iterate over a value of type P"
+      inMain "for x in 5 {}" `shouldBe` Left "cannot iterate over a value of type integer literal"
+      inMain "for x in y {}" `shouldBe` Left "undeclared variable: y"
+    it "ループ変数はポインタで、for の中だけで見える" $ do
+      inMain "let n = 0; for x in &a { n = n + x; }" `shouldSatisfy` isLeft
+      inMain "for x in &a {} *x;" `shouldBe` Left "undeclared variable: x"
+      inMain "for G in &a {}" `shouldBe` Left "cannot shadow global: G"
+    it "本体の値は()" $
+      inMain "for x in &a { 5 }" `shouldBe` Left "type mismatch: expected (), found integer literal"
+
+  describe "compile + codegen + gcc（要素を順に取り出すforの結合テスト）" $ do
+    it "sample/samp064-0.sl" $
+      compileSourceAndRun "struct Item { price: i64, count: i64 }\n\nfn total(items: &[Item]) -> i64 {\n    let sum = 0;\n    for it in items {\n        if it.count == 0 { continue; }\n        sum = sum + it.price * it.count;\n    }\n    sum\n}\n\nfn main() -> i64 {\n    let a = [1, 2, 3];\n    for x in &a { *x = *x * 10; }\n    let n = 0;\n    for x in &a[1..] { n = n + *x; }\n    let items = [Item { price: 5, count: 2 }, Item { price: 9, count: 0 }];\n    total(&items) * 100 + n\n}\n" `shouldReturn` "1050"
+    let decls = "struct P { tag: u8, v: i64 }\nstruct H { items: [i32; 3], names: &[&str] }\nstatic T: [i64; 3] = [4, 5, 6];\nstatic N: i64 = 0;\nfn id(s: &[i64]) -> &[i64] { N = N + 1; s }\nfn sum(s: &[i64]) -> i64 { let n = 0; for x in s { n = n * 10 + *x; } n }\nfn find(s: &[i64], v: i64) -> i64 { let i = 0; for x in s { if *x == v { return i; } i = i + 1; } -1 }\n"
+        runMain body = compileSourceAndRun (decls ++ "fn main() -> i64 {\nlet a = [1, 2, 3];\nlet n = 0;\n" ++ body ++ "\n}")
+    it "整数の幅ごとの間隔と符号" $ do
+      runMain "let b = [250u8, 251, 252]; for x in &b { n = n * 1000 + *x as i64; } n" `shouldReturn` "250251252"
+      runMain "let b = [-1i32, 2, -3]; for x in &b { n = n * 10 + *x as i64; } n" `shouldReturn` "-83"
+      runMain "let b = [4000000000u32, 5]; for x in &b { n = n + *x as i64; } n" `shouldReturn` "4000000005"
+    it "bool・&str・スライス・()の要素" $ do
+      runMain "let b = [true, false, true]; for x in &b { n = n * 10 + if *x { 1 } else { 2 }; } n" `shouldReturn` "121"
+      runMain "let b = [\"a\", \"\", \"bcd\"]; for x in &b { n = n * 10 + x.len() as i64; } n" `shouldReturn` "103"
+      runMain "let b: [&[i64]; 2] = [&a, &a[1..]]; for x in &b { for y in *x { n = n * 10 + *y; } } n" `shouldReturn` "12323"
+      runMain "let b = [(), ()]; for x in &b { n = n + 1; } n" `shouldReturn` "2"
+    it "構造体と入れ子の配列の要素" $ do
+      runMain "let b = [P { tag: 1, v: 20 }, P { tag: 3, v: 40 }]; for p in &b { p.v = p.v + p.tag as i64; } b[0].v * 100 + b[1].v" `shouldReturn` "2143"
+      runMain "let m = [[1, 2, 3], [4, 5, 6]]; for r in &m { for x in r { n = n * 10 + *x; } n = n + r[0] * 0; } n" `shouldReturn` "123456"
+    it "static・ポインタの変数・部分スライス・フィールド・関数の戻り値" $ do
+      runMain "for x in &T { *x = *x + 1; } sum(&T)" `shouldReturn` "567"
+      runMain "let p = &a; let q = &p; for x in p { n = n * 10 + *x; } for x in *q { n = n * 10 + *x; } n" `shouldReturn` "123123"
+      runMain "for x in &a[1..] { n = n * 10 + *x; } n" `shouldReturn` "23"
+      runMain "let names = [\"ab\", \"c\"]; let h = H { items: [7, 8, 9], names: &names }; for x in &h.items { n = n * 10 + *x as i64; } for s in h.names { n = n * 10 + s.len() as i64; } n" `shouldReturn` "78921"
+      runMain "for x in id(&a) { n = n * 10 + *x; } n * 10 + N" `shouldReturn` "1231"
+    it "空のスライスと1個の配列" $
+      runMain "for x in &a[3..] { n = n + 100; } let b = [7]; for x in &b { n = n + *x; } n" `shouldReturn` "7"
+    it "本体で元のスライス・ループ変数を書き換えても回数は変わらず、要素の書き換えは見える" $ do
+      runMain "let s: &[i64] = &a; for x in s { s = &s[1..]; n = n * 10 + *x; } n * 10 + s.len() as i64" `shouldReturn` "1230"
+      runMain "for x in &a { n = n * 10 + *x; x = &T[0]; a[2] = 9; } n" `shouldReturn` "129"
+    it "break・continue・return と、範囲のfor・whileとの入れ子" $ do
+      runMain "for x in &a { if *x == 2 { continue; } for i in 0..5 { if i == *x { break; } n = n * 10 + i; } } n" `shouldReturn` "12"
+      runMain "while true { for x in &a { if *x == 2 { break; } n = n + 1; } if n > 3 { break; } } n * 100 + find(&a, 3) * 10 + find(&a, 8)" `shouldReturn` "419"
+    it "式の途中のブロックの中のforと、式の途中からのbreak・continue" $
+      runMain "let r = 1 + 2 * { for x in &a { n = n + 10 * { if *x == 1 { continue; } if *x == 3 { break; } *x }; } sum(&a) + n };\nr" `shouldReturn` "287"
+    it "10万回繰り返してもスタックがずれない" $
+      runMain "for i in 0..100000 { for x in &a { n = n + sum(&a[2..]) - *x; } } n" `shouldReturn` "300000"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String

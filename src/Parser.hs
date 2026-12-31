@@ -1,4 +1,4 @@
-module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), StructDecl (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), RangeEnd (..), Body, intRepr, tokenize, parse) where
+module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), StructDecl (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), RangeEnd (..), ForIter (..), Body, intRepr, tokenize, parse) where
 
 import Control.Monad (when)
 import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toUpper)
@@ -110,8 +110,16 @@ data Expr
     If [(Expr, Body)] (Maybe Body)
   | -- while 条件式 {...}（条件が真である間、本体を繰り返す。値は常に ()。本体の末尾式は () でなければならない）
     While Expr Body
-  | -- for 変数 in 開始..終了 {...} / 開始..=終了（変数は for が宣言し、本体の中だけで見える。値と本体の末尾式は While と同じく ()）
-    For String Expr RangeEnd Expr Body
+  | -- for 変数 in 取り出すもの {...}（変数は for が宣言し、本体の中だけで見える。値と本体の末尾式は While と同じく ()）
+    For String ForIter Body
+  deriving (Show, Eq)
+
+-- for が順に取り出すもの
+data ForIter
+  = -- 範囲 開始..終了 / 開始..=終了
+    ForRange Expr RangeEnd Expr
+  | -- 配列へのポインタ・スライスの要素（変数は要素へのポインタ。docs/step064.md）
+    ForEach Expr
   deriving (Show, Eq)
 
 -- 範囲の終了を含まない（`..`）か含む（`..=`）か
@@ -817,19 +825,24 @@ parseWhileExpr tokens = do
   (body, rest'') <- parseBlockBody rest'
   Right (While cond body, rest'')
 
--- for-expr ::= 'for' IDENT 'in' cond ('..' | '..=') cond block（先頭の'for'は呼び出し側で消費済み）。
--- 範囲の端は if・while の条件式と同じ式（後に '{' が続くので、括弧の外に構造体リテラルは書けない。docs/step060.md 1.6）
+-- for-expr ::= 'for' IDENT 'in' for-iter block（先頭の'for'は呼び出し側で消費済み）。
+-- for-iter ::= cond ('..' | '..=') cond | cond
+-- 範囲の端・要素を取り出す式は if・while の条件式と同じ式（後に '{' が続くので、括弧の外に構造体リテラルは書けない。docs/step060.md 1.6）
 parseForExpr :: [Token] -> ParseResult Expr
 parseForExpr tokens = do
   (name, rest) <- expectIdent tokens
-  (start, rest1) <- expectToken TIn rest >>= parseCond
-  (rangeEnd, rest2) <- case rest1 of
-    (TDotDot : rest') -> Right (ExclusiveEnd, rest')
-    (TDotDotEq : rest') -> Right (InclusiveEnd, rest')
-    _ -> Left "expected '..' or '..=' in for loop"
-  (end, rest3) <- parseCond rest2
-  (body, rest4) <- expectToken TLBrace rest3 >>= parseBlockBody
-  Right (For name start rangeEnd end body, rest4)
+  (e, rest1) <- expectToken TIn rest >>= parseCond
+  (iter, rest2) <- case rest1 of
+    (TDotDot : rest') -> range e ExclusiveEnd rest'
+    (TDotDotEq : rest') -> range e InclusiveEnd rest'
+    (TLBrace : _) -> Right (ForEach e, rest1)
+    _ -> Left "expected '..', '..=' or '{' in for loop"
+  (body, rest3) <- expectToken TLBrace rest2 >>= parseBlockBody
+  Right (For name iter body, rest3)
+  where
+    range start rangeEnd rest = do
+      (end, rest') <- parseCond rest
+      Right (ForRange start rangeEnd end, rest')
 
 -- break-stmt ::= 'break' ';'（先頭の'break'は呼び出し側で消費済み）
 parseBreakStmt :: [Token] -> ParseResult Stmt
