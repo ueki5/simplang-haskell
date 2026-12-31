@@ -100,7 +100,7 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - 脱糖：ブロック（fn 本体を含む）の末尾式の省略と `return;` は `UnitLit` に、`->` の省略は戻り値型 `TUnit` にする。AST 上は末尾式・return の値が常に存在する
 - `&&` は1つのトークン `TAndAnd` で、二項の位置では論理演算 `And` になる。型（`&&i64`）と前置の位置では、パーサが `TAmp` 2つに分けて読む
 - 字句の文字の判定（識別子・空白）は ASCII に限る（`isAsciiAlpha`・`isIdentChar`・`isAsciiSpace`）。文字列リテラルの外の ASCII 以外の文字は `unexpected character: あ (U+3042)` とし、コードポイントを添える
-- 型サフィックス付き整数リテラル（`9999i64`）は字句解析で1トークン `TIntSuffixed` にまとめる。サフィックスの直後が識別子の構成文字なら（`10i64x`）サフィックスとみなさない
+- 整数リテラル（`integerLiteral`）は、数字に続く英数字と `_` をひとまとまりとして読み、基数の接頭辞・数字・型サフィックスに分ける。サフィックスが無ければ `TInt`、あれば1トークン `TIntSuffixed` にする。基数と `_` は字句解析で消え、値だけが残る。残りがサフィックスでなければ（`10i64x`・`10abc`）エラーにする
 - バイトリテラル `b'a'` も字句解析で `TIntSuffixed 97 u8` にする（`byteLiteral`）。エスケープの解釈は `escapeSequence`
 - 文字列リテラル（`stringLiteral`）はエスケープを処理し、Unicode の文字列の `TString` にする。`escapeSequence` を共用し、`\x` は `\x7F` までに限る。`\u{…}` は `unicodeEscape` が読む。式の位置では `StrLit`、import と extern の ABI ではパスと ABI の文字列として使う
 - トップレベル（`parseItems`）は `fn` / `const` / `static` / `extern` / `struct` を混在して読み、`progGlobals`・`progFns`・`progExterns`・`progStructs` に振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる

@@ -60,7 +60,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 |---|---|
 | キーワード | `fn` `let` `if` `else` `while` `for` `in` `break` `continue` `return` `true` `false` `as` `import` `const` `static` `pub` `extern` `struct` |
 | 識別子 | ASCII の英字で始まり、ASCII の英数字と `_` が続く |
-| 整数リテラル | 10進のみ。`42`（型なし）、`42i32` `42i64` `42u8` `42u32` `42u64` `42usize`（型サフィックス付き。空白を挟まない） |
+| 整数リテラル | 10進 `42`、16進 `0xff`（数字は大文字でもよい）、2進 `0b1010`、8進 `0o17`。先頭が `0` だけの `010` は10進の 10。桁を `_` で区切れる（`1_000`・`0x_ff`・`1_`。先頭には書けない）。型サフィックスを空白を挟まずに付けられる（`42i32` `42i64` `42u8` `42u32` `42u64` `42usize`・`0xffu8`・`1_000_i32`）。型と範囲の規則は書き方によらない（→ 4.6）。誤りは `invalid digit in binary literal: 2`・`invalid suffix for integer literal: abc`・`no digits in integer literal: 0x` |
 | バイトリテラル | `b'a'`。型は `u8` で、値は文字のコード（`b'a'` は `97u8` と同じ）。ASCII の文字1つか、エスケープ `\n` `\r` `\t` `\\` `\'` `\"` `\0` `\xHH`（`\x00`〜`\xFF`）を書く |
 | 文字列リテラル | `"..."`。式としての型は `&str`（→ 6.2）。import のパスと extern の ABI の指定にも使う。改行は含められない。ASCII 以外の文字も書ける。エスケープは `\n` `\r` `\t` `\\` `\'` `\"` `\0` `\x00`〜`\x7F`（`\x80` 以上は `out of range hex escape`）、`\u{3042}`（1〜6桁の16進の Unicode のコードポイント。サロゲートと U+10FFFF を超える値は `invalid unicode escape`） |
 | 記号 | `+ - * / ! & = == != < <= > >= -> ( ) { } [ ] , : ; . .. ..=` |
