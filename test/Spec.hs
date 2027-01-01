@@ -3012,8 +3012,9 @@ main = (setUtf8Encoding >>) . hspec $ do
         `shouldBe` Left "type mismatch: expected &[i64; 1], found &[i64]"
     it "&のない配列はスライスにならない" $
       compileSource "fn main() -> i64 {\nlet a = [1];\nlet s: &[i64] = a;\n0\n}" `shouldBe` Left "array cannot be used as a value: a"
-    it "スライスどうしは比較できない" $
-      compileSource "fn main() -> bool {\nlet a = [1];\nlet s: &[i64] = &a;\nlet t: &[i64] = &a;\ns == t\n}" `shouldBe` Left "cannot compare slices"
+    it "スライスどうしは == で比べられ、大小比較はできない（step077）" $ do
+      compileSource "fn main() -> bool {\nlet a = [1];\nlet s: &[i64] = &a;\nlet t: &[i64] = &a;\ns == t\n}" `shouldBe` Right ()
+      compileSource "fn main() -> bool {\nlet a = [1];\nlet s: &[i64] = &a;\nlet t: &[i64] = &a;\ns < t\n}" `shouldBe` Left "slices can only be compared with == and !="
     it "スライスのアドレスを取れる（step058）" $
       fmap (const ()) (compileSource "fn main() -> i64 {\nlet a = [1];\nlet s: &[i64] = &a;\nlet p = &s;\n0\n}") `shouldBe` Right ()
     it "mainはスライスを返せない" $
@@ -3814,8 +3815,8 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "fn main() -> u8 {\nlet s = \"abc\";\ns[0]\n}" `shouldBe` Left "cannot index into a value of type &str"
     it "添字への代入はエラー" $
       compileSource "fn main() {\nlet s = \"abc\";\ns[0] = 1u8;\n}" `shouldBe` Left "cannot index into a value of type &str"
-    it "文字列の比較はエラー" $
-      compileSource "fn main() -> bool { \"a\" == \"b\" }" `shouldBe` Left "cannot compare strings"
+    it "文字列は比べられる（step077）" $
+      fmap (const ()) (compileSource "fn main() -> bool { \"a\" == \"b\" }") `shouldBe` Right ()
     it "&strへのポインタ・型注釈の無いletの&strとスライスの配列は書ける（step058）" $ do
       fmap (const ()) (compileSource "fn main() {\nlet s = \"abc\";\nlet p = &s;\n}") `shouldBe` Right ()
       fmap (const ()) (compileSource "fn main() {\nlet a = [\"a\", \"b\"];\n}") `shouldBe` Right ()
@@ -4804,10 +4805,10 @@ main = (setUtf8Encoding >>) . hspec $ do
     let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
         inMain body = compileSource (slotsDecls ++ "fn main() {\n" ++ body ++ "\n}")
     it "比較" $ do
-      inMain "let a = [\"a\"];\na == a;" `shouldBe` Left "cannot compare strings"
-      inMain "let a = [[\"a\"]];\na != a;" `shouldBe` Left "cannot compare strings"
-      inMain "let x = [1];\nlet s: &[i64] = &x;\nlet a = [s];\na == a;" `shouldBe` Left "cannot compare slices"
-      inMain "tok(1).text == \"a\";" `shouldBe` Left "cannot compare strings"
+      inMain "let a = [\"a\"];\na == a;" `shouldBe` Left "cannot compare [&str; 1] (elements of type &str cannot be compared)"
+      inMain "let a = [[\"a\"]];\na != a;" `shouldBe` Left "cannot compare [[&str; 1]; 1] (elements of type &str cannot be compared)"
+      inMain "let x = [1];\nlet s: &[i64] = &x;\nlet a = [s];\na == a;" `shouldBe` Left "cannot compare [&[i64]; 1] (elements of type &[i64] cannot be compared)"
+      inMain "tok(1).text == \"a\";" `shouldBe` Right ()
     it "要素・フィールドの型" $ do
       inMain "let a = [\"a\", 1];" `shouldBe` Left "type mismatch: expected &str, found integer literal"
       inMain "let x = [1];\nlet y = [1, 2];\nlet a = [&x, &y];" `shouldBe` Left "type mismatch: &[i64; 1] and &[i64; 2]"
@@ -5624,7 +5625,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       inMain "let t: &str = &[1u8, 2][1..];" `shouldBe` Left "cannot take address of a temporary value"
       inMain "&s[0i32..];" `shouldBe` Left "type mismatch: expected usize, found i32"
       inMain "s[1..][0];" `shouldBe` Left "cannot index into a value of type &str"
-      inMain "&s[1..] == s;" `shouldBe` Left "cannot compare strings"
+      inMain "&s[1..] == s;" `shouldBe` Right ()
       inMain "let p = &s; let q = &p; &q[1..];" `shouldBe` Left "cannot slice a value of type &&&str"
     it "fnから返せ、staticに代入できる（指す先はローカル変数ではない）" $ do
       inFn "fn f(s: &str) -> &str { &s[1..] }" `shouldBe` Right ()
@@ -6405,6 +6406,117 @@ main = (setUtf8Encoding >>) . hspec $ do
             code `shouldBe` ExitFailure 1
         )
         ["i64", "i32", "u64", "u32", "u8"]
+
+  describe "文字列・スライスの比較（compile・codegen）" $ do
+    let compileMainInstrs src = (\(_, _, is) -> is) <$> (tokenize src >>= parse >>= compileMain)
+        strs = [PushStr [97], Push 1, PushStr [98, 99], Push 2]
+        strCompare op = compileMainInstrs ("fn main() -> bool { \"a\" " ++ op ++ " \"bc\" }")
+    it "&strの ==・!= はISliceEq 1" $ do
+      strCompare "==" `shouldBe` Right (strs ++ [ISliceEq 1, Push 1, ICmpEq, Label ".Lfn_end0"])
+      strCompare "!=" `shouldBe` Right (strs ++ [ISliceEq 1, Push 1, ICmpNe, Label ".Lfn_end0"])
+    it "&strの大小比較はIStrCmpの結果と0の比較" $
+      mapM_
+        (\(op, instr) -> strCompare op `shouldBe` Right (strs ++ [IStrCmp, Push 0, instr, Label ".Lfn_end0"]))
+        [("<", ICmpLt), ("<=", ICmpLe), (">", ICmpGt), (">=", ICmpGe)]
+    it "スライスの比較は要素の大きさを渡し、配列へのポインタは長さを積んで変換する" $ do
+      let instrs body = filter (`elem` [ISliceEq 4, ISliceEq 24, Push 3]) <$> compileMainInstrs ("fn f(s: &[i32; 3], t: &[i32]) -> bool { s == t }\nfn main() -> bool { " ++ body ++ " }")
+      instrs "let t: &[[i64; 3]] = &[[1, 2, 3]][..]; true" `shouldBe` Left "cannot take address of a temporary value"
+      instrs "let a = [[7, 8, 9]]; let t: &[[i64; 3]] = &a; t == t" `shouldBe` Right [ISliceEq 24]
+      instrs "let a = [7i32, 8, 9]; let t: &[i32] = &a; t == &a" `shouldBe` Right [Push 3, Push 3, ISliceEq 4]
+    it "repe cmpsb の前にフラグを「等しい」にする（長さ0のため）" $ do
+      codegenMain [] TBool [Push 0, Push 0, Push 0, Push 0, ISliceEq 8] `shouldContain` "    cmpq  %rax, %rax\n    repe cmpsb\n1:\n    sete  %al\n"
+      codegenMain [] TBool [Push 0, Push 0, Push 0, Push 0, IStrCmp] `shouldContain` "    cmpq  %rcx, %rcx\n    repe cmpsb\n    jne   1f\n    cmpq  %rdx, %rax\n1:\n"
+
+  describe "文字列・スライスの比較（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+        decls = "struct P { x: i64 }\nstatic PS: [P; 1] = [P { x: 1 }];\nstatic NS: [&str; 2] = [\"a\", \"b\"];\nstatic A: [i64; 2] = [1, 2];\n"
+        inMain body = compileSource (decls ++ "fn main() {\nlet s: &[i64] = &A;\n" ++ body ++ "\n}")
+    it "スライスの大小比較" $ do
+      inMain "s < s;" `shouldBe` Left "slices can only be compared with == and !="
+      inMain "s >= &A;" `shouldBe` Left "slices can only be compared with == and !="
+    it "&str・スライス・構造体を要素に持つ配列・スライス" $ do
+      inMain "NS == NS;" `shouldBe` Left "cannot compare [&str; 2] (elements of type &str cannot be compared)"
+      inMain "let t: &[&str] = &NS; t == t;" `shouldBe` Left "cannot compare &[&str] (elements of type &str cannot be compared)"
+      inMain "let a = [s]; let t: &[&[i64]] = &a; t != t;" `shouldBe` Left "cannot compare &[&[i64]] (elements of type &[i64] cannot be compared)"
+      inMain "let a = [[\"a\"]]; let t: &[[&str; 1]] = &a; t == t;" `shouldBe` Left "cannot compare &[[&str; 1]] (elements of type &str cannot be compared)"
+      inMain "let t: &[P] = &PS; t == t;" `shouldBe` Left "cannot compare structs"
+      inMain "let t: &[P] = &PS; t == &PS;" `shouldBe` Left "cannot compare structs"
+    it "型の不一致" $ do
+      inMain "s == \"a\".as_bytes();" `shouldBe` Left "type mismatch: &[i64] and &[u8]"
+      inMain "s == b\"ab\";" `shouldBe` Left "type mismatch: &[i64] and &[u8; 2]"
+      inMain "s == A;" `shouldBe` Left "type mismatch: &[i64] and [i64; 2]"
+      inMain "s == [1, 2];" `shouldBe` Left "type mismatch: &[i64] and [i64; 2]"
+      inMain "\"a\" == \"a\".as_bytes();" `shouldBe` Left "type mismatch: &str and &[u8]"
+      inMain "\"a\" == 'a';" `shouldBe` Left "type mismatch: &str and char"
+      inMain "for x in &NS { x == \"a\"; }" `shouldBe` Left "type mismatch: &&str and &str"
+      inMain "let n: i64 = \"a\" == \"a\";" `shouldBe` Left "type mismatch: expected i64, found bool"
+    it "定数式には書けない" $ do
+      compileSource "const B: bool = \"a\" == \"b\";\nfn main() {}" `shouldBe` Left "initializer of B is not a constant expression"
+      compileSource "static B: bool = \"a\" < \"b\";\nfn main() {}" `shouldBe` Left "initializer of B is not a constant expression"
+
+  describe "compile + codegen + gcc（文字列・スライスの比較の結合テスト）" $ do
+    let decls =
+          "struct T { k: u8, name: &str, v: &[i64] }\nstatic LOG: i64 = 0;\nstatic S: &str = \"abc\";\nstatic A: [i64; 3] = [1, 2, 3];\nstatic V: &[i64] = &A;\n"
+            ++ "fn str(n: i64, s: &str) -> &str { LOG = LOG * 10 + n; s }\n"
+            ++ "fn eq(a: &[i64], b: &[i64]) -> bool { a == b }\n"
+            ++ "fn bit(b: bool, n: i64) -> i64 { if b { n } else { 0 } }\n"
+            ++ "fn ops(a: &str, b: &str) -> i64 { bit(a == b, 1) + bit(a != b, 2) + bit(a < b, 4) + bit(a <= b, 8) + bit(a > b, 16) + bit(a >= b, 32) }\n"
+        runAs ty body = compileSourceAndRun (decls ++ "fn main() -> " ++ ty ++ " {\n" ++ body ++ "\n}")
+        -- 式の値がすべて true であること
+        allTrue exprs = mapM_ (\e -> ((,) e <$> runAs "bool" e) `shouldReturn` (e, "true")) exprs
+    it "sample/samp077-0.sl" $
+      (readFile "sample/samp077-0.sl" >>= compileSourceAndRun) `shouldReturn` "2"
+    it "&strの6つの演算子（すべての組をコードポイントの辞書式順序と比べる）" $ do
+      let words' = ["", "a", "b", "ab", "abc", "abd", "xbc", "Z", "\DEL", "é", "あ", "あい", "あう", "ん", "ア", "\x1F468", "\0", "a\0"]
+          lit w = "\"" ++ concatMap (\c -> "\\u{" ++ showHex (fromEnum c) "" ++ "}") w ++ "\""
+          -- UTF-8 のバイト列の順序は、コードポイントの列の順序と同じ
+          ops a b = sum [n | (True, n) <- [(a == b, 1), (a /= b, 2), (a < b, 4), (a <= b, 8), (a > b, 16), (a >= b, 32)]] :: Int
+          expected = foldl (\h (a, b) -> h * 31 + ops a b) 7 [(a, b) | a <- words', b <- words']
+      runAs "i64" ("let ws = [" ++ concatMap (\w -> lit w ++ ", ") (init words') ++ lit (last words') ++ "];\nlet h = 7;\nfor a in &ws { for b in &ws { h = h * 31 + ops(*a, *b); } }\nh")
+        `shouldReturn` show expected
+    it "アドレスでなく中身と長さを比べる" $
+      allTrue
+        [ "let s = \"abcabc\"; &s[..3] == &s[3..]",
+          "let s = \"abcabc\"; &s[..3] == S && S == &s[3..]",
+          "let s = \"abc\"; &s[..2] != s && &s[..2] < s && &s[..0] == \"\" && &s[3..] == &s[..0]",
+          "let s = \"abxaby\"; &s[..3] != &s[3..] && &s[..3] < &s[3..]"
+        ]
+    it "被演算子の場所（変数・static・要素・フィールド・戻り値・ブロック・if）" $
+      allTrue
+        [ "let t = T { k: 1, name: \"abc\", v: V }; t.name == S && T { k: 1, name: \"abc\", v: V }.name == t.name && t.v == V",
+          "let ns = [\"x\", \"abc\"]; ns[1] == S && ns[0] != S && [\"x\", \"abc\"][1] == S",
+          "let p = &S; *p == \"abc\" && \"abc\" == *p",
+          "S == { let t = \"abc\"; t } && S == (if LOG == 0 { \"abc\" } else { \"x\" })",
+          "let b = S == \"abc\"; b",
+          "S.as_bytes() == b\"abc\" && b\"abc\" == S.as_bytes() && S.as_bytes() != b\"abcd\" && S.as_bytes() != b\"abd\""
+        ]
+    it "スライスの要素の型" $
+      allTrue
+        [ "let a = [1u8, 2]; let b = [1u8, 3]; let s: &[u8] = &a; s != &b && { b[1] = 2; s == &b }",
+          "let a = [-1i32, 2]; let b = [-1i32, 2, 3]; let s: &[i32] = &a; s != &b && s == &b[..2]",
+          "let a = [true, false]; let b = [true, true]; let s: &[bool] = &a; s != &b && &a[..1] == &b[1..]",
+          "let a = ['あ', 'い']; let b = ['い', 'あ']; let s: &[char] = &a; s != &b && &a[1..] == &b[..1]",
+          "let x = 1; let y = 1; let a = [&x, &y]; let b = [&x, &x]; &a[..1] == &b[1..] && &a[1..] != &b[1..]",
+          "let a = [[1, 2], [3, 4]]; let b = [[0, 0], [1, 2], [3, 4]]; let s: &[[i64; 2]] = &a; s == &b[1..] && s != &b[..2]",
+          "let a = [(), ()]; let b = [()]; let s: &[()] = &a; s != &b && &s[1..] == &b"
+        ]
+    it "スライスの長さと位置" $
+      allTrue
+        [ "let b = [1, 2, 3]; eq(&A, &b) && V == &b && &b == V",
+          "let b = [1, 2, 4]; !eq(&A, &b) && { b[2] = 3; b[0] = 0; V != &b }",
+          "let b = [9, 2, 9]; &V[1..2] == &b[1..2] && &V[1..1] == &b[3..] && &V[..0] != &b",
+          "let b = [1, 2, 3, 0]; V != &b && V == &b[..3]"
+        ]
+    it "配列へのポインタどうしと&&strどうしはアドレスの比較のまま" $
+      allTrue
+        [ "let a = [1, 2]; let b = [1, 2]; &a != &b && &a == &a && *&a == *&b && &a[..] == &b && { let s: &[i64] = &a; s == &b }",
+          "let s = \"a\"; let t = \"a\"; &s != &t && *&s == *&t"
+        ]
+    it "左辺から1回ずつ評価する" $
+      runAs "i64" "str(1, \"a\") == str(2, \"b\"); str(3, \"a\") < str(4, \"a\"); LOG" `shouldReturn` "1234"
+    it "条件・論理演算・実引数（操作スタックに値がある状態）" $ do
+      runAs "i64" "let s = \"aaab\"; let n = 0; while &s[..1] == \"a\" { s = &s[1..]; n = n + 1; } n * 10 + bit(s == \"b\", 1)" `shouldReturn` "31"
+      runAs "i64" "100 + ops(str(1, \"a\"), str(2, \"b\")) + bit(str(3, \"b\") > \"a\" && str(4, \"x\") == \"x\", 1000) + LOG * 10000" `shouldReturn` "12341114"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String

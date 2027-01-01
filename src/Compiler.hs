@@ -101,6 +101,13 @@ data Instr
     IMemCopy Int
   | -- 操作スタックの2つのアドレスをpopし、その先の n バイトがすべて等しければ 1、異なれば 0 をpushする（配列の比較 用）
     IMemEq Int
+  | -- 操作スタックの [左のアドレス, 左の長さ, 右のアドレス, 右の長さ]（先頭が右の長さ）をpopし、長さが等しく、
+    -- その先の 長さ × n バイト（n は要素の大きさ）もすべて等しければ 1、そうでなければ 0 をpushする
+    -- （スライス・&str の比較 用。docs/step077.md 1.1）
+    ISliceEq Int
+  | -- ISliceEq と同じ4スロットをpopし、バイト列の辞書式順序で左が小さければ -1、等しければ 0、大きければ 1 をpushする
+    -- （&str の大小比較 用。docs/step077.md 1.2）
+    IStrCmp
   | -- 関数呼び出し: 操作スタックに積まれた引数（左から順、1つ目のIntは引数のスロット数の合計）を
     -- 引数の位置へ割り当ててcallし、戻り値（2つ目のIntはそのスロット数）を%rax（2スロットなら続けて%rdx）からpushして戻す
     ICall String Int Int
@@ -1217,15 +1224,15 @@ inferTyOf decls env expr = go expr
     -- シフトの型は左辺の型（シフト量の型は問わない。検査は compileShift が行う）
     go (Shl a _) = go a
     go (Shr a _) = go a
-    -- Eq/Neq は被演算子同士の型を単一化するが、ノード自体の型は常に TBool
+    -- 比較は被演算子同士の型を単一化するが、ノード自体の型は常に TBool
     -- （算術演算と異なり、被演算子の型と結果の型が一致しない）
     -- 配列リテラルとの比較では、リテラルの要素の型を他方に合わせるため operandType で検査する
     go (Eq a b) = operandType decls env a b >> Right (ITKnown TBool)
     go (Neq a b) = operandType decls env a b >> Right (ITKnown TBool)
-    go (Lt a b) = combine a b >> Right (ITKnown TBool)
-    go (Le a b) = combine a b >> Right (ITKnown TBool)
-    go (Gt a b) = combine a b >> Right (ITKnown TBool)
-    go (Ge a b) = combine a b >> Right (ITKnown TBool)
+    go (Lt a b) = operandType decls env a b >> Right (ITKnown TBool)
+    go (Le a b) = operandType decls env a b >> Right (ITKnown TBool)
+    go (Gt a b) = operandType decls env a b >> Right (ITKnown TBool)
+    go (Ge a b) = operandType decls env a b >> Right (ITKnown TBool)
     -- キャスト（as i64/as i32）の結果型は被演算子によらず常に確定する（BoolLit と同様、部分木を辿る必要はない）
     go (Cast _ ty) = Right (ITKnown ty)
     -- 配列リテラルの型は要素の型を単一化したものを要素型とする配列。
@@ -1440,7 +1447,11 @@ operandType decls env a b = case (isArrayLiteral a, isArrayLiteral b) of
   (False, False) -> do
     ta <- inferTyOf decls env a
     tb <- inferTyOf decls env b
-    defaultInferTy <$> unifyInferTy ta tb
+    case (ta, tb) of
+      -- 片方がスライスなら、他方の配列へのポインタをスライスへ変換して比べる（変換は compileExprTyped の入口で行う。docs/step077.md 1.4）
+      (ITKnown sliceTy@(TSlice elemTy), ITKnown (TPtr (TArray elemTy' _))) | elemTy == elemTy' -> Right sliceTy
+      (ITKnown (TPtr (TArray elemTy' _)), ITKnown sliceTy@(TSlice elemTy)) | elemTy == elemTy' -> Right sliceTy
+      _ -> defaultInferTy <$> unifyInferTy ta tb
   where
     mismatch ta tb = Left ("type mismatch: " ++ typeName ta ++ " and " ++ typeName tb)
     -- 配列リテラルの要素の型（要素が無型リテラルだけなら ITIntLit）
@@ -2297,20 +2308,38 @@ compileCompare ctx expected l r allowBool cmp
       case opTy of
         TBool | not allowBool -> failC "type mismatch: expected i32 or i64, found bool"
         TUnit | not allowBool -> failC "type mismatch: expected i32 or i64, found ()"
-        -- Rust のスライスの比較は要素どうしの比較になるため、先頭ポインタの比較と混同しないよう禁止する
-        -- 要素に持つ配列も、末端の値ごとに比べると中身でなくアドレスの比較になるので同じ（docs/step058.md 1.5）
-        _ | TSlice _ <- arrayLeafType opTy -> failC "cannot compare slices"
-        _ | TStr <- arrayLeafType opTy -> failC "cannot compare strings"
+        -- 要素の &str・スライスは、バイトで比べると中身でなくアドレスの比較になるので比べられない（docs/step077.md 1.3）
+        _
+          | Just elemTy <- comparedElemType opTy,
+            slotCount elemTy > 1 ->
+              failC ("cannot compare " ++ typeName opTy ++ " (elements of type " ++ typeName elemTy ++ " cannot be compared)")
         -- Rust で #[derive(PartialEq)] を付けない構造体と同じく比べられない（構造体を要素に持つ配列も）
-        _ | containsStruct opTy -> failC "cannot compare structs"
+        _ | containsStruct (fromMaybe opTy (comparedElemType opTy)) -> failC "cannot compare structs"
         -- 配列は要素ごとに比べる（== と != だけ。Rust の辞書式の大小比較は扱わない）
         TArray _ _
           | not allowBool -> failC "arrays can only be compared with == and !="
           | otherwise -> compileArrayCompare ctx opTy l r (cmp opTy)
-        _ -> do
-          li <- compileExprTyped ctx opTy l
-          ri <- compileExprTyped ctx opTy r
-          pure (li ++ ri ++ [cmp opTy])
+        -- スライスは長さと要素を比べる（配列と同じく == と != だけ）
+        TSlice elemTy
+          | not allowBool -> failC "slices can only be compared with == and !="
+          | otherwise -> operands opTy [ISliceEq (stackBytes (ctxStructs ctx) elemTy), Push 1, cmp opTy]
+        -- &str の大小比較は、比べた結果（-1・0・1）と 0 を比べる
+        TStr
+          | allowBool -> operands opTy [ISliceEq 1, Push 1, cmp opTy]
+          | otherwise -> operands opTy [IStrCmp, Push 0, cmp opTy]
+        _ -> operands opTy [cmp opTy]
+  where
+    -- 両辺の値を左から順に積み、比べる命令列を続ける
+    operands opTy instrs = do
+      li <- compileExprTyped ctx opTy l
+      ri <- compileExprTyped ctx opTy r
+      pure (li ++ ri ++ instrs)
+
+-- 配列・スライスの比較で実際に比べる値の型（入れ子の配列なら最も内側の要素）。配列・スライスでなければ Nothing
+comparedElemType :: Type -> Maybe Type
+comparedElemType (TArray elemTy _) = Just (arrayLeafType elemTy)
+comparedElemType (TSlice elemTy) = Just (arrayLeafType elemTy)
+comparedElemType _ = Nothing
 
 -- 配列の（入れ子なら最も内側の）要素の型。配列でなければその型
 arrayLeafType :: Type -> Type

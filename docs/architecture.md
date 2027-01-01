@@ -82,7 +82,7 @@ data StaticInit = SInt Int | SAddr String Int | SStr [Int]   -- static の初期
 data StaticItem = SVal Width StaticInit | SPad Int | SRepeat Int [StaticItem]   -- 静的領域に並べるもの：格納幅を持つ値 / 構造体のパディング（バイト数） / [e; N] の要素1つ分の並びの N 回の繰り返し
 type StaticData = (String, Int, [StaticItem])    -- static の初期値（シンボル名, アラインメント, 値とパディングの列）
 data CompiledModule = CompiledModule { cmStatics :: [StaticData], cmFns :: [(String, Type, [Instr])], cmMain :: Maybe (Type, [Instr]) }  -- fn は (名前, 戻り値の型, 命令列)
-data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | PushStr [Int] | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ。PushStr は文字列リテラル・バイト文字列リテラルのバイト列の先頭アドレスを積む。IDecodeChar はアドレスを取り、次の文字のアドレスと復号した文字を積む。IMemCopy n・IMemEq n は2つのアドレスを取り、n バイトをまとめて写す・比べる）
+data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | PushStr [Int] | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ。PushStr は文字列リテラル・バイト文字列リテラルのバイト列の先頭アドレスを積む。IDecodeChar はアドレスを取り、次の文字のアドレスと復号した文字を積む。IMemCopy n・IMemEq n は2つのアドレスを取り、n バイトをまとめて写す・比べる。ISliceEq n・IStrCmp は先頭アドレスと長さの組を2つ取り、等しいか（1・0）・辞書式順序の大小（-1・0・1）を積む）
 ```
 
 ## 4. パーサ
@@ -186,7 +186,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 配列どうしの `==`・`!=`（`compileArrayCompare`）は、両辺のアドレスを積んで `IMemEq 大きさ` で比べ、最後に `Push 1; ICmpEq`（`!=` は `ICmpNe`）で bool にする。比較できる型にはパディングが無く、等しい値は同じバイト列になるので、バイトで比べてよい（docs/step075.md 1.3）。アドレスは `aggregateOperand` が作る：配列変数は `LoadAddr`・`LoadGlobalAddr`、場所の式（`*e`・要素が配列の `a[i]`）は `addressOf` で1回だけ計算し、配列リテラル・ブロック・if・関数呼び出しは cursor の下の一時領域へ格納してそのアドレスとする。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
 - 配列のコピー（`compileAggregateCopy`）は、コピー元の型を検査し（配列リテラル・ブロック・if 以外は `inferMaybeType` で求めてコピー先と比べる）、コピー元のアドレス（`aggregateOperand`）、コピー先のアドレス（`aggregateDest`）の順に積んで、`IMemCopy 大きさ` で写す。`aggregateDest` は、ローカルなら `LoadAddr`、static なら `LoadGlobalAddr`、場所の式（`*p`・`a[i]`。`DestPlace`）ならコピー元の一時領域の下の cursor で計算したアドレス、戻り先（`DestIndirect`）なら戻り先スロットの値とオフセットの和を積む。let の初期化（`compileLetInit`）は `compileAggregateInto` で変数の領域へ直接書き込む。配列全体への代入（`SAssign`、左辺の型が配列の `SAssignPlace`）は常に `compileAggregateCopy` で、右辺の配列リテラルは一時領域へ格納してから写す。左辺の型は `placeType` で求め、アドレスの計算は右辺の後に置く。左辺に関数呼び出し・ブロックなどを含む（`mayHaveEffects`）なら、左辺の評価が右辺の変数を書き換えうるので、`aggregateTemp` で右辺を一時領域へ写し終えてから左辺を評価する
 - 配列の式の値を書き込み先（宣言中の let の変数か名前の無い一時領域 `DestLocal`、または配列を返す fn の戻り先 `DestIndirect`）へ書き込むのは `compileAggregateInto`：配列リテラルは `compileArrayLit`、関数呼び出しは `compileAggregateCall`、ブロックは文をコンパイルしてから末尾式を再帰で同じ書き込み先へ、if は `compileIf` の各分岐をブロックとして同じ書き込み先へ、それ以外は `compileAggregateCopy`。ブロックの変数は書き込み先の下に置く。末尾式ごとにコピー先の型で検査するので、ブロック・if そのものの型は事前に検査しない。`aggregateOperand` は配列リテラルとブロック・if を cursor の下の一時領域へ `compileAggregateInto` で書き込むので、代入のコピー元と比較のオペランドの両方でブロック・if が使える
-- 比較の被演算子の型（`operandType`）は、片方が配列リテラルなら他方の型に合わせる（両方なら要素の型を `InferTy` のまま単一化し、決まらなければ i64）。どちらも直接の配列リテラルでなければ、`inferTyOf` で求めて `unifyInferTy` で単一化する（ブロック・if の中のリテラルも他方に合わせる）。`inferMaybeType` の `Eq`・`Neq` も同じ判定を使う
+- 比較の被演算子の型（`operandType`）は、片方が配列リテラルなら他方の型に合わせる（両方なら要素の型を `InferTy` のまま単一化し、決まらなければ i64）。どちらも直接の配列リテラルでなければ、`inferTyOf` で求めて `unifyInferTy` で単一化する（ブロック・if の中のリテラルも他方に合わせる）。片方がスライス `&[T]` で他方が `&[T; N]` なら `&[T]` とし、変換は `compileExprTyped` の入口に任せる。`inferTyOf` の比較演算子も同じ判定を使う
 - `e.len()`（`MethodCall`）は、受け手が配列なら `Push N`、配列へのポインタなら式を、要素が配列の `a[i]` ならアドレスを（範囲の検査を含めて）評価して捨ててから `Push N`、スライスの変数なら長さのスロットを `Load`、それ以外のスライスの式なら評価して `INip`（2段目の先頭ポインタを捨てる）。受け手の型の検査は `methodRecvType`
 
 **構造体**は、配列と同じく「メモリ上で扱う型」（`isAggregate`）として、上の仕組みを共用する。
@@ -208,9 +208,10 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 期待型が `TSlice T` で、式の推論型が `TPtr (TArray T N)` なら、`compileExprTyped` の入口で式を配列へのポインタとしてコンパイルし `Push N` を続ける（unsized coercion。型推論 `inferMaybeType` では変換しない）
 - 配列の要素・構造体のフィールドに置いたスライス・`&str` は、16 バイトの値として、配列・構造体ごとまとめて写される。式の値を書き込む `writeValue` は、ローカルの領域なら `storeLocal`、戻り先なら `storeInd` を使う
 - スライス・`&str` へのポインタ（`isSlotsPtr`）は、添字（`arrayBase`）とメソッド（`methodRecvType`）で1段だけ `Deref` を補う
-- スライスどうしの比較（要素に持つ配列を含む。`arrayLeafType` で判定する）は `compileCompare` でエラー、main の戻り値のスライスは `buildFnSigs` でエラーにする
+- スライス・`&str` の比較（`compileCompare`）は、両辺の2スロットを順に積んで `ISliceEq 要素の大きさ`（`&str` は 1）で比べ、配列と同じく `Push 1; ICmpEq`（`!=` は `ICmpNe`）を続ける。`&str` の大小比較は `IStrCmp` の結果を `Push 0; ICmpLt` などで比べる。バイトで比べられない `&str`・スライス・構造体を要素に持つ配列・スライスは、`comparedElemType` で要素の型を調べてエラーにする（docs/step077.md）
+- main の戻り値のスライスは `buildFnSigs` でエラーにする
 - let の初期化（`compileLetInit`）で、配列の要素型が2スロットの型（型注釈の無い `let a = [s, t];` で推論されたもの）ならエラーにする（配列の要素は1スロットが前提）
-- `&str`（`TStr`）は2スロットの値としてスライスと同じ仕組みを使う。文字列リテラル `StrLit` は、`utf8Bytes` で UTF-8 のバイト列にして `PushStr バイト列; Push バイト長` にする。添字アクセス（`arrayBase`）・比較はエラー
+- `&str`（`TStr`）は2スロットの値としてスライスと同じ仕組みを使う。文字列リテラル `StrLit` は、`utf8Bytes` で UTF-8 のバイト列にして `PushStr バイト列; Push バイト長` にする。添字アクセス（`arrayBase`）はエラー
 - バイト文字列リテラル `ByteStrLit` の型は `&[u8; N]`（`byteStrType`）で、`PushStr バイト列` の1スロットにする。`&[u8]` への変換や添字は、配列へのポインタの仕組みのまま
 - `e.as_ptr()` の戻り値の型は `&u8`（`methodResultType`）。変数なら先頭のスロットを `Load`、それ以外は評価して長さを `IPop` で捨てる
 - `&str` だけが持つメソッドは `strMethodArity` に引数の個数とともに並べる。`s.as_bytes()` は、`&str` と `&[u8]` の表現が同じなので、受け手の2スロットをそのまま `&[u8]` の値とする。`s.is_char_boundary(i)` は受け手・引数を積んで `IStrBoundary` を続ける（位置が長さ以上なら、バイトを読まずに長さと等しいかどうかを結果とする）
@@ -263,6 +264,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - **32bit 演算**：`addl`/`subl`/`imull`/`idivl`/`negl` の後に `cltq`/`movslq` で符号拡張して 64bit スタックへ戻す。演算ごとにラップアラウンドする
 - **除算**：`cmpq $0` で除数を検査し、0 なら `.Ldiv_zero_error` へ。符号ありで除数が -1 のときは `cmove` で「被除数の符号反転・除数 1」に置き換えて割る（`最小値 / -1` で idiv が例外を起こすのを避け、最小値へラップさせる）。剰余（`IRem`/`IRemU`）も同じ命令列（`divideSigned`/`divideUnsigned`）で、`%rax` の商の代わりに `%rdx` の剰余を積む（除数が -1 なら 0 になる）
 - **範囲検査**：`IBoundsCheck N` は添字を符号なしで N と比較し、範囲外なら `.Lindex_error` へ（負の添字も巨大な値として検出される）。`IBoundsCheckDyn` は N の代わりに操作スタック上の長さと比べる。`ISliceRange` は開始・終了を長さと符号なしで比べ、不正なら `.Lslice_error` へ（`..=` は 終了 < 長さ を確かめてから終了に1を足すので、一周しない）。`SliceStr` なら続けて開始・終了の位置のバイトを読み、UTF-8 の継続バイトなら `.Lstr_boundary_error` へ（長さと等しい位置は読まずに境界とする）
+- **長さ 0 の比較**：`ISliceEq`・`IStrCmp` の長さは 0 になりうる。`repe cmpsb` は回数が 0 だとフラグを変えないので、直前の `cmpq`（同じレジスタどうし）で「等しい」にしておく
 - **スタックフレーム**：命令列中の `Load`/`Store`/`StoreArg`/`LoadAddr` のオフセットの最大絶対値を 16 バイトに切り上げてフレームサイズとし（`Compiler.hs` の `frameSize`。切り上げる前の `localBytes` が上限 `maxFrameSize` を超える fn は `compileFnDecl` がエラーにするので、変位・即値は符号付き 32bit に収まる）、プロローグで一度だけ `subq`。エピローグは `leave`
 - **関数呼び出し**：SysV AMD64 ABI。1〜6個目の引数はレジスタ（`%rdi` `%rsi` `%rdx` `%rcx` `%r8` `%r9`、`argRegs`）で渡し、7個目以降はスタックで渡す（call の時点で7個目が `(%rsp)`、8個目が `8(%rsp)`…。引数の個数に上限はない）。呼ばれた側はプロローグ直後に `StoreArg` でローカルのスロットへ退避する（7個目以降は `16(%rbp)` から8バイト間隔の位置からコピーする。`stackArgOffset`。u8 は下位 8bit のレジスタ `argReg8` から `movb` で退避する）。引数の位置はスロット単位で割り当てる（スライスは先頭ポインタと長さで2つ）。戻り値は `%rax`、2スロットの値（スライス）は `%rax`（先頭ポインタ）と `%rdx`（長さ）。`epilogueRet` が fn の戻り値の型を受け取って取り出し、`genCall` は call の後に戻り値のスロット数だけ積む
 - **スタック渡しの並べ替え**：実引数は左から右へ評価して積むため、操作スタック上の並びは ABI と逆になる。7個以上の呼び出しでは `genCall` が、最後の引数から順に `pushq off(%rsp)` で7個目以降を複製して並べ直し、レジスタ渡しの分は元の位置から `movq` で読む。call 後に複製・パディング・元の引数をまとめて `addq` で捨てる
