@@ -39,6 +39,8 @@ data Token
   | TArrow
   | TComma
   | TColon
+  | -- '::'
+    TPathSep
   | TAssign
   | TEq
   | TNeq
@@ -128,6 +130,8 @@ data Expr
     SliceRange Expr (Maybe Expr) (Maybe (RangeEnd, Expr))
   | -- メソッド呼び出し `e.name(args)`（受け付けるメソッドと型の組み合わせはcompile側で検査する）
     MethodCall Expr String [Expr]
+  | -- 型に属する関数の呼び出し `String::from(e)`（型名, 関数名, 実引数。受け付ける組み合わせは compile 側で検査する）
+    PathCall String String [Expr]
   | -- 構造体リテラル `Point { x: 1, y: 2 }`（フィールドは書いた順。`Point { x }` は `x: Var "x"` へ脱糖する）
     StructLit String [(String, Expr)]
   | -- フィールドの参照 `e.x`（e は構造体の場所か、構造体へのポインタ）
@@ -237,7 +241,8 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- compile 側が const を評価した後で長さを数に解決した型（Type）にする（traverse で長さを評価する）
 -- TChar は char（Unicode のスカラー値。整数型ではないので intRepr は Nothing。docs/step073.md 1.1）
 -- TStr は &str（UTF-8 のバイト列への参照。先頭ポインタとバイト長の組で、&[u8] と同じ表現の別の型。str 単独の型は持たない）
-data TypeOf n = TyInt Signedness Width | TUsize | TBool | TChar | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TStruct String
+-- TOwnedStr は String（ヒープ上の文字列。先頭ポインタ・長さ・容量の 24 バイトで、配列・構造体と同じくメモリ上で扱う。docs/step078.md）
+data TypeOf n = TyInt Signedness Width | TUsize | TBool | TChar | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TOwnedStr | TStruct String
   deriving (Show, Eq, Functor, Foldable, Traversable)
 
 -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラルで使う）
@@ -259,6 +264,7 @@ tokenize [] = Right []
 tokenize ('=' : '=' : cs) = (TEq :) <$> tokenize cs
 tokenize ('!' : '=' : cs) = (TNeq :) <$> tokenize cs
 tokenize ('&' : '&' : cs) = (TAndAnd :) <$> tokenize cs
+tokenize (':' : ':' : cs) = (TPathSep :) <$> tokenize cs
 tokenize ('|' : '|' : cs) = (TOrOr :) <$> tokenize cs
 tokenize ('<' : '<' : cs) = (TShl :) <$> tokenize cs
 tokenize ('>' : '>' : cs) = (TShr :) <$> tokenize cs
@@ -820,6 +826,7 @@ parseType "str" = Left "str type must be used behind a reference: &str"
 parseType "usize" = Right TUsize
 parseType "bool" = Right TBool
 parseType "char" = Right TChar
+parseType "String" = Right TOwnedStr
 -- 組み込みの型名でなければ構造体名とみなす（定義の有無は compile 側で検査する）
 parseType ty = Right (TStruct ty)
 
@@ -1193,6 +1200,7 @@ autoRef e = e
 -- primary ::= INT | INT ('i64' | 'i32' | 'u64' | 'u32' | 'usize') | 'true' | 'false' | '(' ')' | IDENT | IDENT '(' (expr (',' expr)*)? ')'
 --           | '(' expr ')' | '[' expr (',' expr)* ']' | '[' expr ';' expr ']' | STRING | expr-with-block
 --           | IDENT '{' (init (',' init)* ','?)? '}'（条件式の括弧などの外では不可）
+--           | IDENT '::' IDENT '(' (expr (',' expr)*)? ')'
 -- init    ::= IDENT ':' expr | IDENT
 parsePrimary :: StructLits -> [Token] -> ParseResult Expr
 parsePrimary _ (TInt n : rest) = Right (Lit n, rest)
@@ -1200,6 +1208,10 @@ parsePrimary _ (TIntSuffixed n ty : rest) = Right (LitTyped n ty, rest)
 parsePrimary _ (TTrue : rest) = Right (BoolLit True, rest)
 parsePrimary _ (TFalse : rest) = Right (BoolLit False, rest)
 parsePrimary _ (TLParen : TRParen : rest) = Right (UnitLit, rest)
+parsePrimary _ (TIdent tyName : TPathSep : TIdent name : TLParen : rest) = do
+  (args, rest') <- parseArgList rest
+  Right (PathCall tyName name args, rest')
+parsePrimary _ (TIdent tyName : TPathSep : _) = Left ("expected function call after " ++ tyName ++ "::")
 parsePrimary _ (TIdent name : TLParen : rest) = do
   (args, rest') <- parseArgList rest
   Right (Call name args, rest')

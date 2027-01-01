@@ -6518,6 +6518,154 @@ main = (setUtf8Encoding >>) . hspec $ do
       runAs "i64" "let s = \"aaab\"; let n = 0; while &s[..1] == \"a\" { s = &s[1..]; n = n + 1; } n * 10 + bit(s == \"b\", 1)" `shouldReturn` "31"
       runAs "i64" "100 + ops(str(1, \"a\"), str(2, \"b\")) + bit(str(3, \"b\") > \"a\" && str(4, \"x\") == \"x\", 1000) + LOG * 10000" `shouldReturn` "12341114"
 
+  describe "String（字句・構文）" $ do
+    it ":: は1つのトークン" $ do
+      tokenize "a::b" `shouldBe` Right [TIdent "a", TPathSep, TIdent "b"]
+      tokenize "x: :: :" `shouldBe` Right [TIdent "x", TColon, TPathSep, TColon]
+    it "型名::名前(実引数) は PathCall" $ do
+      (tokenize "fn main() { String::from(\"a\").len(); }" >>= parse) `shouldSatisfy` either (const False) (isInfixOf "MethodCall (PathCall \"String\" \"from\" [StrLit \"a\"]) \"len\" []" . show)
+
+  describe "String（compile・codegen）" $ do
+    let instrsOf src = (\(fs, _, is) -> concat ([i | (_, _, i) <- fs] ++ [is])) <$> (tokenize src >>= parse >>= compileMain)
+        clones src = length . filter (== ICall bufClone 4 1) <$> instrsOf ("fn id(s: String) -> String { String::from(\"r\") }\nfn main() {\n" ++ src ++ "\n}")
+        bufClone = ".Lbuf_clone"
+        asm src = (\(fs, t, is) -> codegen [] [] fs (Just (t, is))) <$> (tokenize src >>= parse >>= compileMain)
+    it "String::from は書き込み先へ直接作る" $
+      (fmap (\(_, _, is) -> is) (tokenize "fn main() { let s = String::from(\"ab\"); }" >>= parse >>= compileMain))
+        `shouldBe` Right [PushStr [97, 98], Push 2, LoadAddr (-24), Push 1, ICall bufClone 4 1, IPop, Push 0, Label ".Lfn_end0"]
+    -- id の中の1回と合わせた数
+    it "場所からのコピーは複製し、一時値は複製しない" $ do
+      clones "let a = String::new();" `shouldBe` Right 2
+      clones "let a = String::new(); let b = a;" `shouldBe` Right 3
+      clones "let a = String::new(); a = a; id(a);" `shouldBe` Right 4
+      clones "let a = id(id(String::new()));" `shouldBe` Right 2
+      clones "let a = String::new(); a = id(String::new());" `shouldBe` Right 3
+      clones "let a = String::new(); let p = &a; *p = *p; a == *p; a.len(); &a[..];" `shouldBe` Right 3
+    it "複製の関数は、使うファイルにだけ出力する" $ do
+      fmap (isInfixOf "Lbuf_clone") (asm "fn main() { let s = \"a\"; }") `shouldBe` Right False
+      fmap (length . filter (== ".Lbuf_clone:") . lines) (asm "fn f() -> String { String::new() }\nfn main() { f(); let s = f(); let t = s; }") `shouldBe` Right 1
+
+  describe "String（意味論エラー）" $ do
+    let failsWith src err = (src, fmap (const ()) (tokenize src >>= parse >>= compileMain)) `shouldBe` (src, Left err)
+    it "置ける場所" $ do
+      "fn main() { let s = [\"a\".to_string()]; }" `failsWith` "String cannot be used as an array element"
+      "fn main() { let s = [String::new(); 3]; }" `failsWith` "String cannot be used as an array element"
+      "fn f(s: &[String]) {} fn main() {}" `failsWith` "String cannot be used as an array element"
+      "struct P { name: String } fn main() {}" `failsWith` "String cannot be used as a struct field: name"
+      "const C: String = String::new(); fn main() {}" `failsWith` "invalid type for constant: C"
+      "static S: String = \"abc\"; fn main() {}" `failsWith` "type mismatch: expected String, found &str"
+      "static T: String = String::new(); static S: String = T; fn main() {}" `failsWith` "initializer of S is not a constant expression"
+      "extern \"C\" { fn f(s: String); } fn main() {}" `failsWith` "type not allowed in extern function signature: String (f)"
+    it "&str からの暗黙の変換は無く、String の値は &str にならない" $ do
+      "fn main() { let s: String = \"abc\"; }" `failsWith` "type mismatch: expected String, found &str"
+      "fn main() { String::from(1); }" `failsWith` "type mismatch: expected &str, found integer literal"
+      "fn f(s: &str) {} fn main() { f(String::new()); }" `failsWith` "type mismatch: expected &str, found String"
+      "fn main() { let x: i64 = String::new(); }" `failsWith` "type mismatch: expected i64, found String"
+      "fn main() { let x: i64 = \"a\".to_string(); }" `failsWith` "type mismatch: expected i64, found String"
+    it "String の中身を指す値を、String より長く残せない" $ do
+      "fn g() -> String { String::new() } fn main() { let t = g().as_str(); }" `failsWith` "cannot keep reference to a temporary value"
+      "fn g() -> String { String::new() } fn main() { let t: &str = { g().as_str() }; }" `failsWith` "cannot keep reference to a temporary value"
+      "fn g() -> String { String::new() } fn f() -> &str { g().as_str() } fn main() {}" `failsWith` "cannot keep reference to a temporary value"
+      "fn f() -> &str { let s = String::new(); &s } fn main() {}" `failsWith` "cannot return reference to local variable: s"
+      "fn f() -> &str { let s = String::new(); &s[1..] } fn main() {}" `failsWith` "cannot return reference to local variable: s"
+      "fn f(s: String) -> &u8 { s.as_ptr() } fn main() {}" `failsWith` "cannot return reference to local variable: s"
+      "fn f(s: String) -> &[u8] { s.as_str().as_bytes()[1..][..0].len(); &s.as_bytes()[1..] } fn main() {}" `failsWith` "cannot return reference to local variable: s"
+      "fn main() -> &str { let s = String::new(); if true { s.as_str() } else { \"a\" } }" `failsWith` "cannot return reference to local variable: s"
+      "static V: &str = \"\"; fn main() { let s = String::new(); V = &s; }" `failsWith` "cannot store reference to local variable in static: V"
+      "fn g() -> String { String::new() } fn main() { &g(); }" `failsWith` "invalid operand for &: not an lvalue: Call \"g\" []"
+      "fn g() -> String { String::new() } fn main() { &g()[1..]; }" `failsWith` "cannot take address of a temporary value"
+    it "型に属する関数・メソッド" $ do
+      "fn main() { String::foo(); }" `failsWith` "no function named foo for type String"
+      "fn main() { Foo::new(); }" `failsWith` "no associated function: Foo::new"
+      "fn main() { String::from(); }" `failsWith` "wrong number of arguments for String::from: expected 1, found 0"
+      "fn main() { String::x; }" `failsWith` "expected function call after String::"
+      "fn main() { \"a\".as_str(); }" `failsWith` "no method named as_str for type &str"
+      "fn main() { let s = String::new(); s.to_string(); }" `failsWith` "no method named to_string for type String"
+      "fn main() { let s = String::new(); s.clone(); }" `failsWith` "no method named clone for type String"
+      "fn main() { \"a\".to_string().to_string(); }" `failsWith` "no method named to_string for type String"
+    it "演算・比較・型の定義" $ do
+      "struct String { x: i64 } fn main() {}" `failsWith` "cannot redefine built-in type: String"
+      "fn main() { let s = String::new(); s == &s; }" `failsWith` "type mismatch: String and &String"
+      "fn main() { let s = String::new(); s + s; }" `failsWith` "type mismatch: expected String, found arithmetic expression"
+      "fn main() { let s = String::new(); s[0]; }" `failsWith` "cannot index into a value of type String"
+      "fn main() { let s = String::new(); s.x; }" `failsWith` "no field named x for type String"
+      "fn main() { let s = String::new(); s as i64; !s; -s; }" `failsWith` "invalid cast: cannot cast String to i64"
+    it "式の途中で使い切る一時値・String を指さない &str は書ける" $ do
+      let ok src = (src, fmap (const ()) (tokenize src >>= parse >>= compileMain)) `shouldBe` (src, Right ())
+      ok "fn g() -> String { String::new() } fn f(s: &str) -> usize { s.len() } fn main() { let n = f(g().as_str()); let m = g().len(); let b = g().as_str() == \"\"; for c in g().chars() {} }"
+      ok "fn f(s: &str) -> &str { &s[1..] } fn g(s: &String) -> &str { s.as_str() } fn h(s: &String) -> &str { &s[1..] } fn main() -> &str { let s = \"a\"; &s[1..] }"
+      ok "static N: String = String::new(); static P: &String = &N; fn f() -> &str { &N } fn g() -> &str { N.as_str() } fn h() -> &[u8] { N.as_bytes() } fn main() { let a = [&N, P]; }"
+      ok "struct R { s: &String } fn String() {} fn main() { let String = 1; String(); let t = \"\".to_string(); let r = R { s: &t }; r.s.len(); }"
+
+  describe "compile + codegen + gcc（String の結合テスト）" $ do
+    let decls =
+          "extern \"C\" { fn puts(s: &u8) -> i32; fn strlen(s: &u8) -> usize; }\n"
+            ++ "static N: String = String::from(\"abc\");\nstatic M: String = \"xyz\".to_string();\nstatic Z: String = String::new();\nstatic LOG: i64 = 0;\n"
+            ++ "fn id(s: String) -> String { s }\nfn mk(n: i64, s: &str) -> String { LOG = LOG * 10 + n; s.to_string() }\n"
+            ++ "fn mark(s: String) -> String { s.as_bytes()[0] = b'!'; s }\nfn set(s: String) { N = s; s.as_bytes()[0] = b'Q'; }\n"
+            ++ "fn count(s: &str) -> i64 { let n = 0; for c in s.chars() { n = n + 1; } n }\n"
+            ++ "fn many(a: i64, b: String, c: &str, d: i64, e: String, f: &String, g: String) -> String { if a + d == 3 && b == c && e == *f { g } else { b } }\n"
+            ++ "fn rep(n: i64, s: String) -> String { if n == 0 { s } else { rep(n - 1, mark(s)) } }\n"
+        allTrue exprs = mapM_ (\e -> ((,) e <$> compileSourceAndRun (decls ++ "fn main() -> bool {\n" ++ e ++ "\n}")) `shouldReturn` (e, "true")) exprs
+    it "sample/samp078-0.sl" $
+      (readFile "sample/samp078-0.sl" >>= compileSourceAndRun) `shouldReturn` "0以上"
+    it "コピーした後は互いに影響しない" $
+      allTrue
+        [ "let a = \"abc\".to_string(); let b = a; b.as_bytes()[0] = b'X'; a == \"abc\" && b == \"Xbc\"",
+          "let a = \"abc\".to_string(); let b = String::new(); b = a; a.as_bytes()[0] = b'X'; a == \"Xbc\" && b == \"abc\"",
+          "let a = \"abc\".to_string(); a = a; let b = mark(a); let c = id(a); c.as_bytes()[1] = b'X'; a == \"abc\" && b == \"!bc\" && c == \"aXc\"",
+          "let a = \"abc\".to_string(); let b = \"z\".to_string(); let p = &b; *p = a; let c = *p; p.as_bytes()[0] = b'X'; a == \"abc\" && b == \"Xbc\" && c == \"abc\"",
+          "let a = \"abc\".to_string(); let b = { a }; let c = if b == a { a } else { b }; b.as_bytes()[0] = b'X'; c.as_bytes()[0] = b'Y'; a == \"abc\" && b == \"Xbc\" && c == \"Ybc\"",
+          "let a = \"abc\".to_string(); let b = String::from(&a); let c = String::from(&a[1..]); let d = a.as_str().to_string(); a.as_bytes()[1] = b'X'; b == \"abc\" && c == \"bc\" && d == \"abc\"",
+          "let a = \"abc\".to_string(); rep(3, a) == \"!bc\" && a == \"abc\""
+        ]
+    it "static：初期値・コピー・代入" $
+      allTrue
+        [ "let a = N; a.as_bytes()[0] = b'X'; N == \"abc\" && a == \"Xbc\" && M == \"xyz\" && Z == \"\" && Z.len() == 0",
+          "let a = \"pq\".to_string(); set(a); let b = N; N = M; N.as_bytes()[0] = b'X'; a == \"pq\" && b == \"pq\" && N == \"Xyz\" && M == \"xyz\""
+        ]
+    it "空文字列・途中の NUL・C への受け渡し" $ do
+      allTrue
+        [ "let a = String::new(); let b = id(a); b == \"\" && b.len() == 0 && strlen(b.as_ptr()) == 0 && b.is_char_boundary(0)",
+          "let a = id(\"a\\0b\".to_string()); a.len() == 3 && strlen(a.as_ptr()) == 1 && a != \"a\" && a == \"a\\0b\"",
+          "let a = \"あいう\"[3..6].to_string(); strlen(a.as_ptr()) == 3 && a == \"い\" && strlen(id(a).as_ptr()) == 3"
+        ]
+      compileSourceAndRun (decls ++ "fn main() {\nputs(mk(1, \"終端\").as_ptr());\n}") `shouldReturn` "終端"
+    it "比較（どちらか一方が &str なら &String も中身を比べる）" $
+      allTrue
+        [ "let a = \"b\".to_string(); let b = \"b\".to_string(); let p = &a; a == b && a == \"b\" && \"b\" == a && p == \"b\" && \"b\" == p && p != &b && p == &a && a == *&b",
+          "let a = \"b\".to_string(); a < \"c\" && a <= \"b\" && \"a\" < a && a > String::new() && a >= mk(1, \"b\") && &a < \"ba\"",
+          "mk(1, \"a\") != mk(2, \"b\") && mk(3, \"a\") < mk(4, \"b\") && LOG == 1234 && (if LOG > 0 { N } else { M }) == \"abc\""
+        ]
+    it "&str への変換・メソッド・部分文字列" $
+      allTrue
+        [ "let a = \"あいう\".to_string(); let s: &str = &a; let t: &str = if LOG == 0 { &a } else { \"x\" }; count(&a) == 3 && count(s) + count(t) + count(id(a).as_str()) == 9",
+          "let a = \"あいう\".to_string(); let p = &a; a.len() == 9 && p.len() == 9 && id(a).len() == 9 && &a[3..] == \"いう\" && p[..3].len() == 3 && !a.is_char_boundary(1) && p.as_bytes()[0] == 0xe3",
+          "let n = 0; for c in mk(1, \"xいz\").chars() { let t = mk(2, \"長い文字列\"); if c == 'い' { n = n + 1; } } n == 1",
+          "let s = \"ab\"; let p = &s; p.to_string() == \"ab\" && count(&\"abc\".to_string().as_str()[1..]) == 2"
+        ]
+    it "7個以上の引数のスロット・途中の return・main の戻り値" $ do
+      allTrue ["let a = \"e\".to_string(); many(1, \"x\".to_string(), \"x\", 2, a, &a, \"ok\".to_string()) == \"ok\" && many(0, a, \"x\", 2, a, &a, a) == \"e\""]
+      compileSourceAndRun "fn main() -> String {\nlet s = \"あ\".to_string();\nlet i = 0;\nwhile true { if i == 3 { return s; } i = i + 1; }\nString::new()\n}" `shouldReturn` "あ"
+      compileSourceAndRun (decls ++ "fn main() -> String { N }") `shouldReturn` "abc"
+    it "範囲外は実行時エラー" $ do
+      compileSourceAndRunExit (decls ++ "fn main() { &N[..4]; }") `shouldReturn` (ExitFailure 1, "slice range out of bounds")
+      compileSourceAndRunExit (decls ++ "fn main() { let a = \"あ\".to_string(); &a[1..]; }") `shouldReturn` (ExitFailure 1, "string slice is not on a char boundary")
+    it "確保できなければ実行時エラー" $
+      -- 使えるメモリを制限し、確保できなくなるまで static の長い文字列を写す
+      buildAndRun
+        (\binPath -> (\(code, out, _) -> (code, out)) <$> readProcessWithExitCode "sh" ["-c", "ulimit -v 65536; exec \"$0\"", binPath] "")
+        ("static N: String = String::from(\"" ++ replicate 60000 'a' ++ "\");\nfn keep(n: i64) -> usize { let s = N; if n == 0 { 0 } else { keep(n - 1) + s.len() } }\nfn main() -> usize { keep(10000) }")
+        `shouldReturn` (ExitFailure 1, "memory allocation failed\n")
+    it "別のソースの pub fn・pub static との受け渡し"
+      $ withSources
+        [ ("main.sl", "import \"lib.sl\";\nfn main() -> String { let a = NAME; let b = twice(a); if b == \"lib\" && a == NAME { b } else { a } }"),
+          ("lib.sl", "pub static NAME: String = String::from(\"lib\");\npub fn twice(s: String) -> String { let t = s; t }")
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "out") Link (Just dir)) `shouldReturn` Right ()
+        readProcess (dir </> "out") [] "" `shouldReturn` "lib\n"
+
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"

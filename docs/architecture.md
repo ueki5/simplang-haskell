@@ -46,6 +46,7 @@ type Body       = ([Stmt], Expr)                                        -- 文�
 -- 型注釈は TypeExpr（SLet String TypeExpr Expr など）。繰り返し配列リテラルは ArrayRepeat Expr Expr（長さが定数式）
 -- キャストの型（Cast Expr Type）は整数型だけなので、解決済みの Type で持つ
 data StructDecl = StructDecl Visibility String [(Visibility, String, TypeExpr)]  -- 構造体の定義：公開範囲, 名前, フィールド（公開範囲, 名前, 型）
+-- String::from(e) は PathCall String String [Expr]（型名, 関数名, 実引数）
 -- 構造体リテラルは StructLit String [(String, Expr)]、フィールドの参照は Field Expr String
 data GlobalDecl = GlobalDecl Visibility GlobalKind String TypeExpr Expr -- 公開範囲, const/static, 名前, 型, 初期値
 data GlobalKind = GConst | GStatic
@@ -60,6 +61,7 @@ data TypeOf n = TyInt Signedness Width      -- i32 / i64 / u8 / u32 / u64
           | TArray (TypeOf n) n             -- [T; N]（長さの表現 n でパラメータ化。Functor/Foldable/Traversable を導出）
           | TSlice (TypeOf n)               -- &[T]（スライス。[T] 単独の型は持たない）
           | TStr                            -- &str（UTF-8 のバイト列への参照。&[u8] と同じ表現の別の型。str 単独の型は持たない）
+          | TOwnedStr                       -- String（ヒープ上の文字列。メモリ上で扱う型）
           | TStruct String                  -- 構造体（名前だけを持ち、配置は Structs で引く。未知の型名もパース時はこれになる）
 type Type     = TypeOf Int                  -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラル）
 type TypeExpr = TypeOf Expr                 -- ソース上の型（長さが定数式。AST の型注釈）
@@ -173,6 +175,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - `checkNoLocalRef`：fn の return 式・末尾式が直接 `&ローカル変数` / `&ローカル配列[i]` ならエラー（`&ローカル配列[i][j]` は `aggregateRoot` で添字・フィールドの基底を配列・構造体である限りたどる。部分スライス `&ローカル配列[1..]` も、続けて書いた `&a[1..][..1]`・`&a[1..][0]` を含めて基底の配列までたどる。`&static` は可。ブロックは末尾式をたどり、ブロック内の変数も `blockEnv` でローカルとして見る）。main は対象外
 - `checkNoLocalStore`：static への代入（`SAssign`、左辺の添字・フィールドの基底をたどって static に行き着く `SAssignPlace`）で、右辺が直接ローカルを指すならエラー。main も対象
 - どちらも、式が直接ローカルを指すかの判定は `isLocalRef` で共用する。中間変数を経由する形は検出しない
+- `refTarget` は、式の値が直接指すもの（ローカル変数か、一時値の `String`）を返す。`isLocalRef` はこれを使い、`s.as_str()`・`s.as_bytes()`・`s.as_ptr()` とその部分もたどる。一時値の `String` を指す値を変数に入れる・返す形は `checkNoTempRef` がエラーにする。`&str` を返す main も、`String` を指す場合だけ `checkNoLocalRef` の対象にする
 
 ### 5.6 配列
 
@@ -214,6 +217,13 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - `&str`（`TStr`）は2スロットの値としてスライスと同じ仕組みを使う。文字列リテラル `StrLit` は、`utf8Bytes` で UTF-8 のバイト列にして `PushStr バイト列; Push バイト長` にする。添字アクセス（`arrayBase`）はエラー
 - バイト文字列リテラル `ByteStrLit` の型は `&[u8; N]`（`byteStrType`）で、`PushStr バイト列` の1スロットにする。`&[u8]` への変換や添字は、配列へのポインタの仕組みのまま
 - `e.as_ptr()` の戻り値の型は `&u8`（`methodResultType`）。変数なら先頭のスロットを `Load`、それ以外は評価して長さを `IPop` で捨てる
+- **`String`**（`TOwnedStr`）は、配列・構造体と同じ「メモリ上で扱う型」（`isAggregate`）で、先頭アドレス・長さ・容量の 24 バイト。一時領域・値渡し・sret・ブロックや if の値は、配列・構造体の仕組みをそのまま使う（docs/step078.md）
+  - 作成（`compileNewString`。`String::new()`・`String::from(e)` の `PathCall` と `e.to_string()`）は、文字列の2スロット・書き込み先のアドレス・要素の大きさ 1 を積んで、ランタイムの関数 `.Lbuf_clone`（`bufCloneSym`）を `ICall` で呼ぶ（`cloneBytes`）
+  - コピー（`compileAggregateCopy`）は、コピー元が場所の式なら中身を `.Lbuf_clone` で複製し、一時値なら 24 バイトを `IMemCopy` で写す。値渡しの呼ばれる側も、呼び出し側が作った写しを `IMemCopy` で受け取る
+  - 中身を `&str` として読む箇所（比較・メソッドの受け手・部分文字列の基底・`chars()`）は `compileStrValue` が、`String`・`&String`・`&&str`・`&str` のどれでも2スロットにする。期待型が `&str` の箇所での `&String` からの変換は、`compileExprTyped` の入口で行う
+  - 容量 0 は、ヒープに領域を持たないことを表す。空文字列と static の初期値（`evalStatic`。リテラルを直接指す）が当たる
+  - main の戻り値は、一時領域に作ってから `&str` の2スロットを積み、`&str` と同じエピローグで表示する
+  - 配列・スライスの要素は `checkNoStringElems`（型注釈）と `inferTyOf`（リテラル）、フィールドは `resolveStructFields` でエラーにする
 - `&str` だけが持つメソッドは `strMethodArity` に引数の個数とともに並べる。`s.as_bytes()` は、`&str` と `&[u8]` の表現が同じなので、受け手の2スロットをそのまま `&[u8]` の値とする。`s.is_char_boundary(i)` は受け手・引数を積んで `IStrBoundary` を続ける（位置が長さ以上なら、バイトを読まずに長さと等しいかどうかを結果とする）
 
 ### 5.8 整数の表現と命令選択
@@ -275,6 +285,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - **シンボル**：pub の fn・static と main だけを `.globl` で公開する（`codegen` が `cmPublic` を受け取る）。非公開の fn・static はファイルローカルなシンボルになり、ほかのオブジェクトと同名でも衝突しない。`call` の対象や参照した static が未定義なら外部参照になる。`.L` ラベル（rodata の `.Lfmt64` 等を含む）はファイルローカルで、ユーザーのシンボルと衝突しない
 - **static**：`.data` セクションに（pub なら `.globl` と）`.balign`・`.quad`（64bit）／`.long`（32bit）／`.byte`（8bit）で初期値を（同じ幅の値が続く間は1行にまとめて）、`.zero` でパディングを置き（`dataSection`。`SRepeat` は、すべて 0 なら `.zero`、1つの整数なら `.fill`、それ以外は `.rept` … `.endr`。docs/step075.md 1.4。アドレスの定数は `.quad X` / `.quad T+16` と書き、PIE でもロード時の再配置で解決される）、RIP 相対（`name(%rip)`）で読み書きする。32bit の読み出しは `movslq` で、u32 は `loadFixup` でゼロ拡張し直す。8bit は `movzbq` で読み、`movb` で書く
 - **共通部**：エラー処理（`.Ldiv_zero_error`、`.Lindex_error`、`.Lslice_error`、`.Lstr_boundary_error`：メッセージを `puts` して `exit(1)`。`runtimeErrors`）と rodata（`rodataSection`）はファイルごとに1回出力する。末尾にスタックを実行不可にする `.note.GNU-stack` を置く
+- **ヒープ**：`.Lbuf_clone`（`bufClone`）は、`malloc` で「要素数 × 要素の大きさ + 1」バイトを確保して中身を写し、末尾に NUL を置き、書き込み先に先頭アドレス・長さ・容量を入れる。要素数 0 なら確保せず、`.Lempty_buf` を指す容量 0 の値にする。確保できなければ `.Lalloc_error` へ。使うファイルにだけ出力する
 - **文字列リテラル・バイト文字列リテラル**：`codegen` がファイル内の `PushStr` のバイト列を出現順に集め（同じ内容は1つにまとめる）、`.LstrLit0`・`.LstrLit1`… のラベルを振って `.rodata` に `.byte …, 0`（末尾に NUL）で置く（`strLitSection`。`.s` は常に ASCII になる）。`genBody` はバイト列からラベルを引く関数を受け取り、`PushStr` を `leaq .LstrLitN(%rip), %rax` にする
 - **main の &str**：`printf("%.*s\n", 長さ, 先頭ポインタ)` で表示する（`.LfmtStr`）
 

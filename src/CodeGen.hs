@@ -1,6 +1,6 @@
 module CodeGen (codegen) where
 
-import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), frameSize, slotCount, widthBytes)
+import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), bufCloneSym, frameSize, slotCount, widthBytes)
 import Data.List (elemIndex, groupBy, intercalate, mapAccumL, nub, union)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -28,13 +28,16 @@ codegen public statics fns mainPart =
       ++ concatMap genFn fns
       ++ maybe [] genMain mainPart
       ++ runtimeErrors
+      ++ (if usesBuf then bufClone else [])
       ++ dataSection strLabel public statics
       ++ rodataSection
       ++ strLitSection strLits
       ++ ["    .section .note.GNU-stack,\"\",@progbits"]
   where
+    allInstrs = map (\(_, _, is) -> is) fns ++ maybe [] (pure . snd) mainPart
+    usesBuf = or [name == bufCloneSym | instrs <- allInstrs, ICall name _ _ <- instrs]
     -- ファイルに現れる文字列リテラル（fn の中、static の初期値の順。同じ内容は1つにまとめる）と、そのラベル
-    strLits = nub [bytes | instrs <- map (\(_, _, is) -> is) fns ++ maybe [] (pure . snd) mainPart, PushStr bytes <- instrs] `union` nub [bytes | (_, _, items) <- statics, SStr bytes <- concatMap itemValues items]
+    strLits = nub [bytes | instrs <- allInstrs, PushStr bytes <- instrs] `union` nub [bytes | (_, _, items) <- statics, SStr bytes <- concatMap itemValues items]
     strLabel bytes = strLitLabel (fromMaybe 0 (elemIndex bytes strLits))
     genFn (name, retTy, instrs) =
       globl public name
@@ -93,6 +96,8 @@ epilogue TUnit =
   ]
 -- main の戻り値に配列は使えない（buildFnSigs でエラーになる。配列を返す fn は epilogueRet で戻り先のアドレスを返す）
 epilogue (TArray _ _) = error "epilogue: array type cannot be the return type of main"
+-- String は、中身の &str を積んで終わる（compileReturnValue）
+epilogue TOwnedStr = epilogue TStr
 epilogue (TStruct _) = error "epilogue: struct type cannot be the return type of main"
 -- main の戻り値にスライスは使えない（buildFnSigs でエラーになる）
 epilogue (TSlice _) = error "epilogue: slice type cannot be the return type of main"
@@ -213,6 +218,57 @@ runtimeErrors =
     "    call  puts",
     "    movl  $1, %edi",
     "    call  exit"
+  ]
+
+-- ヒープの領域を複製する関数（元の先頭アドレス, 要素数, 書き込み先, 要素の大きさ）。書き込み先に 先頭アドレス・長さ・容量 を
+-- 入れ、書き込み先のアドレスを返す。中身の後に、C へ渡すときのための NUL を1バイト置く。要素数 0 なら確保せず、
+-- 空文字列のリテラルを指す容量 0 の値にする。String を使うファイルにだけ出力する（docs/step078.md 1.3）
+bufClone :: [String]
+bufClone =
+  [ bufCloneSym ++ ":",
+    "    pushq %rbx",
+    "    pushq %r12",
+    "    pushq %r13",
+    "    pushq %r14",
+    "    subq  $8, %rsp",
+    "    movq  %rdi, %rbx",
+    "    movq  %rsi, %r12",
+    "    movq  %rdx, %r13",
+    "    leaq  .Lempty_buf(%rip), %rax",
+    "    testq %rsi, %rsi",
+    "    je    1f",
+    "    imulq %rcx, %rsi",
+    "    movq  %rsi, %r14",
+    "    leaq  1(%rsi), %rdi",
+    "    call  malloc",
+    "    testq %rax, %rax",
+    "    je    .Lalloc_error",
+    "    movb  $0, (%rax,%r14)",
+    "    movq  %rax, %rdi",
+    "    movq  %rbx, %rsi",
+    "    movq  %r14, %rcx",
+    "    rep movsb",
+    "1:",
+    "    movq  %rax, (%r13)",
+    "    movq  %r12, 8(%r13)",
+    "    movq  %r12, 16(%r13)",
+    "    movq  %r13, %rax",
+    "    addq  $8, %rsp",
+    "    popq  %r14",
+    "    popq  %r13",
+    "    popq  %r12",
+    "    popq  %rbx",
+    "    ret",
+    ".Lalloc_error:",
+    "    leaq  .Lallocerrmsg(%rip), %rdi",
+    "    call  puts",
+    "    movl  $1, %edi",
+    "    call  exit",
+    "    .section .rodata",
+    ".Lempty_buf:",
+    "    .byte 0",
+    ".Lallocerrmsg:",
+    "    .string \"memory allocation failed\""
   ]
 
 -- static の初期値を .data セクションへ並べる（格納幅ごとに .quad/.long/.byte。static が無ければ何も出力しない）。
