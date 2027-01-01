@@ -109,6 +109,9 @@ data Instr
   | -- 操作スタックの [先頭アドレス, 長さ, 位置]（先頭が位置）をpopし、文字列のその位置が文字の境界なら 1、
     -- そうでなければ（長さより大きいときも）0 をpushする（s.is_char_boundary(i) 用。docs/step071.md 1.3）
     IStrBoundary
+  | -- 操作スタックの [アドレス] をpopし、そこから始まる UTF-8 の1文字を復号して [次の文字のアドレス, 文字]（先頭が文字）をpushする
+    -- （for c in s.chars() 用。&str は必ず正しい UTF-8 なので検査はしない。docs/step074.md 1.4）
+    IDecodeChar
   | -- 操作スタック先頭を残し、2段目を捨てる（スライスの長さだけを取り出す s.len() 用）
     INip
   | -- 操作スタック先頭を捨てる（式文の値の破棄 用）
@@ -807,6 +810,7 @@ compileFor ctx name iter body = do
   endLabel <- freshLabel "for_end"
   steps <- case iter of
     ForRange start rangeEnd end -> rangeSteps ctx start rangeEnd end
+    ForEach (MethodCall recv "chars" args) -> charSteps ctx recv args
     ForEach e -> elementSteps ctx e
   let bodyCtx =
         ctx
@@ -888,6 +892,7 @@ elementSteps ctx e = do
     ITIntLit -> failC "cannot iterate over a value of type integer literal"
     _ -> case defaultInferTy iterTy of
       ty@(TArray _ _) -> failC ("cannot iterate over " ++ typeName ty ++ " by value (use & to iterate over references)")
+      TStr -> failC "cannot iterate over a value of type &str (use .chars() to iterate over characters)"
       ty -> failC ("cannot iterate over a value of type " ++ typeName ty)
   let sliceTy = TSlice elemTy
       varTy = TPtr elemTy
@@ -905,6 +910,26 @@ elementSteps ctx e = do
             ++ [Store W64 next, Load W64 remaining, Push 1, ISub W64, Store W64 remaining],
         fsVar = var,
         fsVarType = varTy,
+        fsCursor = var
+      }
+
+-- 文字列 recv の文字（for c in recv.chars()）。次の文字のアドレスと、終わりのアドレスを置く。
+-- 文字は1〜4バイトなので、残りの個数は数えない（docs/step074.md 1.3）
+charSteps :: Ctx -> Expr -> [Expr] -> CompileM ForSteps
+charSteps ctx recv args = do
+  exprTy <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) recv)
+  _ <- lift (methodRecvType exprTy "chars" args)
+  let next = ctxCursor ctx - stackBytes (ctxStructs ctx) TStr
+      end = next + 8
+      var = next - stackBytes (ctxStructs ctx) TChar
+  instrs <- compileExprTyped ctx TStr (if exprTy == Just TStr then recv else Deref recv)
+  pure
+    ForSteps
+      { fsSetup = instrs ++ storeLocal TStr next ++ [Load W64 next, Load W64 end, IAdd W64, Store W64 end],
+        fsHasNext = [Load W64 next, Load W64 end, ICmpNe],
+        fsNext = [Load W64 next, IDecodeChar] ++ storeLocal TChar var ++ [Store W64 next],
+        fsVar = var,
+        fsVarType = TChar,
         fsCursor = var
       }
 
@@ -1193,7 +1218,7 @@ inferTyOf decls env expr = go expr
     -- e.len() の型は usize（受け手の型の検査は methodRecvType に委譲する）
     go (MethodCall recv name args) = do
       t <- go recv
-      recvTy <- methodRecvType (inferTyToMaybe t) name args
+      recvTy <- methodValueRecvType (inferTyToMaybe t) name args
       Right (ITKnown (methodResultType name recvTy))
     --  *ptr の型は ptr 自身の型からポインタを一枚剥がしたもの
     go (Deref e) = do
@@ -1310,7 +1335,15 @@ strMethodArity :: String -> Maybe Int
 strMethodArity "as_ptr" = Just 0
 strMethodArity "as_bytes" = Just 0
 strMethodArity "is_char_boundary" = Just 1
+strMethodArity "chars" = Just 0
 strMethodArity _ = Nothing
+
+-- 値として使うメソッド呼び出しの受け手の検査。chars() は値にならず、for の in の直後（charSteps）だけで使える
+methodValueRecvType :: Maybe Type -> String -> [Expr] -> Either String Type
+methodValueRecvType mty name args = do
+  recvTy <- methodRecvType mty name args
+  when (name == "chars") $ Left "chars() can only be used in a for loop: for c in s.chars()"
+  Right recvTy
 
 -- メソッドの戻り値の型（len() は usize、as_ptr() は先頭のバイトへのポインタ &u8、as_bytes() は &[u8]）
 methodResultType :: String -> Type -> Type
@@ -2060,7 +2093,7 @@ compileExprTyped ctx expected e@(StructLit name _) = do
 -- [let ]xxx = e.len();（配列・配列へのポインタは型の要素数 N、スライスは2スロット目の長さ）
 compileExprTyped ctx expected (MethodCall recvExpr name args) = do
   exprTy <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) recvExpr)
-  recvTy <- lift (methodRecvType exprTy name args)
+  recvTy <- lift (methodValueRecvType exprTy name args)
   let recv = if maybe False isSlotsPtr exprTy then Deref recvExpr else recvExpr
   let resultTy = methodResultType name recvTy
   when (expected /= resultTy) $
