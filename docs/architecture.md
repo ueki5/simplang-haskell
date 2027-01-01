@@ -177,7 +177,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 ### 5.6 配列
 
 - 配列変数の先頭（最下位アドレス）を `off = cursor - stackBytes ty` とし、要素 i は `off + i * stackBytes 要素の型`
-- 配列の配列は、型 `TArray` の入れ子で表す。`stackBytes` は再帰的に求める。コピー・比較・値渡しは、値の全体を `stackBytes` バイトのまとまりとして扱うので、段数にも要素数にもよらない長さの命令列になる
+- 配列の配列は、型 `TArray` の入れ子で表す。`stackBytes` は再帰的に求める。型の大きさの上限は、長さを `evalArrayLen`、書かれた型を `resolveSizedType`、構造体の配置を `layoutStructs`、型注釈の無いリテラルを `compileArrayLit` が検査する（`checkTypeSize`。一周しないよう `Integer` で計算する）。検査を通った型は `Int` の `stackBytes` で計算してよい（docs/step076.md 1.6・1.7）。コピー・比較・値渡しは、値の全体を `stackBytes` バイトのまとまりとして扱うので、段数にも要素数にもよらない長さの命令列になる
 - 配列リテラル（`compileArrayLit`）は要素ごとに書き込み先へ書き込む。要素が配列なら、書き込み先を `shiftDest` でずらして `compileAggregateInto` を呼ぶ。`[e; N]` は e を1回だけ評価して要素0へ格納し、残りは1要素ずらした位置への `IMemCopy` で埋める（前から順に写すので、写した要素が次のコピー元になる。docs/step075.md 1.2）
 - 添字の基底は `arrayBase` が解決する：配列（変数・`*p`・`a[i]`・`s.x`・一時値）なら `aggregateAddr` で求めた先頭アドレス、`&[T; N]` 型の式（`p[i]` の自動参照外し）ならその値を先頭アドレスとする。`N` は型から得られる
 - 要素アドレスは `indexAddr` が `基底 + 添字（期待型 usize）+ IBoundsCheck N + Push size; IMul W64; IAdd W64` で計算する（size は `stackBytes 要素の型`）。添字がリテラルならコンパイル時にも範囲を検査する
@@ -263,7 +263,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - **32bit 演算**：`addl`/`subl`/`imull`/`idivl`/`negl` の後に `cltq`/`movslq` で符号拡張して 64bit スタックへ戻す。演算ごとにラップアラウンドする
 - **除算**：`cmpq $0` で除数を検査し、0 なら `.Ldiv_zero_error` へ。符号ありで除数が -1 のときは `cmove` で「被除数の符号反転・除数 1」に置き換えて割る（`最小値 / -1` で idiv が例外を起こすのを避け、最小値へラップさせる）。剰余（`IRem`/`IRemU`）も同じ命令列（`divideSigned`/`divideUnsigned`）で、`%rax` の商の代わりに `%rdx` の剰余を積む（除数が -1 なら 0 になる）
 - **範囲検査**：`IBoundsCheck N` は添字を符号なしで N と比較し、範囲外なら `.Lindex_error` へ（負の添字も巨大な値として検出される）。`IBoundsCheckDyn` は N の代わりに操作スタック上の長さと比べる。`ISliceRange` は開始・終了を長さと符号なしで比べ、不正なら `.Lslice_error` へ（`..=` は 終了 < 長さ を確かめてから終了に1を足すので、一周しない）。`SliceStr` なら続けて開始・終了の位置のバイトを読み、UTF-8 の継続バイトなら `.Lstr_boundary_error` へ（長さと等しい位置は読まずに境界とする）
-- **スタックフレーム**：命令列中の `Load`/`Store`/`StoreArg`/`LoadAddr` のオフセットの最大絶対値を 16 バイトに切り上げてフレームサイズとし（`frameSize`）、プロローグで一度だけ `subq`。エピローグは `leave`
+- **スタックフレーム**：命令列中の `Load`/`Store`/`StoreArg`/`LoadAddr` のオフセットの最大絶対値を 16 バイトに切り上げてフレームサイズとし（`Compiler.hs` の `frameSize`。切り上げる前の `localBytes` が上限 `maxFrameSize` を超える fn は `compileFnDecl` がエラーにするので、変位・即値は符号付き 32bit に収まる）、プロローグで一度だけ `subq`。エピローグは `leave`
 - **関数呼び出し**：SysV AMD64 ABI。1〜6個目の引数はレジスタ（`%rdi` `%rsi` `%rdx` `%rcx` `%r8` `%r9`、`argRegs`）で渡し、7個目以降はスタックで渡す（call の時点で7個目が `(%rsp)`、8個目が `8(%rsp)`…。引数の個数に上限はない）。呼ばれた側はプロローグ直後に `StoreArg` でローカルのスロットへ退避する（7個目以降は `16(%rbp)` から8バイト間隔の位置からコピーする。`stackArgOffset`。u8 は下位 8bit のレジスタ `argReg8` から `movb` で退避する）。引数の位置はスロット単位で割り当てる（スライスは先頭ポインタと長さで2つ）。戻り値は `%rax`、2スロットの値（スライス）は `%rax`（先頭ポインタ）と `%rdx`（長さ）。`epilogueRet` が fn の戻り値の型を受け取って取り出し、`genCall` は call の後に戻り値のスロット数だけ積む
 - **スタック渡しの並べ替え**：実引数は左から右へ評価して積むため、操作スタック上の並びは ABI と逆になる。7個以上の呼び出しでは `genCall` が、最後の引数から順に `pushq off(%rsp)` で7個目以降を複製して並べ直し、レジスタ渡しの分は元の位置から `movq` で読む。call 後に複製・パディング・元の引数をまとめて `addq` で捨てる
 - **アライメント**：`genBody` が操作スタックの深さを左から右へ追跡し（`stackDelta`）、`call` 直前に 16 バイト境界からずれていれば `subq $8` でパディングする（7個以上の呼び出しでは、スタック渡しの引数と call の間に隙間ができないよう、複製より先にパディングを積む）。`printf`/`puts`/`exit` の直前は `andq $-16, %rsp` で強制的に揃える

@@ -1,6 +1,6 @@
 module CodeGen (codegen) where
 
-import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), slotCount, widthBytes)
+import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), frameSize, slotCount, widthBytes)
 import Data.List (elemIndex, groupBy, intercalate, mapAccumL, nub, union)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -59,20 +59,6 @@ strLitSection [] = []
 strLitSection strs =
   "    .section .rodata"
     : concat [[strLitLabel i ++ ":", "    .byte " ++ intercalate ", " (map show (bytes ++ [0]))] | (i, bytes) <- zip [0 :: Int ..] strs]
-
--- ローカル変数・仮引数のスピル用に確保するスタックフレームのサイズ（バイト、16バイト境界に切り上げ）。
--- Load/Store/StoreArg が保持する %rbp 相対オフセットの絶対値の最大が最低限必要な確保量になる。
--- 16バイトへの切り上げは、プロローグ直後を「操作スタックの深さ0＝16バイト境界」という既知の基準点
--- として使うために必要（式の途中でのユーザー関数呼び出し時のアライメント調整、genBody参照）
-frameSize :: [Instr] -> Int
-frameSize instrs = {-pTraceShow ("instrs:", instrs) $-} roundUp16 (maximum (0 : concatMap offsetOf instrs))
-  where
-    offsetOf (Load _ off) = [abs off]
-    offsetOf (Store _ off) = [abs off]
-    offsetOf (StoreArg _ _ off) = [abs off]
-    offsetOf (LoadAddr off) = [abs off]
-    offsetOf _ = []
-    roundUp16 n = ((n + 15) `div` 16) * 16
 
 prologueBody :: Int -> [String]
 prologueBody size =

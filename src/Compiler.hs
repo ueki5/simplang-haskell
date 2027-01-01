@@ -1,4 +1,4 @@
-module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, structScope, structKey, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, widthBytes, run) where
+module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, structScope, structKey, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, widthBytes, frameSize, run) where
 
 import Control.Monad (foldM, unless, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
@@ -256,6 +256,35 @@ stackBytes structs (TArray elemTy n) = n * stackBytes structs elemTy
 stackBytes structs (TStruct name) = maybe 0 sdSize (Map.lookup name structs)
 stackBytes _ ty = slotCount ty * widthBytes (storageWidth ty)
 
+-- 型の大きさの上限（バイト）。Rust の isize::MAX と同じ（docs/step076.md 1.1）。配列の長さの上限でもある
+maxTypeSize :: Integer
+maxTypeSize = 2 ^ (63 :: Int) - 1
+
+-- 1つの fn のスタックフレームと、1つの static の大きさの上限（バイト）。命令の変位・即値が符号付き 32bit であることによる
+-- 実装の制限で、フレームは 16 の倍数に切り上げても収まる大きさまで（docs/step076.md 1.3・1.4）
+maxFrameSize, maxStaticSize :: Int
+maxFrameSize = 2 ^ (31 :: Int) - 16
+maxStaticSize = 2 ^ (31 :: Int) - 1
+
+-- stackBytes を、上限を超える型でも一周しないように求める
+typeSize :: Structs -> Type -> Integer
+typeSize structs (TArray elemTy n) = toInteger n * typeSize structs elemTy
+typeSize structs ty = toInteger (stackBytes structs ty)
+
+-- 型の大きさが上限以下か検査する。ポインタ・スライスの指す先も、添字・フィールドのアドレスの計算に大きさを使うので
+-- 対象にする（docs/step076.md 1.2）。構造体そのものは layoutStructs が検査済み
+checkTypeSize :: Structs -> Type -> Either String ()
+checkTypeSize structs ty = case ty of
+  TArray elemTy _ -> checkTypeSize structs elemTy >> checkSize ty (typeSize structs ty)
+  TPtr t -> checkTypeSize structs t
+  TSlice t -> checkTypeSize structs t
+  _ -> Right ()
+
+checkSize :: Type -> Integer -> Either String ()
+checkSize ty size =
+  when (size > maxTypeSize) $
+    Left ("type too large: " ++ typeName ty ++ " is " ++ show size ++ " bytes (maximum is " ++ show maxTypeSize ++ ")")
+
 -- 構造体のフィールドを置くアラインメント（スカラー・ポインタは格納サイズ、配列は要素、構造体はフィールドの最大値）
 alignOf :: Structs -> Type -> Int
 alignOf structs (TArray elemTy _) = alignOf structs elemTy
@@ -472,7 +501,7 @@ compile modName imports prog = do
   ownFields <- resolveStructFields Nothing scope (progGlobals prog) (progStructs prog)
   structs <- layoutStructs Nothing (Map.union ownFields (impStructFields imports))
   (ownGlobals, statics) <- buildGlobals modName scope structs (progGlobals prog)
-  ownSigs <- buildFnSigs modName scope ownGlobals fnDecls (progExterns prog)
+  ownSigs <- buildFnSigs modName scope structs ownGlobals fnDecls (progExterns prog)
   -- fn・const・static は同じ名前空間を共有する
   case Map.keys (Map.intersection ownSigs ownGlobals) of
     (name : _) -> Left ("name already declared: " ++ name)
@@ -522,7 +551,11 @@ resolveStructFields owner scope globalDecls structDecls = do
 -- 互いに含みうるすべての構造体（ほかのソースのものを含む）を渡す。
 -- owner は表を使うソースで、それ以外のソースの構造体の非公開のフィールドを使えないものとする
 layoutStructs :: Maybe String -> StructFields -> Either String Structs
-layoutStructs owner resolved = foldM (layout []) Map.empty (Map.keys resolved)
+layoutStructs owner resolved = do
+  structs <- foldM (layout []) Map.empty (Map.keys resolved)
+  -- ポインタの指す先には、配置の途中では大きさの決まっていない構造体がありうるので、最後にまとめて検査する
+  mapM_ (\(_, _, ty) -> checkTypeSize structs ty) (concat (Map.elems resolved))
+  Right structs
   where
     -- 値として含む構造体を先に配置する。visiting は配置中の構造体の列で、そこへ戻ってきたら大きさが決まらない
     layout visiting done name
@@ -531,15 +564,20 @@ layoutStructs owner resolved = foldM (layout []) Map.empty (Map.keys resolved)
       | otherwise = do
           let fields = Map.findWithDefault [] name resolved
           done' <- foldM (layout (name : visiting)) done [n | (_, _, ty) <- fields, containsStruct ty, n <- structNamesIn ty]
+          mapM_ (\(_, _, ty) -> checkTypeSize done' ty) fields
+          -- 合計が上限を超えても一周しないよう、Integer で計算してから検査する
           let place (off, acc) (_, field, ty) =
                 let fieldOff = alignUp (alignOf done' ty) off
-                 in (fieldOff + stackBytes done' ty, acc ++ [(field, fieldOff, ty)])
+                 in (fieldOff + typeSize done' ty, acc ++ [(field, fromInteger fieldOff, ty)])
               (end, placed) = foldl place (0, []) fields
               align = maximum (1 : [alignOf done' ty | (_, _, ty) <- fields])
               private = [field | (Private, field, _) <- fields, not (ownStruct name)]
-          Right (Map.insert name (StructDef placed (alignUp align end) align private) done')
+              size = alignUp align end
+          checkSize (TStruct name) size
+          Right (Map.insert name (StructDef placed (fromInteger size) align private) done')
     ownStruct name = maybe (not ("::" `isInfixOf` name)) (\m -> (m ++ "::") `isPrefixOf` name) owner
-    alignUp a n = (n + a - 1) `div` a * a
+    alignUp :: Int -> Integer -> Integer
+    alignUp a n = (n + toInteger a - 1) `div` toInteger a * toInteger a
 
 -- import したソースから使える（pub を付けた）fn・const・static の名前
 publicNames :: Program -> [String]
@@ -622,7 +660,7 @@ compileStmtsFrom ctx0 stmts = foldM step (ctxEnv ctx0, ctxCursor ctx0, []) stmts
       when (declaredLocally name env) $ failC ("variable already declared: " ++ name)
       lift (checkNotGlobal name env)
       -- 配列の長さは、文を置いた位置の Env（import した const を含む）で評価する
-      ty <- lift (resolveKnownType (dclStructNames decls) env tyExpr)
+      ty <- lift (resolveSizedType (dclStructs decls) (dclStructNames decls) env tyExpr)
       -- 新しく登録する変数のスタック上のアドレスを、型の占有バイト数分だけ詰めて計算
       let off = cursor - stackBytes structs ty
       -- 式の表現から命令を抽出（宣言された型を期待型として渡す）＋変数のストア。
@@ -972,7 +1010,29 @@ compileFnDecl decls globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
   (env1, cursor1, stmtInstrs) <- compileStmtsFrom ctx0 stmts
   lift (checkNoLocalRef decls name env1 tailExpr)
   tailInstrs <- compileReturnValue ctx0 {ctxEnv = env1, ctxCursor = cursor1} retTy retSlot tailExpr
-  pure (name, retTy, spillInstrs ++ copyInstrs ++ stmtInstrs ++ tailInstrs ++ [Label endLabel])
+  let instrs = spillInstrs ++ copyInstrs ++ stmtInstrs ++ tailInstrs ++ [Label endLabel]
+      frame = localBytes instrs
+  when (frame > maxFrameSize) $
+    failC ("stack frame too large: " ++ name ++ " needs " ++ show frame ++ " bytes (maximum is " ++ show maxFrameSize ++ ")")
+  pure (name, retTy, instrs)
+
+-- ローカル変数・仮引数・一時領域が占めるバイト数。
+-- Load/Store/StoreArg/LoadAddr が保持する %rbp 相対オフセットの絶対値の最大が最低限必要な確保量になる
+-- （領域は、先頭＝最も低いアドレスを LoadAddr か要素0の Store が必ず参照する）
+localBytes :: [Instr] -> Int
+localBytes instrs = maximum (0 : concatMap offsetOf instrs)
+  where
+    offsetOf (Load _ off) = [abs off]
+    offsetOf (Store _ off) = [abs off]
+    offsetOf (StoreArg _ _ off) = [abs off]
+    offsetOf (LoadAddr off) = [abs off]
+    offsetOf _ = []
+
+-- スタックフレームのサイズ（localBytes を16バイト境界に切り上げる）。
+-- 16バイトへの切り上げは、プロローグ直後を「操作スタックの深さ0＝16バイト境界」という既知の基準点
+-- として使うために必要（式の途中でのユーザー関数呼び出し時のアライメント調整。codegen の genBody 参照）
+frameSize :: [Instr] -> Int
+frameSize instrs = (localBytes instrs + 15) `div` 16 * 16
 
 -- fn から返す値（return の式・末尾式）を積む命令列。配列・構造体を返す fn では、戻り値を戻り先スロットが指す先
 -- （呼び出し側が用意した戻り先）へ書き込み、戻り先のアドレスを積む（epilogue が %rax で返す。docs/step051.md 1.3）
@@ -1058,7 +1118,7 @@ blockEnv :: Decls -> Env -> [Stmt] -> Either String Env
 blockEnv decls env0 = foldM declare (Map.empty : env0)
   where
     declare env (SLet name tyExpr _) = do
-      ty <- resolveKnownType (dclStructNames decls) env tyExpr
+      ty <- resolveSizedType (dclStructs decls) (dclStructNames decls) env tyExpr
       Right (insertVar name (LLocal 0, ty) env)
     declare env (SLetInferred name e) = do
       ty <- inferType decls env e
@@ -1498,8 +1558,8 @@ checkPublicType scope definedName ty = case filter (`elem` scPrivate scope) (str
 -- extern "C" の宣言を検査してシグネチャを作る。名前は fn 定義とも他の宣言とも重複できず、main は宣言できない。
 -- 型は C に対応するもの（仮引数は整数型・bool・ポインタ、戻り値はそれらと ()）に限る。
 -- 型の配列の長さは env（同じソースのグローバル）で解決する
-validateExterns :: StructScope -> Env -> [FnDecl] -> [ExternFn] -> Either String [(String, FnSig)]
-validateExterns scope env fnDecls externs = do
+validateExterns :: StructScope -> Structs -> Env -> [FnDecl] -> [ExternFn] -> Either String [(String, FnSig)]
+validateExterns scope structs env fnDecls externs = do
   _ <- foldM addName (Map.fromList [(name, ()) | FnDecl _ name _ _ _ <- fnDecls]) externs
   mapM sig externs
   where
@@ -1508,8 +1568,8 @@ validateExterns scope env fnDecls externs = do
       | Map.member name seen = Left ("function already declared: " ++ name)
       | otherwise = Right (Map.insert name () seen)
     sig (ExternFn vis name paramDecls retDecl) = do
-      params <- mapM (\(p, tyExpr) -> (p,) <$> resolveKnownType (scNames scope) env tyExpr) paramDecls
-      retTy <- resolveKnownType (scNames scope) env retDecl
+      params <- mapM (\(p, tyExpr) -> (p,) <$> resolveSizedType structs (scNames scope) env tyExpr) paramDecls
+      retTy <- resolveSizedType structs (scNames scope) env retDecl
       mapM_ (check name isParamType . snd) params
       check name (\t -> isParamType t || t == TUnit) retTy
       when (vis == Public) $ mapM_ (checkPublicType scope name) (retDecl : map snd paramDecls)
@@ -1528,15 +1588,15 @@ validateExterns scope env fnDecls externs = do
 -- extern "C" の宣言（externs）も同じ表に入れ、宣言どおりの名前で呼び出す
 -- 型の配列の長さは、同じソースのグローバル globals（buildGlobals の結果）の const で解決する
 -- （import したソースの const は使えない）。型の構造体名は、そのソースから見える構造体 scope で解決する
-buildFnSigs :: String -> StructScope -> Globals -> [FnDecl] -> [ExternFn] -> Either String FnSigs
-buildFnSigs modName scope globals fnDecls externs = do
+buildFnSigs :: String -> StructScope -> Structs -> Globals -> [FnDecl] -> [ExternFn] -> Either String FnSigs
+buildFnSigs modName scope structs globals fnDecls externs = do
   validateFnShapes fnDecls
-  externSigs <- validateExterns scope env fnDecls externs
+  externSigs <- validateExterns scope structs env fnDecls externs
   sigs <-
     mapM
       ( \(FnDecl vis name params retTy _) -> do
-          paramTys <- mapM (resolveKnownType (scNames scope) env . snd) params
-          retTy' <- resolveKnownType (scNames scope) env retTy
+          paramTys <- mapM (resolveSizedType structs (scNames scope) env . snd) params
+          retTy' <- resolveSizedType structs (scNames scope) env retTy
           when (vis == Public) $ mapM_ (checkPublicType scope name) (retTy : map snd params)
           Right (name, (paramTys, retTy'))
       )
@@ -1580,8 +1640,11 @@ buildGlobals modName scope structs decls = do
     symbolItem item = item
     -- static にはすべての型を書ける
     staticType env vis name tyExpr = do
-      ty <- resolveKnownType (scNames scope) env tyExpr
+      ty <- resolveSizedType structs (scNames scope) env tyExpr
       when (vis == Public) $ checkPublicType scope name tyExpr
+      let size = stackBytes structs ty
+      when (size > maxStaticSize) $
+        Left ("static too large: " ++ name ++ " is " ++ show size ++ " bytes (maximum is " ++ show maxStaticSize ++ ")")
       Right ty
 
 -- 整数・bool・char・()
@@ -1821,6 +1884,8 @@ evalArrayLen env e = do
   consts <- Map.fromList <$> mapM lookupConst (exprVars e)
   n <- evalConstExpr consts "array length" TUsize e
   when (n == 0) $ Left "array length must be at least 1"
+  -- usize の値なので、2^63 以上は負の Int になっている
+  when (n < 0) $ Left ("array length too large: " ++ show (toU64 n) ++ " (maximum is " ++ show maxTypeSize ++ ")")
   Right n
   where
     lookupConst v = case lookupVar v env of
@@ -1838,6 +1903,13 @@ resolveKnownType :: StructNames -> Env -> TypeExpr -> Either String Type
 resolveKnownType names env tyExpr = do
   checkKnownTypes names tyExpr
   renameStructs (\name -> Map.findWithDefault name name names) <$> resolveType env tyExpr
+
+-- 型の大きさも検査する resolveKnownType
+resolveSizedType :: Structs -> StructNames -> Env -> TypeExpr -> Either String Type
+resolveSizedType structs names env tyExpr = do
+  ty <- resolveKnownType names env tyExpr
+  checkTypeSize structs ty
+  Right ty
 
 -- 期待する型（expected）を一様に伝播させながら命令を抽出する。
 -- Var の実際の型が expected と食い違えば型不一致エラーとする。
@@ -2339,6 +2411,8 @@ compileAggregateCall ctx ty dest name args = do
 -- 残りの要素を埋める（写した要素が次のコピー元になる。docs/step075.md 1.2）
 compileArrayLit :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
 compileArrayLit ctx ty dest initExpr = do
+  -- 型注釈の無いリテラル（`let a = [[0; N]; M];`）の型は、ここで初めて検査される（docs/step076.md 1.7）
+  lift (checkTypeSize (ctxStructs ctx) ty)
   (elemTy, len) <- case ty of
     TArray t n -> pure (t, n)
     _ -> do
