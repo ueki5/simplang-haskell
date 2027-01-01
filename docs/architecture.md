@@ -76,7 +76,7 @@ type StructNames  = Map String String       -- ソースに書かれた構造体
 data StructScope  = StructScope { scNames :: StructNames, scPrivate :: [String] }  -- あるソースから見える構造体と、その中の自分の非公開の構造体
 data Decls   = Decls { dclSigs :: FnSigs, dclStructs :: Structs, dclStructNames :: StructNames }  -- 型推論・コンパイルで参照する宣言の表
 data Imports = Imports { impSigs :: FnSigs, impGlobals :: Globals, impStructNames :: StructNames, impStructFields :: StructFields }  -- ほかのソースから取り込む定義
-data Ctx     = Ctx { ctxDecls :: Decls, ctxEnv :: Env, ctxCursor :: Int, ctxLoop :: LoopCtx, ctxReturn :: ReturnCtx, ctxIterating :: [Loc] }  -- 文・式のコンパイルの文脈（ctxIterating は、外側の for がたどっている変数の場所。LoopCtx は continue・break のラベルと、本体の外側のスコープの数・一時値の数。ReturnCtx は fn 名・戻り値の型・末尾ラベル・メモリ上で扱う戻り値の書き込み先）
+data Ctx     = Ctx { ctxDecls :: Decls, ctxEnv :: Env, ctxCursor :: Int, ctxLoop :: LoopCtx, ctxReturn :: ReturnCtx, ctxIterating :: [PlacePath] }  -- 文・式のコンパイルの文脈（ctxIterating は、外側の for がたどっている `String` の場所。LoopCtx は continue・break のラベルと、本体の外側のスコープの数・一時値の数。ReturnCtx は fn 名・戻り値の型・末尾ラベル・メモリ上で扱う戻り値の書き込み先）
 data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fsExtern :: Bool }  -- 仮引数の型, 戻り値型, 呼び出すシンボル名, extern "C" の宣言か
 type FnSigs  = Map String FnSig             -- fn 名 → シグネチャ
 type Globals = Map String (Loc, Type)       -- const/static 名 → (LConst 値 / LStatic 名, 型)
@@ -153,7 +153,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 
 ### 5.4 制御構文とラベル
 
-- `CompileM = StateT CompileState (Either String)` の状態は、ラベル番号のカウンタと、`String` の一時値の割り当て（→ 5.7）。`freshLabel` が `.Lif_end3` のような一意なラベルを払い出す。`Env`/`cursor` と違って巻き戻してはいけない値なので、引数ではなく State で持ち回る
+- `CompileM = StateT CompileState (Either String)` の状態は、ラベル番号のカウンタと、ヒープを持つ型の一時値の割り当てと、使った複製・解放の関数の一覧（→ 5.7）。`freshLabel` が `.Lif_end3` のような一意なラベルを払い出す。`Env`/`cursor` と違って巻き戻してはいけない値なので、引数ではなく State で持ち回る
 - `LoopCtx`（直近のループの continue/break ラベル）と `ReturnCtx`（fn 名・戻り値型・fn 末尾ラベル）は普通の引数として渡す。`while`・`for` に入るときだけ `LoopCtx` を差し替える
 - `compileFor` は、毎回の先頭で「続きがあるかを調べる → 次の値をループ変数へ写す → 次へ進める」を済ませてから本体を実行するので、`continue` は while と同じく先頭のラベルへ飛べばよく、本体でループ変数を書き換えても回数は変わらない。取り出すものによって違う部分は `ForSteps` にまとめる
   - 範囲（`rangeSteps`）：カウンタ（次に渡す値）・上限・ループ変数を別々のスロットに置く。`..=` は、型の最大値で終わると加算が一周して大小比較では終わりを判定できないため、続きがあるかの bool のスロットを加えて判定する（理由は `docs/step060.md` の 1.5）
@@ -175,7 +175,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - `checkNoLocalRef`：fn の return 式・末尾式が直接 `&ローカル変数` / `&ローカル配列[i]` ならエラー（`&ローカル配列[i][j]` は `aggregateRoot` で添字・フィールドの基底を配列・構造体である限りたどる。部分スライス `&ローカル配列[1..]` も、続けて書いた `&a[1..][..1]`・`&a[1..][0]` を含めて基底の配列までたどる。`&static` は可。ブロックは末尾式をたどり、ブロック内の変数も `blockEnv` でローカルとして見る）。main は対象外
 - `checkNoLocalStore`：static への代入（`SAssign`、左辺の添字・フィールドの基底をたどって static に行き着く `SAssignPlace`）で、右辺が直接ローカルを指すならエラー。main も対象
 - どちらも、式が直接ローカルを指すかの判定は `isLocalRef` で共用する。中間変数を経由する形は検出しない
-- `refTarget` は、式の値が直接指すもの（ローカル変数か、一時値の `String`）を返す。`isLocalRef` はこれを使い、`s.as_str()`・`s.as_bytes()`・`s.as_ptr()` とその部分もたどる。ブロックの値・外側の変数への代入が、先に解放される内側の `String` を指す形は、`scopeDepth`（宣言したスコープの深さ）を比べてエラーにする（`checkNoBlockRef`・`checkNoLocalStore`）。一時値の `String` を指す値を変数に入れる・返す形は `checkNoTempRef` がエラーにする。`&str` を返す main も、`String` を指す場合だけ `checkNoLocalRef` の対象にする
+- `refTarget` は、式の値が直接指すもの（ローカル変数か、一時値の `String`）を返す。`isLocalRef` はこれを使い、`s.as_str()`・`s.as_bytes()`・`s.as_ptr()` とその部分もたどる。ブロックの値・外側の変数への代入が、先に解放される内側の `String` を指す形は、`scopeDepth`（宣言したスコープの深さ）を比べてエラーにする（指す先の型がヒープを持つ場合だけ）（`checkNoBlockRef`・`checkNoLocalStore`）。一時値の `String` を指す値を変数に入れる・返す形は `checkNoTempRef` がエラーにする。`&str` を返す main も、`String` を指す場合だけ `checkNoLocalRef` の対象にする
 
 ### 5.6 配列
 
@@ -223,18 +223,22 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - 中身を `&str` として読む箇所（比較・メソッドの受け手・部分文字列の基底・`chars()`）は `compileStrValue` が、`String`・`&String`・`&&str`・`&str` のどれでも2スロットにする。期待型が `&str` の箇所での `&String` からの変換は、`compileExprTyped` の入口で行う
   - 追記（`compileAppend`）は、受け手のアドレス・引数を積んで `.Lbuf_append`（`bufAppendSym`。要素の大きさも渡す）か `.Lstr_push`（`strPushSym`。UTF-8 にして `.Lbuf_append` を呼ぶ）を `ICall` で呼び、返る 0 を `()` の値とする。容量が足りなければ2倍（足りなければ必要な長さ）を確保し、写し終えてから元の領域を解放する。長さ 0 の追記は何も書き込まない（static の初期値は読み取り専用の領域を指すため）
   - 連結 `a + b`（`compileConcat`）は、書き込み先に a の `String` を作ってから b を追記する。a が一時値なら書き込み先に直接作るので、`a + b + c` の途中の結果は複製しない。両辺の型は `inferTyOf` の `Add` と `isStrConcat` が調べる（docs/step079.md）
-  - `compileFor` は、たどっている文字列の元の変数（`viewedVar`）の場所を `ctxIterating` に加え、`compileAppend` がその変数への追記をエラーにする
+  - `compileFor` は、たどっている `String` の場所（`viewedString`。変数とフィールドの並び `PlacePath`）を `ctxIterating` に加え、`checkNotIterating` が、それと重なる場所への追記・代入をエラーにする
   - ランタイムの関数は、使うファイルにだけ出力する（`codegen` の `bufRuntime`）。確保の失敗の処理（`allocError`）は共用する
   - 容量 0 は、ヒープに領域を持たないことを表す。空文字列と static の初期値（`evalStatic`。リテラルを直接指す）が当たる
   - main の戻り値は、フレームの中の専用の領域に作ってアドレスを積み、エピローグが表示してから解放する
   - **自動解放**（docs/step080.md）は、ランタイムの関数 `.Lbuf_drop`（`bufDropSym`）が行う。容量 0 なら何もせず、解放したら容量を 0 にする。容量が「解放するものが無い」目印を兼ねるので、フラグの変数は無い
-    - 変数：ブロック・関数の終わりで `dropScope` が、`Env` の一番内側のスコープの `String` の変数を解放する。`return`・`break`・`continue` は `dropOnExit` が、抜ける範囲のスコープと一時値を解放してから飛ぶ
-    - 一時値：`allocTemp` が番号で割り当てる専用の領域に作る。文・条件・末尾式を `openTemps`・`withTemps` で囲み、始めに容量を 0 にし、終わりに解放する。領域はフレームの最後に置くので、コンパイル中は仮のオフセット（`tempOffset`）を使い、`compileFnDecl` の最後に `placeTemps` が実際の位置へ置き換える。割り当ての順と実行の順が同じであることに頼るので、式は評価する順にコンパイルする
+    - 変数：ブロック・関数の終わりで `dropScope` が、`Env` の一番内側のスコープの、ヒープを持つ型の変数を解放する。`return`・`break`・`continue` は `dropOnExit` が、抜ける範囲のスコープと一時値を解放してから飛ぶ
+    - 一時値：`allocTemp` が割り当てる専用の領域に作る。文・条件・末尾式を `openTemps`・`withTemps` で囲み、始めに容量を 0 にし、終わりに解放する。領域はフレームの最後に置くので、コンパイル中は仮のオフセット（`tempBase` より下）を使い、`compileFnDecl` の最後に `placeTemps` が実際の位置へ置き換える。割り当ての順と実行の順が同じであることに頼るので、式は評価する順にコンパイルする
     - 実引数の `String` は、呼ばれた関数が仮引数として解放する
-    - 代入（`compileStrAssign`）は、右辺を一時領域に作り終えてから、代入先を解放して写す
-    - 返した直後に無くなる変数（`compileAggregateMoving` の `movable`）は、複製せずに写して容量を 0 にする（`moveStr`）
+    - 代入（`compileOwnedAssign`）は、右辺を一時領域に作り終えてから、代入先を解放して写す
+    - 返した直後に無くなる変数（`compileAggregateMoving` の `movable`）は、複製せずに写して容量を 0 にする（`moveLocal`）
     - 後に評価する式が `return` などで抜けうる（`mayExit`）ときだけ、作りかけの実引数・連結・代入の右辺も一時値の領域に作り、抜けるときに解放できるようにする
-  - 配列・スライスの要素は `checkNoStringElems`（型注釈）と `inferTyOf`（リテラル）、フィールドは `resolveStructFields` でエラーにする
+  - **ヒープを持つ型**（`ownsHeap`。`String` と、`String` を値として含む配列・構造体。構造体は `layoutStructs` が `sdOwnsHeap` に求めておく）は、コピー・代入・引数・一時値・解放のすべてで `String` と同じ経路を通る（docs/step081.md）
+    - 複製は `cloneValue`、解放は `dropValue` が命令列を作る。`String` ならランタイムの関数、それ以外なら型ごとに生成する関数 `.Lclone_tyN`・`.Ldrop_tyN` を呼ぶ。`useGlue` が使った型を状態 `csGlue` に記録し、`compileGlue` が最後に本体（`glueBody`）を普通の fn と同じ中間命令で作って `cmFns` に加える。名前は `.L` で始まるので、ファイルの外からは見えない
+    - 配列の複製の関数は、前から1要素ずつ複製する。`[e; N]` は、要素0を作ってから、コピー先を1要素ずらして `[T; N - 1]` の複製の関数を呼び、残りを埋める
+    - 一時値の領域は型の大きさで割り当てる。内側の文などが使った場所には、同じ文の一時値を後から置かない（`csReached`）。始めに 0 にした容量の位置に、別の型の値の残りが重なるのを防ぐため
+    - 値を順に作るもの（連結・配列リテラル・構造体リテラル）で、2つ目以降が抜けうるときは、`viaTempIfExits` が一時値の領域で作ってから写す
 - `&str` だけが持つメソッドは `strMethodArity` に引数の個数とともに並べる。`s.as_bytes()` は、`&str` と `&[u8]` の表現が同じなので、受け手の2スロットをそのまま `&[u8]` の値とする。`s.is_char_boundary(i)` は受け手・引数を積んで `IStrBoundary` を続ける（位置が長さ以上なら、バイトを読まずに長さと等しいかどうかを結果とする）
 
 ### 5.8 整数の表現と命令選択
