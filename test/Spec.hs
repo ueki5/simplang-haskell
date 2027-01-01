@@ -12,6 +12,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Lazy qualified as TL
 import Driver (BuildOpts (BuildOpts), CodegenInput (CodegenInput), Mode (..), Module (Module), build, setUtf8Encoding)
+import Numeric (showHex)
 import Parser (Expr (..), ExternFn (..), FnDecl (..), ForIter (..), GlobalDecl (..), GlobalKind (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
@@ -320,12 +321,12 @@ main = (setUtf8Encoding >>) . hspec $ do
         `shouldBe` Right ([], [], Cast (Add (Var "a") (Var "b")) (TyInt Signed W64))
     it "boolへのキャストはエラー" $
       parseMain [TIdent "x", TAs, TIdent "bool"]
-        `shouldBe` Left "invalid cast target: only integer types (i32/i64/u32/u64/usize) are allowed"
+        `shouldBe` Left "invalid cast target: only integer types and char are allowed"
     it "ポインタ型へのキャストはエラー" $
       parseMain [TIdent "x", TAs, TAmp, TIdent "i64"]
-        `shouldBe` Left "invalid cast target: only integer types (i32/i64/u32/u64/usize) are allowed"
+        `shouldBe` Left "invalid cast target: only integer types and char are allowed"
     it "未知の型へのキャストはエラー" $
-      parseMain [TIdent "x", TAs, TIdent "foo"] `shouldBe` Left "invalid cast target: only integer types (i32/i64/u32/u64/usize) are allowed"
+      parseMain [TIdent "x", TAs, TIdent "foo"] `shouldBe` Left "invalid cast target: only integer types and char are allowed"
     it "as u32キャスト" $
       parseMain [TIdent "x", TAs, TIdent "u32"] `shouldBe` Right ([], [], Cast (Var "x") (TyInt Unsigned W32))
     it "as u64キャスト" $
@@ -1844,7 +1845,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       parseSrc "fn main() {\nlet x = 1;\nf(x);\n}"
         `shouldBe` Right ([], [SLetInferred "x" (Lit 1), SExpr (Call "f" [Var "x"])], UnitLit)
     it "() へのキャストはエラー" $
-      parseSrc "fn main() {\n1 as ()\n}" `shouldBe` Left "invalid cast target: only integer types (i32/i64/u32/u64/usize) are allowed"
+      parseSrc "fn main() {\n1 as ()\n}" `shouldBe` Left "invalid cast target: only integer types and char are allowed"
 
   describe "ユニット型・式文（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
@@ -5317,6 +5318,112 @@ main = (setUtf8Encoding >>) . hspec $ do
       runMain "let s = \"abc\"; let b = b\"abc\"; if s.len() == 3 && s.as_bytes()[2] == b[2] { 1 } else { 0 }" `shouldReturn` "1"
     it "添字の範囲外は実行時エラー" $
       compileSourceAndRunExit (program "let i = 2usize; b\"ab\"[i] as i64") `shouldReturn` (ExitFailure 1, "index out of bounds")
+
+  describe "char・文字リテラル（tokenize・parse）" $ do
+    it "コードポイント1つを読む" $
+      tokenize "'a' 'あ' '\x1F468' '\"' ' ' '\x304C'" `shouldBe` Right (map TCharLit "a\x3042\x1F468\" \x304C")
+    it "エスケープは文字列リテラルと同じ" $
+      tokenize "'\\n' '\\r' '\\t' '\\\\' '\\'' '\\\"' '\\0' '\\x7f' '\\u{3042}' '\\u{10FFFF}'"
+        `shouldBe` Right (map TCharLit "\n\r\t\\'\"\0\x7f\x3042\x10FFFF")
+    it "バイトリテラルとは別の字句" $
+      tokenize "b'a' 'b'" `shouldBe` Right [TIntSuffixed 97 (TyInt Unsigned W8), TCharLit 'b']
+    it "2つ以上のコードポイント（結合文字・ZWJの絵文字を含む）はエラー" $
+      map tokenize ["'ab'", "'\x304B\x3099'", "'\x1F468\x200D\x1F468\x200D\x1F467'", "'\x2764\xFE0F'", "'a\\'b'", "'\\n\\n'"]
+        `shouldBe` replicate 6 (Left "character literal may only contain one codepoint")
+    it "空はエラー" $
+      map tokenize ["''", "'' "] `shouldBe` replicate 2 (Left "empty character literal")
+    it "同じ行で閉じていなければエラー" $
+      map tokenize ["'", "'a", "'ab\n'", "'\\", "'a\\", "'a\\\n'"] `shouldBe` replicate 6 (Left "unterminated character literal")
+    it "'・改行・タブ・CRはエスケープが要る" $
+      map tokenize ["'''", "'\n'", "'\t'", "'\r'"]
+        `shouldBe` [Left ("character must be escaped in character literal: " ++ e) | e <- ["\\'", "\\n", "\\t", "\\r"]]
+    it "不正なエスケープはエラー" $ do
+      tokenize "'\\x80'" `shouldBe` Left "out of range hex escape"
+      tokenize "'\\u{D800}'" `shouldBe` Left "invalid unicode escape"
+      tokenize "'\\q'" `shouldBe` Left "unknown escape sequence: \\q"
+    it "型名のcharと、変数名のchar" $
+      (progFns <$> (tokenize "fn main() { let char: char = 'a'; char as char; }" >>= parse))
+        `shouldBe` Right [FnDecl Private "main" [] TUnit ([SLet "char" TChar (CharLit 'a'), SExpr (Cast (Var "char") TChar)], UnitLit)]
+    it "charという名前の構造体は定義できない" $
+      (tokenize "struct char { x: i32 }" >>= parse) `shouldBe` Left "cannot redefine built-in type: char"
+
+  describe "char・文字リテラル（compile）" $ do
+    let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { " ++ body ++ " }") >>= parse >>= compileMain)
+        end = [IPop, Push 0, Label ".Lfn_end0"]
+    it "コードポイントを積む" $
+      instrsOf "'あ';" `shouldBe` Right (Push 0x3042 : end)
+    it "4バイトで格納し、読み出しに揃え直しは要らない" $
+      instrsOf "let c = 'a'; c;" `shouldBe` Right ([Push 97, Store W32 (-4), Load W32 (-4)] ++ end)
+    it "u8からの変換に命令は要らず、型の決まらない整数はu8とみなす" $ do
+      instrsOf "97u8 as char;" `shouldBe` Right (Push 97 : end)
+      instrsOf "65 as char;" `shouldBe` Right (Push 65 : end)
+      instrsOf "'a' as char;" `shouldBe` Right (Push 97 : end)
+    it "整数への変換はu32と同じ" $ do
+      instrsOf "'a' as u8;" `shouldBe` Right ([Push 97, IZext8] ++ end)
+      map (\ty -> instrsOf ("'a' as " ++ ty ++ ";")) ["i32", "u32", "i64", "u64", "usize"]
+        `shouldBe` map (\ty -> instrsOf ("97u32 as " ++ ty ++ ";")) ["i32", "u32", "i64", "u64", "usize"]
+    it "staticは4バイトで置く" $
+      (cmStatics <$> (tokenize "static T: [char; 2] = ['a', 'あ'];" >>= parse >>= compile testModule noImports))
+        `shouldBe` Right [("_SL4main1T", 4, [SVal W32 (SInt 97), SVal W32 (SInt 0x3042)])]
+
+  describe "char・文字リテラル（意味論エラー）" $ do
+    let result src = () <$ (tokenize src >>= parse >>= compileMain)
+        inMain body = result ("fn main() { " ++ body ++ " }")
+    it "整数・文字列とは別の型" $ do
+      inMain "let c: char = 97;" `shouldBe` Left "type mismatch: expected char, found integer literal"
+      inMain "let n: u32 = 'a';" `shouldBe` Left "type mismatch: expected u32, found char"
+      inMain "let s: &str = 'a';" `shouldBe` Left "type mismatch: expected &str, found char"
+      inMain "let c: char = \"a\";" `shouldBe` Left "type mismatch: expected char, found &str"
+      inMain "'a' == b'a';" `shouldBe` Left "type mismatch: char and u8"
+    it "算術・ビット演算・単項演算はできない" $ do
+      map inMain ["'a' + 1;", "'a' & 'b';", "'a' << 1;", "-'a';"]
+        `shouldBe` replicate 4 (Left "type mismatch: expected char, found arithmetic expression")
+      inMain "!'a';" `shouldBe` Left "cannot apply ! to a value of type char"
+    it "charへ変換できるのはu8だけ" $ do
+      inMain "65u32 as char;" `shouldBe` Left "invalid cast: cannot cast u32 to char (only u8 can be cast to char)"
+      inMain "let n = 65; n as char;" `shouldBe` Left "invalid cast: cannot cast i64 to char (only u8 can be cast to char)"
+      inMain "true as char;" `shouldBe` Left "invalid cast: cannot cast bool to char"
+      inMain "300 as char;" `shouldBe` Left "literal out of range for u8: 300"
+    it "boolへは変換できない" $
+      inMain "'a' as bool;" `shouldBe` Left "invalid cast target: only integer types and char are allowed"
+    it "externの仮引数・戻り値には書けない" $ do
+      result "extern \"C\" { fn toupper(c: char) -> i32; }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: char (toupper)"
+      result "extern \"C\" { fn getchar() -> char; }\nfn main() {}" `shouldBe` Left "type not allowed in extern function signature: char (getchar)"
+      result "extern \"C\" { fn f(c: &char); }\nfn main() {}" `shouldBe` Right ()
+    it "範囲のforには使えない" $
+      inMain "for c in 'a'..='z' {}" `shouldBe` Left "range bounds must be integers, found char"
+
+  describe "compile + codegen + gcc（charの結合テスト）" $ do
+    let decls =
+          "const C: char = 'あ';\nconst D: char = 97u8 as char;\nstatic S: char = 'x';\nstatic T: [char; 3] = ['a', 'あ', '\\u{1F468}'];\n"
+            ++ "struct P { b: u8, c: char, n: i64 }\nstatic Q: P = P { b: 1, c: 'q', n: 2 };\n"
+            ++ "fn next(c: char) -> char { (c as u8 + 1) as char }\n"
+            ++ "fn sum(s: &[char]) -> i64 { let n = 0; for c in s { n = n + *c as i64; } n }\n"
+            ++ "fn many(a: i64, b: char, c: char, d: char, e: char, f: char, g: char, h: char) -> char { if a == 1 { h } else { b } }\n"
+        runMain body = compileSourceAndRun (decls ++ "fn main() -> i64 {\n" ++ body ++ "\n}")
+        check cond = runMain ("if " ++ cond ++ " { 1 } else { 0 }") `shouldReturn` "1"
+        showChar' c = compileSourceAndRun ("fn main() -> char { " ++ c ++ " }")
+    it "sample/samp073-0.sl" $
+      (readFile "sample/samp073-0.sl" >>= compileSourceAndRun) `shouldReturn` "E"
+    it "UTF-8で表示する（1〜4バイトの境目）" $
+      mapM (\c -> showChar' ("'\\u{" ++ showHex (fromEnum c) "}'")) "a\x7F\x80\x7FF\x800\x3042\xFFFF\x10000\x1F468\x10FFFF"
+        `shouldReturn` map pure "a\x7F\x80\x7FF\x800\x3042\xFFFF\x10000\x1F468\x10FFFF"
+    it "u8からの変換はコードポイントとして読む" $
+      showChar' "0xffu8 as char" `shouldReturn` "\xFF"
+    it "比較はコードポイントの大小" $
+      check "'a' < 'b' && 'z' < 'あ' && 'あ' < '\\u{10FFFF}' && 'a' <= 'a' && 'b' > 'a' && 'a' >= 'a' && 'a' == 'a' && 'a' != 'A'"
+    it "整数への変換" $
+      check "'\\u{10FFFF}' as i32 == 1114111 && 'あ' as u8 == 0x42 && 'あ' as u32 == 0x3042 && 'あ' as u64 == 0x3042 && 'あ' as usize == 0x3042 && 'あ' as i64 == 0x3042"
+    it "const・static" $ do
+      check "C == 'あ' && D == 'a' && S == 'x' && Q.c == 'q' && Q.n == 2"
+      runMain "S = 'y'; T[1] = S; T[1] as i64 * 1000 + T[0] as i64" `shouldReturn` "121097"
+    it "配列・スライス・for・配列の比較" $ do
+      runMain "sum(&T) - 0x1F468" `shouldReturn` show (97 + 0x3042 :: Int)
+      check "{ let a = ['a', 'b']; a[1] = next(a[1]); a == ['a', 'c'] && a != ['a', 'b'] }"
+      runMain "let a = ['x'; 3]; sum(&a[1..])" `shouldReturn` "240"
+    it "構造体のフィールド・ポインタ・引数・戻り値・if式" $ do
+      check "{ let p = P { b: 9, c: 'あ', n: 3 }; let q = &p.c; *q = next('a'); p.b == 9 && p.c == 'b' && p.n == 3 }"
+      check "many(1, 'b', 'c', 'd', 'e', 'f', 'g', 'あ') == 'あ' && (if S == 'x' { 'い' } else { 'う' }) == 'い'"
 
   describe "&strの部分スライス（compile・codegen）" $ do
     let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { " ++ body ++ " }") >>= parse >>= compileMain)

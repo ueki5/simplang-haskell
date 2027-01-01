@@ -89,3 +89,4 @@
 | [step070](step070.md) | 改行を含む文字列リテラルと、行末の `\` による行の継続 |
 | [step071](step071.md) | `&str` の `as_bytes()`・`is_char_boundary()` |
 | [step072](step072.md) | バイト文字列 `b"..."` |
+| [step073](step073.md) | `char` 型と文字リテラル `'a'` |

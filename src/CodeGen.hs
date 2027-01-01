@@ -122,6 +122,53 @@ epilogue TStr =
     "    leave",
     "    ret"
   ]
+-- char は UTF-8 に符号化して、&str と同じ書式で表示する（ロケールによらない。docs/step073.md 1.4）。
+-- 続くバイトを後ろから %rsi の位置へ書いていき、最後に先頭のバイトを書く（%edx は先頭のバイトの目印）
+epilogue TChar =
+  [ "    popq  %rax",
+    "    andq  $-16, %rsp",
+    "    subq  $16, %rsp",
+    "    leaq  8(%rsp), %rsi",
+    "    xorl  %edx, %edx",
+    "    cmpl  $0x80, %eax",
+    "    jb    .Lchar_lead",
+    "    movl  $0xc0, %edx",
+    "    cmpl  $0x800, %eax",
+    "    jb    .Lchar_cont1",
+    "    movl  $0xe0, %edx",
+    "    cmpl  $0x10000, %eax",
+    "    jb    .Lchar_cont2",
+    "    movl  $0xf0, %edx"
+  ]
+    ++ contByte
+    ++ [".Lchar_cont2:"]
+    ++ contByte
+    ++ [".Lchar_cont1:"]
+    ++ contByte
+    ++ [ ".Lchar_lead:",
+         "    orl   %edx, %eax",
+         "    decq  %rsi",
+         "    movb  %al, (%rsi)",
+         "    leaq  8(%rsp), %rdx",
+         "    subq  %rsi, %rdx",
+         "    xchgq %rsi, %rdx",
+         "    leaq  .LfmtStr(%rip), %rdi",
+         "    xorl  %eax, %eax",
+         "    call  printf",
+         "    xorl  %eax, %eax",
+         "    leave",
+         "    ret"
+       ]
+  where
+    -- 下位6bitを継続バイト（0b10xxxxxx）として書き、残りを右へ詰める
+    contByte =
+      [ "    movl  %eax, %ecx",
+        "    andl  $0x3f, %ecx",
+        "    orl   $0x80, %ecx",
+        "    decq  %rsi",
+        "    movb  %cl, (%rsi)",
+        "    shrl  $6, %eax"
+      ]
 epilogue TBool =
   [ "    popq  %rax",
     "    andq  $-16, %rsp",
