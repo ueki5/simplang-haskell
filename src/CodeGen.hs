@@ -402,6 +402,8 @@ stackDelta (LoadIndSlots n) = n - 1
 stackDelta (StoreIndSlots n) = -(n + 1)
 stackDelta (IMemCopy _) = -2
 stackDelta (IMemEq _) = -1
+stackDelta (ISliceEq _) = -3
+stackDelta IStrCmp = -3
 stackDelta INip = -1
 stackDelta IPop = -1
 stackDelta (LoadGlobal _ _) = 1
@@ -886,6 +888,44 @@ genInstr (IMemEq n) =
     "    repe cmpsb",
     "    sete  %al",
     "    movzbl %al, %eax",
+    "    pushq %rax"
+  ]
+-- repe cmpsb は、回数が 0 だとフラグを変えない。直前の cmpq で ZF = 1 にしておき、長さ 0 を「等しい」とする
+genInstr (ISliceEq n) =
+  [ "    popq  %rcx",
+    "    popq  %rdi",
+    "    popq  %rax",
+    "    popq  %rsi",
+    "    cmpq  %rcx, %rax",
+    "    jne   1f",
+    "    movabsq $" ++ show n ++ ", %rdx",
+    "    imulq %rdx, %rcx",
+    "    cmpq  %rax, %rax",
+    "    repe cmpsb",
+    "1:",
+    "    sete  %al",
+    "    movzbl %al, %eax",
+    "    pushq %rax"
+  ]
+-- 短いほうの長さだけ比べ、すべて同じなら長さを比べる。バイト・長さとも符号なし
+genInstr IStrCmp =
+  [ "    popq  %rdx",
+    "    popq  %rdi",
+    "    popq  %rax",
+    "    popq  %rsi",
+    "    movq  %rax, %rcx",
+    "    cmpq  %rdx, %rcx",
+    "    cmovaq %rdx, %rcx",
+    "    cmpq  %rcx, %rcx",
+    "    repe cmpsb",
+    "    jne   1f",
+    "    cmpq  %rdx, %rax",
+    "1:",
+    "    seta  %al",
+    "    setb  %dl",
+    "    movzbl %al, %eax",
+    "    movzbl %dl, %edx",
+    "    subq  %rdx, %rax",
     "    pushq %rax"
   ]
 genInstr INip =
