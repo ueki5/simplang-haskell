@@ -90,3 +90,4 @@
 | [step071](step071.md) | `&str` の `as_bytes()`・`is_char_boundary()` |
 | [step072](step072.md) | バイト文字列 `b"..."` |
 | [step073](step073.md) | `char` 型と文字リテラル `'a'` |
+| [step074](step074.md) | 文字を順に取り出す for（`for c in s.chars()`） |

@@ -392,6 +392,7 @@ stackDelta (ICall _ n r) = r - n
 stackDelta IBoundsCheckDyn = -1
 stackDelta (ISliceRange end _) = maybe (-1) (const (-2)) end
 stackDelta IStrBoundary = -2
+stackDelta IDecodeChar = 1
 stackDelta (LoadIndSlots n) = n - 1
 stackDelta (StoreIndSlots n) = -(n + 1)
 stackDelta INip = -1
@@ -826,6 +827,37 @@ genInstr IStrBoundary =
     "    setge %al",
     "1:",
     "    movzbl %al, %eax",
+    "    pushq %rax"
+  ]
+-- %rsi = 読む位置、%eax = 文字。先頭のバイトから続くバイトの数を %ecx に求め、1バイトにつき下位6bitをつなぐ（docs/step074.md 1.4）
+genInstr IDecodeChar =
+  [ "    popq  %rsi",
+    "    movzbl (%rsi), %eax",
+    "    incq  %rsi",
+    "    cmpl  $0x80, %eax",
+    "    jb    3f",
+    "    movl  $1, %ecx",
+    "    cmpl  $0xe0, %eax",
+    "    jb    1f",
+    "    movl  $2, %ecx",
+    "    cmpl  $0xf0, %eax",
+    "    jb    1f",
+    "    movl  $3, %ecx",
+    "1:",
+    -- 先頭のバイトの目印を除く（続くバイトが n 個なら、値は下位 6 - n bit）
+    "    movl  $0x3f, %edx",
+    "    shrl  %cl, %edx",
+    "    andl  %edx, %eax",
+    "2:",
+    "    movzbl (%rsi), %edx",
+    "    incq  %rsi",
+    "    andl  $0x3f, %edx",
+    "    shll  $6, %eax",
+    "    orl   %edx, %eax",
+    "    decl  %ecx",
+    "    jnz   2b",
+    "3:",
+    "    pushq %rsi",
     "    pushq %rax"
   ]
 -- 複数スロットの値の間接読み書き（スロット i はアドレスの先の 8i バイト目）

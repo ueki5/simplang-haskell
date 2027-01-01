@@ -5425,6 +5425,87 @@ main = (setUtf8Encoding >>) . hspec $ do
       check "{ let p = P { b: 9, c: 'あ', n: 3 }; let q = &p.c; *q = next('a'); p.b == 9 && p.c == 'b' && p.n == 3 }"
       check "many(1, 'b', 'c', 'd', 'e', 'f', 'g', 'あ') == 'あ' && (if S == 'x' { 'い' } else { 'う' }) == 'い'"
 
+  describe "chars()のfor（compile・codegen）" $ do
+    let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { " ++ body ++ " }") >>= parse >>= compileMain)
+    it "次のアドレスと終わりのアドレスで繰り返す" $
+      instrsOf "for c in \"aあ\".chars() { c; }"
+        `shouldBe` Right
+          [ PushStr [97, 227, 129, 130],
+            Push 4,
+            Store W64 (-8),
+            Store W64 (-16),
+            Load W64 (-16),
+            Load W64 (-8),
+            IAdd W64,
+            Store W64 (-8),
+            Label ".Lfor_start1",
+            Load W64 (-16),
+            Load W64 (-8),
+            ICmpNe,
+            JmpIfZero ".Lfor_end2",
+            Load W64 (-16),
+            IDecodeChar,
+            Store W32 (-20),
+            Store W64 (-16),
+            Load W32 (-20),
+            IPop,
+            Jmp ".Lfor_start1",
+            Label ".Lfor_end2",
+            Push 0,
+            Label ".Lfn_end0"
+          ]
+
+  describe "chars()のfor（意味論エラー）" $ do
+    let result src = () <$ (tokenize src >>= parse >>= compileMain)
+        inMain body = result ("fn main() { let s = \"ab\"; " ++ body ++ " }")
+        onlyFor = Left "chars() can only be used in a for loop: for c in s.chars()"
+    it "forのinの直後以外では使えない" $ do
+      map inMain ["s.chars();", "let t = s.chars();", "let n: i64 = s.chars();", "s.chars().len();", "for c in { s.chars() } {}", "for c in if true { s.chars() } else { s.chars() } {}"]
+        `shouldBe` replicate 6 onlyFor
+      result "static T: &str = \"ab\".chars();\nfn main() {}" `shouldSatisfy` isLeft
+    it "&str以外の受け手はエラー" $ do
+      inMain "for c in s.as_bytes().chars() {}" `shouldBe` Left "no method named chars for type &[u8]"
+      inMain "for c in 1.chars() {}" `shouldBe` Left "no method named chars for type integer literal"
+      inMain "let p = &s; let q = &p; for c in q.chars() {}" `shouldBe` Left "no method named chars for type &&&str"
+    it "引数は取らない" $
+      inMain "for c in s.chars(1) {}" `shouldBe` Left "wrong number of arguments for chars: expected 0, found 1"
+    it "ループ変数はcharの値" $ do
+      inMain "for c in s.chars() { *c; }" `shouldBe` Left "type mismatch: expected pointer, found char"
+      inMain "for c in s.chars() { let n: u32 = c; }" `shouldBe` Left "type mismatch: expected u32, found char"
+
+  describe "compile + codegen + gcc（chars()のforの結合テスト）" $ do
+    let decls =
+          "static LOG: i64 = 0;\nstatic V: &str = \"aあ\";\nstruct H { n: i32, name: &str }\n"
+            ++ "fn id(s: &str) -> &str { LOG = LOG + 1; s }\n"
+            ++ "fn hash(s: &str) -> i64 { let h = 7; for c in s.chars() { h = h * 31 + c as i64; } h }\n"
+            ++ "fn count(s: &str) -> i64 { let n = 0; for c in s.chars() { n = n + 1; } n }\n"
+            ++ "fn find(s: &str, t: char) -> i64 { let i = 0; for c in s.chars() { if c == t { return i; } i = i + 1; } -1 }\n"
+        runMain body = compileSourceAndRun (decls ++ "fn main() -> i64 {\n" ++ body ++ "\n}")
+        hash = foldl (\h c -> h * 31 + fromEnum c) 7
+    it "sample/samp074-0.sl" $
+      (readFile "sample/samp074-0.sl" >>= compileSourceAndRun) `shouldReturn` "15"
+    it "1〜4バイトの文字とその境目を復号する" $
+      runMain "let t = ['\\0', 'a', '\\x7f', '\\u{80}', 'é', '\\u{7ff}', '\\u{800}', 'あ', '\\u{d7ff}', '\\u{e000}', '\\u{ffff}', '\\u{10000}', '\\u{1F468}', '\\u{10ffff}'];\nlet i = 0usize; let ok = 0; for c in \"\\0a\\x7f\\u{80}é\\u{7ff}\\u{800}あ\\u{d7ff}\\u{e000}\\u{ffff}\\u{10000}\\u{1F468}\\u{10ffff}\".chars() { if c == t[i] { ok = ok + 1; } i = i + 1; } ok * 100 + i as i64" `shouldReturn` "1414"
+    it "結合文字・ZWJの絵文字はコードポイントに分かれる" $
+      runMain "count(\"\\u{304B}\\u{3099}\") * 10 + count(\"\\u{1F468}\\u{200D}\\u{1F468}\\u{200D}\\u{1F467}\")" `shouldReturn` "25"
+    it "空文字列は1回も実行せず、部分文字列はその終わりで止まる" $ do
+      runMain "count(\"\") * 100 + count(&\"abc\"[1..1]) * 10 + count(&\"aあいう\"[1..7])" `shouldReturn` "2"
+      runMain "hash(&\"aあいう\"[1..7])" `shouldReturn` show (hash "あい")
+    it "いろいろな受け手" $
+      runMain "let s = \"aあ\"; let p = &s; let names = [\"x\", s]; let h = H { n: 1, name: s }; let hp = &h; let n = 0;\nfor c in s.chars() { n = n + 1; } for c in \"aあ\".chars() { n = n + 1; } for c in V.chars() { n = n + 1; } for c in p.chars() { n = n + 1; } for c in names[1].chars() { n = n + 1; } for c in h.name.chars() { n = n + 1; } for c in hp.name.chars() { n = n + 1; } for c in s[1..].chars() { n = n + 1; } for c in (s.chars()) { n = n + 1; }\nn" `shouldReturn` "17"
+    it "受け手は1回だけ評価する" $
+      runMain "let n = 0; for c in id(\"abc\").chars() { n = n + 1; } n * 10 + LOG" `shouldReturn` "31"
+    it "本体での受け手・ループ変数の書き換えは影響しない" $
+      runMain "let s = \"あb\"; let n = 0; for c in s.chars() { s = \"xyz\"; n = n * 1000 + c as i64 % 1000; c = 'q'; if c == 'q' { n = n + 1; } } n * 10 + s.len() as i64" `shouldReturn` "3550993"
+    it "break・continue・return" $ do
+      runMain "let n = 0; for c in \"abcあd\".chars() { if c == 'b' { continue; } if c == 'あ' { break; } n = n * 1000 + c as i64; } n" `shouldReturn` "97099"
+      runMain "find(\"abあc\", 'あ') * 10 + find(\"ab\", 'z')" `shouldReturn` "19"
+    it "入れ子・ほかのループとの組み合わせ" $ do
+      runMain "let s = \"abあa\"; let n = 0; for a in s.chars() { for b in s.chars() { if a == b { n = n + 1; } } } n" `shouldReturn` "6"
+      runMain "let t = [\"aあ\", \"bcd\"]; let n = 0; for s in &t { for c in s.chars() { for i in 0..2 { n = n + 1; } } } n" `shouldReturn` "10"
+    it "式の途中・本体での関数呼び出し" $
+      runMain "1 + 2 * { let n = 0; for c in \"あい\".chars() { n = n + count(\"xyz\") * find(\"いあ\", c); } n }" `shouldReturn` "7"
+
   describe "&strの部分スライス（compile・codegen）" $ do
     let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { " ++ body ++ " }") >>= parse >>= compileMain)
         pops = [IPop, IPop, Push 0, Label ".Lfn_end0"]
@@ -5804,7 +5885,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       inMain "let p = &a; for x in &p {}" `shouldBe` Left "cannot iterate over a value of type &&[i64; 3]"
       inMain "for x in &s {}" `shouldBe` Left "cannot iterate over a value of type &&[i64]"
       inMain "for x in &a[0] {}" `shouldBe` Left "cannot iterate over a value of type &i64"
-      inMain "for x in \"abc\" {}" `shouldBe` Left "cannot iterate over a value of type &str"
+      inMain "for x in \"abc\" {}" `shouldBe` Left "cannot iterate over a value of type &str (use .chars() to iterate over characters)"
       inMain "let p = P { n: 1 }; for x in p {}" `shouldBe` Left "cannot iterate over a value of type P"
       inMain "for x in 5 {}" `shouldBe` Left "cannot iterate over a value of type integer literal"
       inMain "for x in y {}" `shouldBe` Left "undeclared variable: y"

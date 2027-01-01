@@ -82,7 +82,7 @@ data StaticInit = SInt Int | SAddr String Int | SStr [Int]   -- static の初期
 data StaticItem = SVal Width StaticInit | SPad Int   -- 静的領域に並べるもの：格納幅を持つ値 / 構造体のパディング（バイト数）
 type StaticData = (String, Int, [StaticItem])    -- static の初期値（シンボル名, アラインメント, 値とパディングの列）
 data CompiledModule = CompiledModule { cmStatics :: [StaticData], cmFns :: [(String, Type, [Instr])], cmMain :: Maybe (Type, [Instr]) }  -- fn は (名前, 戻り値の型, 命令列)
-data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | PushStr [Int] | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ。PushStr は文字列リテラル・バイト文字列リテラルのバイト列の先頭アドレスを積む）
+data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | PushStr [Int] | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ。PushStr は文字列リテラル・バイト文字列リテラルのバイト列の先頭アドレスを積む。IDecodeChar はアドレスを取り、次の文字のアドレスと復号した文字を積む）
 ```
 
 ## 4. パーサ
@@ -156,6 +156,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - `compileFor` は、毎回の先頭で「続きがあるかを調べる → 次の値をループ変数へ写す → 次へ進める」を済ませてから本体を実行するので、`continue` は while と同じく先頭のラベルへ飛べばよく、本体でループ変数を書き換えても回数は変わらない。取り出すものによって違う部分は `ForSteps` にまとめる
   - 範囲（`rangeSteps`）：カウンタ（次に渡す値）・上限・ループ変数を別々のスロットに置く。`..=` は、型の最大値で終わると加算が一周して大小比較では終わりを判定できないため、続きがあるかの bool のスロットを加えて判定する（理由は `docs/step060.md` の 1.5）
   - 要素（`elementSteps`）：式を期待型 `&[T]` でコンパイルし（`&[T; N]` は変換される）、その2スロットをそのまま「次の要素のアドレス」と「残りの個数」として使う。必ず範囲の中を指すので、添字の範囲検査は出さない
+  - 文字（`charSteps`。`for c in s.chars()`）：`compileFor` が `ForEach (MethodCall s "chars" _)` を見分ける。「次の文字のアドレス」と「終わりのアドレス」を置き、両者が等しくなるまで `IDecodeChar` で1文字ずつ復号する。`&str` は必ず正しい UTF-8 なので、検査はしない（docs/step074.md 1.4）。for 以外の場所の `chars()` は `methodValueRecvType` がエラーにする
 - `return` と末尾式はどちらも fn 末尾ラベルへ合流する
 - `compileIf` は本体をコンパイルする関数を引数に取り、値を返す if（`compileBlock`）と値を使わない if（`compileUnitBlock`）で共用する
 - break/continue は `JmpDrop`、return と if/while/for の内部のジャンプは `Jmp` を出す。式の途中のブロックから抜けると操作スタックに値が残っているため、break/continue はそれを飛び先の深さまで捨てる（→ 6 アライメント）。return は値を積んだまま飛び、その下に残った値はエピローグの `leave` が捨てる
