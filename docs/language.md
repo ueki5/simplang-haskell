@@ -428,7 +428,16 @@ s.len()                    // 15（UTF-8 のバイト数）
   - 置けるのは、ローカル変数・仮引数・戻り値・static（→ 7）。配列・スライスの要素（`String cannot be used as an array element`）、構造体のフィールド（`String cannot be used as a struct field: name`）、const、extern の仮引数・戻り値には使えない。`&String` はどこにでも置ける
   - `String` の中身を指す値（`&s`・`&s[1..]`・`s.as_str()`・`s.as_bytes()`・`s.as_ptr()`）は、元の `String` がある間だけ使える。ローカルの `String` を指すものを返す・static に入れるとエラー（`cannot return reference to local variable: s`。main が `&str` を返す場合も）。一時値を指すものを変数に入れる・返すのもエラー（`let t = f().as_str();` は `cannot keep reference to a temporary value`）。`f().len()`・`g(f().as_str())` のように式の途中で使い切るのはよい。中間変数や関数を経由した場合は検出しない
   - `s.as_bytes()[0] = b'X';` は、文字列リテラルと違って実際に書き換わる（UTF-8 として正しいかは検査しない）
-  - 現在の実装では、追記で移した元の領域のほかは、確保した領域をプログラムの終了まで解放しない。確保できなければ `memory allocation failed` を出力して終了コード 1 で終わる
+  - **自動解放**：確保した領域は、使い終わると自動で解放する（解放の書き方は無い）
+    - ローカル変数・仮引数は、宣言したブロック・関数を抜けるとき（`return`・`break`・`continue` で抜けるときも）、宣言と逆の順に解放する
+    - 代入 `s = e` は、e を評価し終えてから、s の元の中身を解放する
+    - 一時値（`f().len()` の `f()` など）は、それを含む文の終わりで解放する。`if`・`while` の条件と、ブロックの末尾式の中のものは、それぞれの評価の終わり
+    - static の中身は、プログラムの終了まで解放しない。実行時エラーで終わるときも解放しない
+  - **解放した中身を指す値は使えない**。次の形はコンパイル時にエラーにする
+    - ブロックの値が、その中で宣言した `String` を指す：`let t = { let s = f(); s.as_str() };`（`cannot keep reference to local variable outside its block: s`）。外側の変数に入れる `{ let s = f(); t = &s; }` も同じ
+    - `for c in s.chars()`・`for b in s.as_bytes()` の本体での、s への代入（追記と同じ `cannot modify s while iterating over it`）
+    - 関数や中間変数を経由する形は検出しない。例えば、引数の一部を返す関数 `trim` があるとき、`let t = trim(f().as_str());` の t は、文の終わりで解放した一時値を指す。`let s = f(); let t = trim(&s);` のように、変数に入れてから使う。`let t = s.as_str(); s = f();` の後の t も使えない。`s == { s = f(); "a" }`・`g(&s, { s = f(); 1 })` のように、同じ式の中で、s の中身を指す値を作った後に s へ代入する形も同じ
+  - 確保できなければ `memory allocation failed` を出力して終了コード 1 で終わる
 - **バイト文字列** `b"..."` は、文字とは限らない任意のバイト列を表す。型は `&[u8; N]`（N はバイト数）で、`&str` とは相互に変換できない
   ```
   let sjis = b"\x82\xa0";          // &[u8; 2]

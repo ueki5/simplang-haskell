@@ -14,7 +14,7 @@ import Data.Text.Lazy qualified as TL
 import Driver (BuildOpts (BuildOpts), CodegenInput (CodegenInput), Mode (..), Module (Module), build, setUtf8Encoding)
 import Numeric (showHex)
 import Parser (Expr (..), ExternFn (..), FnDecl (..), ForIter (..), GlobalDecl (..), GlobalKind (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, findExecutable, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (normalise, takeDirectory, takeExtension, (</>))
@@ -6532,7 +6532,7 @@ main = (setUtf8Encoding >>) . hspec $ do
         asm src = (\(fs, t, is) -> codegen [] [] fs (Just (t, is))) <$> (tokenize src >>= parse >>= compileMain)
     it "String::from は書き込み先へ直接作る" $
       (fmap (\(_, _, is) -> is) (tokenize "fn main() { let s = String::from(\"ab\"); }" >>= parse >>= compileMain))
-        `shouldBe` Right [PushStr [97, 98], Push 2, LoadAddr (-24), Push 1, ICall bufClone 4 1, IPop, Push 0, Label ".Lfn_end0"]
+        `shouldBe` Right [PushStr [97, 98], Push 2, LoadAddr (-24), Push 1, ICall bufClone 4 1, IPop, Push 0, LoadAddr (-24), ICall ".Lbuf_drop" 1 1, IPop, Label ".Lfn_end0"]
     -- id の中の1回と合わせた数
     it "場所からのコピーは複製し、一時値は複製しない" $ do
       clones "let a = String::new();" `shouldBe` Right 2
@@ -6673,7 +6673,7 @@ main = (setUtf8Encoding >>) . hspec $ do
         labels src = fmap (\s -> [l | l <- lines s, l `elem` [".Lbuf_clone:", ".Lbuf_append:", ".Lstr_push:", ".Lalloc_error:"]]) (asm src)
     it "受け手のアドレス・引数を積んで、ランタイムの関数を呼ぶ" $ do
       mainInstrs "fn main() { let s = String::new(); s.push_str(\"ab\"); }"
-        `shouldBe` Right [PushStr [], Push 0, LoadAddr (-24), Push 1, ICall ".Lbuf_clone" 4 1, IPop, LoadAddr (-24), PushStr [97, 98], Push 2, Push 1, ICall ".Lbuf_append" 4 1, IPop, Push 0, Label ".Lfn_end0"]
+        `shouldBe` Right [PushStr [], Push 0, LoadAddr (-24), Push 1, ICall ".Lbuf_clone" 4 1, IPop, LoadAddr (-24), PushStr [97, 98], Push 2, Push 1, ICall ".Lbuf_append" 4 1, IPop, Push 0, LoadAddr (-24), ICall ".Lbuf_drop" 1 1, IPop, Label ".Lfn_end0"]
       fmap (take 4 . drop 6) (mainInstrs "fn main() { let s = String::new(); s.push('あ'); }")
         `shouldBe` Right [LoadAddr (-24), Push 0x3042, ICall ".Lstr_push" 2 1, IPop]
     it "連結は左辺だけを複製し、途中の結果は複製しない" $ do
@@ -6801,6 +6801,142 @@ main = (setUtf8Encoding >>) . hspec $ do
         build (BuildOpts [dir </> "main.sl"] (dir </> "out") Link (Just dir)) `shouldReturn` Right ()
         readProcess (dir </> "out") [] "" `shouldReturn` "mliblib12\n"
 
+  describe "String の自動解放（compile・codegen）" $ do
+    let fnInstrs src = (\(fs, _, is) -> [i | (_, _, i) <- fs] ++ [is]) <$> (tokenize src >>= parse >>= compileMain)
+        count name src = map (length . filter (\i -> case i of ICall n _ _ -> n == name; _ -> False)) <$> fnInstrs src
+        asm src = (\(fs, t, is) -> codegen [] [] fs (Just (t, is))) <$> (tokenize src >>= parse >>= compileMain)
+    it "変数はブロックの終わりで、宣言と逆の順に解放する" $
+      fmap (\fs -> [off | is <- fs, (LoadAddr off, ICall ".Lbuf_drop" _ _) <- zip is (drop 1 is)]) (fnInstrs "fn main() { let a = String::new(); { let b = String::new(); } let c = String::new(); }")
+        `shouldBe` Right [-48, -48, -24]
+    it "返す変数は複製せずに写し、容量を 0 にする" $ do
+      count ".Lbuf_clone" "fn f(s: String) -> String { s } fn g(s: String) -> String { let t = String::new(); if t.len() == 0 { return t; } s } fn main() {}" `shouldBe` Right [0, 1, 0]
+      count ".Lbuf_clone" "fn f(s: String, c: bool) -> String { if c { s } else { { s } } } fn main() {}" `shouldBe` Right [0, 0]
+      -- 外側の変数は後で使われるので複製する
+      count ".Lbuf_clone" "fn f(s: String) { let t = { s }; let u = if true { s } else { t }; } fn main() {}" `shouldBe` Right [3, 0]
+      count ".Lbuf_clone" "static N: String = String::new(); fn f() -> String { N } fn g(p: &String) -> String { *p } fn main() {}" `shouldBe` Right [1, 1, 0]
+    it "一時値は1回だけ解放し、関数へ渡した値は呼び出し側で解放しない" $ do
+      count ".Lbuf_drop" "fn g() -> String { String::new() } fn f(s: String) {} fn main() { f(g()); }" `shouldBe` Right [0, 1, 0]
+      count ".Lbuf_drop" "fn g() -> String { String::new() } fn main() { g().len(); g(); }" `shouldBe` Right [0, 2]
+    it "解放の関数は使うファイルにだけ出力し、確保しないファイルには確保の失敗の処理を出力しない" $ do
+      fmap (isInfixOf "Lbuf") (asm "fn f(s: &String) -> usize { s.len() } fn main() {}") `shouldBe` Right False
+      fmap (\s -> [l | l <- lines s, l `elem` [".Lbuf_clone:", ".Lbuf_drop:", ".Lalloc_error:"]]) (asm "fn f(s: String) {} fn main() {}") `shouldBe` Right [".Lbuf_drop:"]
+      fmap (length . filter (== ".Lbuf_drop:") . lines) (asm "static N: String = String::new(); fn main() -> String { N }") `shouldBe` Right 1
+
+  describe "String の自動解放（意味論エラー）" $ do
+    let decls = "static N: String = String::new(); fn mk() -> String { String::new() } fn g(s: &str) -> &str { s }\n"
+        check src = tokenize (decls ++ "fn main() { let s = mk(); let r: &str = \"\"; let p = &s; " ++ src ++ " }") >>= parse >>= compileMain
+        failsWith src err = (src, fmap (const ()) (check src)) `shouldBe` (src, Left err)
+        ok src = (src, fmap (const ()) (check src)) `shouldBe` (src, Right ())
+        outlives = "cannot keep reference to local variable outside its block: t"
+    it "ブロックの値が、その中の String を指す" $ do
+      "let u = { let t = mk(); t.as_str() };" `failsWith` outlives
+      "let u = { let t = mk(); &t };" `failsWith` outlives
+      "let u: &str = { let t = mk(); &t };" `failsWith` outlives
+      "let u = { let t = mk(); &t[1..] };" `failsWith` outlives
+      "let u = { let t = mk(); if true { t.as_bytes() } else { \"a\".as_bytes() } };" `failsWith` outlives
+      "let u = if true { let t = mk(); { t.as_ptr() } } else { r.as_ptr() };" `failsWith` outlives
+      "g({ let t = mk(); t.as_str() });" `failsWith` outlives
+      "({ let t = mk(); t.as_str() }).len();" `failsWith` outlives
+      "g({ mk().as_str() });" `failsWith` "cannot keep reference to a temporary value"
+    it "外側の変数に、内側の String を指す値を入れる" $ do
+      "{ let t = mk(); r = &t; }" `failsWith` outlives
+      "for i in 0..3 { let t = mk(); if i == 1 { r = t.as_str(); } }" `failsWith` outlives
+      "{ let t = mk(); p = &t; }" `failsWith` outlives
+      "let a = [r, r]; { let t = mk(); a[0] = &t[1..]; }" `failsWith` outlives
+    it "for でたどっている String への代入" $ do
+      "for c in s.chars() { s = mk(); }" `failsWith` "cannot modify s while iterating over it"
+      "for b in s.as_bytes() { if true { s = mk(); break; } }" `failsWith` "cannot modify s while iterating over it"
+      "for c in N.chars() { N = mk(); }" `failsWith` "cannot modify N while iterating over it"
+      "for c in s.chars() { *&s = mk(); }" `failsWith` "cannot modify s while iterating over it"
+      "for c in s.chars() { (&s).push(c); }" `failsWith` "cannot modify s while iterating over it"
+      "for c in p.chars() { *p = mk(); }" `failsWith` "cannot modify p while iterating over it"
+    it "近い形でも、解放した領域を指さないものは書ける" $ do
+      ok "let n = { let t = mk(); t.len() }; let b = { let t = mk(); t == \"a\" }; let u = { let t = mk(); t };"
+      ok "let u = { let t = mk(); s.as_str() }; let v = { let t = 1; &s }; let w = { let t = mk(); N.as_str() };"
+      ok "{ let t = mk(); r = &s; } { let t = mk(); let q: &str = \"\"; q = &t; } r = { let t = mk(); g(&s) };"
+      ok "let q = { let t = 1; &t }; let u = { let s = 1; &s }; g({ &s });"
+      ok "for c in s.chars() { let s = mk(); s = mk(); } for c in s.chars() { p = &s; r = &s; }"
+
+  describe "compile + codegen + gcc（String の自動解放の結合テスト）" $ do
+    let decls =
+          "static N: String = String::from(\"abc\");\nstatic LOG: i64 = 0;\n"
+            ++ "fn mk(s: &str) -> String { s.to_string() }\nfn id(s: String) -> String { s }\nfn len2(a: String, b: String) -> usize { a.len() + b.len() }\n"
+            ++ "fn view(s: &str) -> &str { &s[1..] }\nfn pick(a: String, n: i64, b: String) -> String { if n == 0 { a } else { b } }\n"
+            ++ "fn rep(n: i64) -> String { if n == 0 { return mk(\"z\"); } let s = rep(n - 1); s.push('a'); s }\n"
+            ++ "fn early(n: i64) -> String { let a = mk(\"first\"); if n == 0 { return a; } let b = a + \"!\"; if n == 1 { let c = b + \"?\"; return c; } while true { let d = mk(\"loop\"); if n == 2 { return b; } return d + mk(\"x\"); } a }\n"
+            ++ "fn inArg(n: i64) -> usize { len2(mk(\"ab\"), { if n == 1 { return 100; } mk(\"cde\") }) }\n"
+            ++ "fn inConcat(n: i64) -> String { let h = mk(\"h\"); h + mk(\"1\") + { if n == 1 { return h; } mk(\"2\") } + \"3\" }\n"
+            ++ "fn inPlace(n: i64) -> String { let s = mk(\"old\"); *({ if n == 1 { return s; } &s }) = mk(\"new\"); s }\n"
+            ++ "fn inRecv(n: i64) -> usize { view(mk(\"xyz\").as_str()).len() + { if n == 1 { return mk(\"q\").len(); } 1 } }\n"
+        -- 式ごとに fn にまとめ、1つのプログラムとして Valgrind で実行する。結果は、false になった式の番号（無ければ 0）
+        clean bodies =
+          runValgrind
+            ( decls
+                ++ concat [fnSrc i b | (i, b) <- zip [1 :: Int ..] bodies]
+                ++ "fn main() -> i64 {\n"
+                ++ concat ["if !t" ++ show i ++ "() { return " ++ show i ++ "; }\n" | i <- [1 .. length bodies]]
+                ++ "0\n}"
+            )
+            `shouldReturn` (ExitSuccess, "0\n")
+        fnSrc i b = "fn t" ++ show i ++ "() -> bool {\n" ++ b ++ "\n}\n"
+    it "Valgrind の補助関数は、解放漏れ・解放した領域の参照・二重の解放を検出する" $ do
+      let ffi = "extern \"C\" { fn malloc(n: usize) -> &u8; fn free(p: &u8); }\n"
+          code src = fst <$> runValgrind (ffi ++ src)
+      code "fn main() { let p = malloc(8usize); free(p); }" `shouldReturn` ExitSuccess
+      code "fn main() { malloc(8usize); }" `shouldReturn` ExitFailure 99
+      code "fn main() { let p = malloc(8usize); *p = 1; free(p); *p = 2; }" `shouldReturn` ExitFailure 99
+      code "fn main() { let p = malloc(8usize); free(p); free(p); }" `shouldReturn` ExitFailure 99
+    it "サンプル" $ do
+      let sample n = readFile ("sample/samp0" ++ n ++ "-0.sl") >>= runValgrind
+      sample "78" `shouldReturn` (ExitSuccess, "0以上\n")
+      sample "79" `shouldReturn` (ExitSuccess, "「りんご・みかん」！\n")
+      sample "80" `shouldReturn` (ExitSuccess, "15000\n")
+    it "変数・仮引数・一時値・代入" $
+      clean
+        [ "let a = mk(\"ab\"); let b = a; b.push('c'); let c = id(a); let d = id(id(c)); id(d); mk(\"捨てる\"); a; a == \"ab\" && b == \"abc\" && d == \"ab\"",
+          "let a = mk(\"ab\"); a = a; a = a + \"x\"; a = id(a) + a; a = mk(\"q\") + a; a == \"qabxabx\"",
+          "let a = mk(\"ab\"); let p = &a; *p = mk(\"cd\"); *p = *p; *p = *p + a; p.push_str(&a); a == \"cdcdcdcd\"",
+          "N = N; let a = N; N = mk(\"n\") + N; N.push('!'); let b = N; N = mk(\"abc\"); a == \"abc\" && b == \"nabc!\" && N == \"abc\"",
+          "let a = mk(\"ab\"); let n = mk(\"abc\").len() + view(mk(\"xyz\").as_str()).len() + (a + \"c\" + a).len(); let e = String::new(); let f = e; n == 10 && mk(\"a\") + mk(\"b\") == mk(\"ab\") && f == e",
+          "let b = mk(\"1\").as_str() == \"1\" && mk(\"2\").len() == 2 && mk(\"3\").len() == 1; let c = mk(\"4\").len() == 1 || mk(\"5\").len() == 1; !b && c",
+          "len2(mk(\"ab\"), N) == 5 && pick(N, 0, mk(\"b\")) == \"abc\" && pick(N, 1, mk(\"b\")) == \"b\" && id(pick(mk(\"a\"), 1, N)) == \"abc\"",
+          "let x = [mk(\"ab\").len(), 7]; x[mk(\"c\").len()] = x[0] + mk(\"def\").len(); x[1] == 5"
+        ]
+    it "ブロック・if の値とシャドーイング" $
+      clean
+        [ "let a = { let t = mk(\"ab\"); let u = mk(\"u\"); t }; let b = { a }; let c = if b == a { let t = b + \"1\"; t } else { a }; let d = if false { b } else { { c } }; a == \"ab\" && b == \"ab\" && d == \"ab1\" && c == d",
+          "let a = mk(\"ab\"); { let a = a + \"c\"; a.push('d'); let a2 = a; } if a.len() == 2 { let a = mk(\"z\"); a.push('y'); } a == \"ab\"",
+          "let a = { let t = mk(\"ab\"); if t.len() == 2 { t } else { mk(\"no\") } }; let b = { let t = mk(\"ab\"); t + t }; let c = id({ let t = mk(\"c\"); t }); a == \"ab\" && b == \"abab\" && c == \"c\"",
+          "let n = { let t = mk(\"ab\"); t.len() } + { let t = mk(\"c\"); t.len() }; let s = mk(\"s\"); s = { let t = s + \"t\"; t }; s = { s }; n == 3 && s == \"st\""
+        ]
+    it "ループと break・continue" $
+      clean
+        [ "let n = 0usize; for i in 0..10 { let s = mk(\"ab\"); if i == 2 { continue; } let t = s + \"c\"; if i == 5 { break; } n = n + (t + s).len(); } n == 20",
+          "let n = 0usize; while mk(\"abc\").len() > n { let s = mk(\"x\"); n = n + s.len(); } n == 3",
+          "let n = 0usize; for c in mk(\"abcd\").chars() { let s = mk(\"x\"); if c == 'c' { break; } n = n + 1; } for b in (mk(\"p\") + \"q\").as_bytes() { n = n + 10; } n == 22",
+          "let n = 0usize; for i in 0..3 { let a = mk(\"a\"); for j in 0..3 { let b = a + \"b\"; if j == 1 { let c = b; continue; } if i == 1 { break; } n = n + b.len(); } } n == 8",
+          "let n = 0usize; for i in 0..4 { let s = mk(\"s\") + { if i == 1 { continue; } mk(\"t\") } + { if i == 3 { break; } \"u\" }; n = n + s.len(); } n == 6",
+          "let n = 0usize; for i in 0..4 { n = n + len2(mk(\"ab\"), { let w = mk(\"w\"); if i == 1 { continue; } if i == 3 { break; } w }); } n == 6",
+          "let n = 0usize; for c in mk(\"ab\").chars() { for d in mk(\"cde\").chars() { if d == 'd' { continue; } if c == 'b' { break; } n = n + mk(\"x\").len(); } } n == 2"
+        ]
+    it "return と、式の途中で抜ける形" $
+      clean
+        [ "early(0) == \"first\" && early(1) == \"first!?\" && early(2) == \"first!\" && early(3) == \"loopx\"",
+          "inArg(0) == 5 && inArg(1) == 100 && inConcat(0) == \"h123\" && inConcat(1) == \"h\"",
+          "inPlace(0) == \"new\" && inPlace(1) == \"old\" && inRecv(0) == 3 && inRecv(1) == 1",
+          "rep(50).len() == 51",
+          "for c in mk(\"abc\").chars() { let s = mk(\"x\"); if c == 'b' { return s == \"x\"; } } false"
+        ]
+    it "main が返す String・別のソース" $ do
+      runValgrind "fn main() -> String { let a = \"あ\".to_string(); let b = a; for i in 0..3 { if i == 1 { return a + \"い\"; } } b }" `shouldReturn` (ExitSuccess, "あい\n")
+      runValgrind "fn main() -> String { let a = \"あ\".to_string(); let b = a + \"b\"; a }" `shouldReturn` (ExitSuccess, "あ\n")
+      runValgrind "static N: String = String::from(\"n\"); fn main() -> String { N }" `shouldReturn` (ExitSuccess, "n\n")
+    it "長く繰り返しても、使うメモリが増えない" $
+      buildAndRun
+        (\binPath -> (\(code, out, _) -> (code, out)) <$> readProcessWithExitCode "sh" ["-c", "ulimit -v 65536; exec \"$0\"", binPath] "")
+        ("static N: String = String::from(\"" ++ replicate 60000 'a' ++ "\");\nfn f(s: String) -> String { s + \"b\" }\nfn main() -> usize { let n = 0usize; for i in 0..3000 { let s = N; s = f(s); n = n + (s + \"c\").len(); } n }")
+        `shouldReturn` (ExitSuccess, "180006000\n")
+
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"
@@ -6881,6 +7017,24 @@ buildAndRun runBinary src =
 
 compileSourceAndRun :: String -> IO String
 compileSourceAndRun = buildAndRun (\binPath -> takeWhile (/= '\n') <$> readProcess binPath [] "")
+
+-- Valgrind で実行し、終了コードと標準出力を返す。メモリの使い方の誤り・解放漏れがあれば終了コードは 99 になる
+-- （static が持つ領域は、終了時にも指されているので漏れに数えない）。Valgrind が無ければ保留にする。
+-- ただし CI では失敗にし、検査されないまま成功するのを防ぐ（docs/step080.md 1.7）
+runValgrind :: String -> IO (ExitCode, String)
+runValgrind src = do
+  valgrind <- findExecutable "valgrind"
+  ci <- lookupEnv "CI"
+  case (valgrind, ci) of
+    (Just path, _) -> buildAndRun (\binPath -> readProcessWithExitCode path (opts ++ [binPath]) "" >>= checkStarted) src
+    (Nothing, Just _) -> expectationFailure "valgrind not found" >> pure (ExitFailure 1, "")
+    (Nothing, Nothing) -> pendingWith "valgrind not found (use the devShell)" >> pure (ExitFailure 1, "")
+  where
+    opts = ["-q", "--leak-check=full", "--errors-for-leak-kinds=definite,indirect,possible", "--error-exitcode=99"]
+    -- glibc のシンボル情報（Ubuntu では libc6-dbg）が無いなど、Valgrind 自体が起動できないときは、その説明を表示する
+    checkStarted (code, out, err) = do
+      when ("valgrind: " `isInfixOf` err) $ expectationFailure err
+      pure (code, out)
 
 -- 非ゼロ終了するプログラム用: readProcess は非ゼロ終了時に例外を投げるため使えない。
 compileSourceAndRunExit :: String -> IO (ExitCode, String)

@@ -76,7 +76,7 @@ type StructNames  = Map String String       -- ソースに書かれた構造体
 data StructScope  = StructScope { scNames :: StructNames, scPrivate :: [String] }  -- あるソースから見える構造体と、その中の自分の非公開の構造体
 data Decls   = Decls { dclSigs :: FnSigs, dclStructs :: Structs, dclStructNames :: StructNames }  -- 型推論・コンパイルで参照する宣言の表
 data Imports = Imports { impSigs :: FnSigs, impGlobals :: Globals, impStructNames :: StructNames, impStructFields :: StructFields }  -- ほかのソースから取り込む定義
-data Ctx     = Ctx { ctxDecls :: Decls, ctxEnv :: Env, ctxCursor :: Int, ctxLoop :: LoopCtx, ctxReturn :: ReturnCtx, ctxIterating :: [Loc] }  -- 文・式のコンパイルの文脈（ctxIterating は、外側の for がたどっている変数の場所）
+data Ctx     = Ctx { ctxDecls :: Decls, ctxEnv :: Env, ctxCursor :: Int, ctxLoop :: LoopCtx, ctxReturn :: ReturnCtx, ctxIterating :: [Loc] }  -- 文・式のコンパイルの文脈（ctxIterating は、外側の for がたどっている変数の場所。LoopCtx は continue・break のラベルと、本体の外側のスコープの数・一時値の数。ReturnCtx は fn 名・戻り値の型・末尾ラベル・メモリ上で扱う戻り値の書き込み先）
 data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fsExtern :: Bool }  -- 仮引数の型, 戻り値型, 呼び出すシンボル名, extern "C" の宣言か
 type FnSigs  = Map String FnSig             -- fn 名 → シグネチャ
 type Globals = Map String (Loc, Type)       -- const/static 名 → (LConst 値 / LStatic 名, 型)
@@ -153,7 +153,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 
 ### 5.4 制御構文とラベル
 
-- `CompileM = StateT Int (Either String)` の状態がラベル番号のカウンタで、`freshLabel` が `.Lif_end3` のような一意なラベルを払い出す。`Env`/`cursor` と違って巻き戻してはいけない値なので、引数ではなく State で持ち回る
+- `CompileM = StateT CompileState (Either String)` の状態は、ラベル番号のカウンタと、`String` の一時値の割り当て（→ 5.7）。`freshLabel` が `.Lif_end3` のような一意なラベルを払い出す。`Env`/`cursor` と違って巻き戻してはいけない値なので、引数ではなく State で持ち回る
 - `LoopCtx`（直近のループの continue/break ラベル）と `ReturnCtx`（fn 名・戻り値型・fn 末尾ラベル）は普通の引数として渡す。`while`・`for` に入るときだけ `LoopCtx` を差し替える
 - `compileFor` は、毎回の先頭で「続きがあるかを調べる → 次の値をループ変数へ写す → 次へ進める」を済ませてから本体を実行するので、`continue` は while と同じく先頭のラベルへ飛べばよく、本体でループ変数を書き換えても回数は変わらない。取り出すものによって違う部分は `ForSteps` にまとめる
   - 範囲（`rangeSteps`）：カウンタ（次に渡す値）・上限・ループ変数を別々のスロットに置く。`..=` は、型の最大値で終わると加算が一周して大小比較では終わりを判定できないため、続きがあるかの bool のスロットを加えて判定する（理由は `docs/step060.md` の 1.5）
@@ -175,7 +175,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - `checkNoLocalRef`：fn の return 式・末尾式が直接 `&ローカル変数` / `&ローカル配列[i]` ならエラー（`&ローカル配列[i][j]` は `aggregateRoot` で添字・フィールドの基底を配列・構造体である限りたどる。部分スライス `&ローカル配列[1..]` も、続けて書いた `&a[1..][..1]`・`&a[1..][0]` を含めて基底の配列までたどる。`&static` は可。ブロックは末尾式をたどり、ブロック内の変数も `blockEnv` でローカルとして見る）。main は対象外
 - `checkNoLocalStore`：static への代入（`SAssign`、左辺の添字・フィールドの基底をたどって static に行き着く `SAssignPlace`）で、右辺が直接ローカルを指すならエラー。main も対象
 - どちらも、式が直接ローカルを指すかの判定は `isLocalRef` で共用する。中間変数を経由する形は検出しない
-- `refTarget` は、式の値が直接指すもの（ローカル変数か、一時値の `String`）を返す。`isLocalRef` はこれを使い、`s.as_str()`・`s.as_bytes()`・`s.as_ptr()` とその部分もたどる。一時値の `String` を指す値を変数に入れる・返す形は `checkNoTempRef` がエラーにする。`&str` を返す main も、`String` を指す場合だけ `checkNoLocalRef` の対象にする
+- `refTarget` は、式の値が直接指すもの（ローカル変数か、一時値の `String`）を返す。`isLocalRef` はこれを使い、`s.as_str()`・`s.as_bytes()`・`s.as_ptr()` とその部分もたどる。ブロックの値・外側の変数への代入が、先に解放される内側の `String` を指す形は、`scopeDepth`（宣言したスコープの深さ）を比べてエラーにする（`checkNoBlockRef`・`checkNoLocalStore`）。一時値の `String` を指す値を変数に入れる・返す形は `checkNoTempRef` がエラーにする。`&str` を返す main も、`String` を指す場合だけ `checkNoLocalRef` の対象にする
 
 ### 5.6 配列
 
@@ -226,7 +226,14 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - `compileFor` は、たどっている文字列の元の変数（`viewedVar`）の場所を `ctxIterating` に加え、`compileAppend` がその変数への追記をエラーにする
   - ランタイムの関数は、使うファイルにだけ出力する（`codegen` の `bufRuntime`）。確保の失敗の処理（`allocError`）は共用する
   - 容量 0 は、ヒープに領域を持たないことを表す。空文字列と static の初期値（`evalStatic`。リテラルを直接指す）が当たる
-  - main の戻り値は、一時領域に作ってから `&str` の2スロットを積み、`&str` と同じエピローグで表示する
+  - main の戻り値は、フレームの中の専用の領域に作ってアドレスを積み、エピローグが表示してから解放する
+  - **自動解放**（docs/step080.md）は、ランタイムの関数 `.Lbuf_drop`（`bufDropSym`）が行う。容量 0 なら何もせず、解放したら容量を 0 にする。容量が「解放するものが無い」目印を兼ねるので、フラグの変数は無い
+    - 変数：ブロック・関数の終わりで `dropScope` が、`Env` の一番内側のスコープの `String` の変数を解放する。`return`・`break`・`continue` は `dropOnExit` が、抜ける範囲のスコープと一時値を解放してから飛ぶ
+    - 一時値：`allocTemp` が番号で割り当てる専用の領域に作る。文・条件・末尾式を `openTemps`・`withTemps` で囲み、始めに容量を 0 にし、終わりに解放する。領域はフレームの最後に置くので、コンパイル中は仮のオフセット（`tempOffset`）を使い、`compileFnDecl` の最後に `placeTemps` が実際の位置へ置き換える。割り当ての順と実行の順が同じであることに頼るので、式は評価する順にコンパイルする
+    - 実引数の `String` は、呼ばれた関数が仮引数として解放する
+    - 代入（`compileStrAssign`）は、右辺を一時領域に作り終えてから、代入先を解放して写す
+    - 返した直後に無くなる変数（`compileAggregateMoving` の `movable`）は、複製せずに写して容量を 0 にする（`moveStr`）
+    - 後に評価する式が `return` などで抜けうる（`mayExit`）ときだけ、作りかけの実引数・連結・代入の右辺も一時値の領域に作り、抜けるときに解放できるようにする
   - 配列・スライスの要素は `checkNoStringElems`（型注釈）と `inferTyOf`（リテラル）、フィールドは `resolveStructFields` でエラーにする
 - `&str` だけが持つメソッドは `strMethodArity` に引数の個数とともに並べる。`s.as_bytes()` は、`&str` と `&[u8]` の表現が同じなので、受け手の2スロットをそのまま `&[u8]` の値とする。`s.is_char_boundary(i)` は受け手・引数を積んで `IStrBoundary` を続ける（位置が長さ以上なら、バイトを読まずに長さと等しいかどうかを結果とする）
 
@@ -354,7 +361,7 @@ GitHub Actions（`.github/workflows/ci.yml`）が、`main` への push・PR・�
 ## 11. 開発環境と整形
 
 GHC・cabal・HLS は ghcup で管理する（GHC の版は `cabal.project` の `with-compiler`）。
-コードの整形は ormolu で行い、その版は `flake.nix` の devShell（`ormolu` だけを含む）と `flake.lock` で固定する。
+コードの整形は ormolu で行い、その版は `flake.nix` の devShell（`ormolu` と、テストで使う `valgrind`）と `flake.lock` で固定する。`valgrind` の実行には、OS 側に glibc のシンボル情報（Ubuntu では `libc6-dbg`）も要る。
 
 Haskell の言語の版は GHC2024 で、`.cabal` の共通の stanza（`common-options`）に1か所だけ書く。GHC2024 は GHC 9.10 以降が必要なため、`base` の下限は 4.20 とする。
 
