@@ -78,11 +78,11 @@ data Ctx     = Ctx { ctxDecls :: Decls, ctxEnv :: Env, ctxCursor :: Int, ctxLoop
 data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fsExtern :: Bool }  -- 仮引数の型, 戻り値型, 呼び出すシンボル名, extern "C" の宣言か
 type FnSigs  = Map String FnSig             -- fn 名 → シグネチャ
 type Globals = Map String (Loc, Type)       -- const/static 名 → (LConst 値 / LStatic 名, 型)
-data StaticInit = SInt Int | SAddr String Int | SStr [Int]   -- static の初期値の要素：整数 / アドレスの定数（シンボル名, バイトオフセット） / 文字列リテラルの先頭アドレス（UTF-8 のバイト列）
+data StaticInit = SInt Int | SAddr String Int | SStr [Int]   -- static の初期値の要素：整数 / アドレスの定数（シンボル名, バイトオフセット） / 文字列リテラル（UTF-8 のバイト列）・バイト文字列リテラルの先頭アドレス
 data StaticItem = SVal Width StaticInit | SPad Int   -- 静的領域に並べるもの：格納幅を持つ値 / 構造体のパディング（バイト数）
 type StaticData = (String, Int, [StaticItem])    -- static の初期値（シンボル名, アラインメント, 値とパディングの列）
 data CompiledModule = CompiledModule { cmStatics :: [StaticData], cmFns :: [(String, Type, [Instr])], cmMain :: Maybe (Type, [Instr]) }  -- fn は (名前, 戻り値の型, 命令列)
-data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | PushStr [Int] | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ。PushStr は文字列リテラルのバイト列の先頭アドレスを積む）
+data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | PushStr [Int] | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ。PushStr は文字列リテラル・バイト文字列リテラルのバイト列の先頭アドレスを積む）
 ```
 
 ## 4. パーサ
@@ -103,6 +103,7 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - 整数リテラル（`integerLiteral`）は、数字に続く英数字と `_` をひとまとまりとして読み、基数の接頭辞・数字・型サフィックスに分ける。サフィックスが無ければ `TInt`、あれば1トークン `TIntSuffixed` にする。基数と `_` は字句解析で消え、値だけが残る。残りがサフィックスでなければ（`10i64x`・`10abc`）エラーにする
 - バイトリテラル `b'a'` も字句解析で `TIntSuffixed 97 u8` にする（`byteLiteral`）。エスケープの解釈は `escapeSequence`
 - 文字列リテラル（`stringLiteral`）はエスケープを処理し、Unicode の文字列の `TString` にする。`escapeSequence` を共用し、`\x` は `\x7F` までに限る。`\u{…}` は `unicodeEscape` が読む。改行はそのまま入れ、行末の `\` は続く空白とともに読み飛ばす（CRLF は `decodeSource` が LF にそろえてある）。式の位置では `StrLit`、import と extern の ABI ではパスと ABI の文字列として使う
+- バイト文字列リテラル `b"..."`（`byteStringLiteral`）はバイト列の `TByteString [Int]` にする。閉じる `"`・改行・行の継続・CR の扱いは `quotedLiteral` にまとめ、`stringLiteral` と共用する（違いは文字とエスケープの読み方だけ）。`parsePrimary` が `ByteStrLit` にし、空ならエラーにする
 - トップレベル（`parseItems`）は `fn` / `const` / `static` / `extern` / `struct` を混在して読み、`progGlobals`・`progFns`・`progExterns`・`progStructs` に振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる
 - `extern` ブロック（`parseExternBlock`）は ABI の文字列が `"C"` であることを検査し、`'pub'? 'fn' シグネチャ ';'` を `}` まで読む。シグネチャ（名前・仮引数・戻り値型）は fn 定義と共通の `parseFnSignature` で読む。`pub extern` はエラー
 
@@ -208,6 +209,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - スライスどうしの比較（要素に持つ配列を含む。`arrayLeafType` で判定する）は `compileCompare` でエラー、main の戻り値のスライスは `buildFnSigs` でエラーにする
 - let の初期化（`compileLetInit`）で、配列の要素型が2スロットの型（型注釈の無い `let a = [s, t];` で推論されたもの）ならエラーにする（配列の要素は1スロットが前提）
 - `&str`（`TStr`）は2スロットの値としてスライスと同じ仕組みを使う。文字列リテラル `StrLit` は、`utf8Bytes` で UTF-8 のバイト列にして `PushStr バイト列; Push バイト長` にする。添字アクセス（`arrayBase`）・比較はエラー
+- バイト文字列リテラル `ByteStrLit` の型は `&[u8; N]`（`byteStrType`）で、`PushStr バイト列` の1スロットにする。`&[u8]` への変換や添字は、配列へのポインタの仕組みのまま
 - `e.as_ptr()` の戻り値の型は `&u8`（`methodResultType`）。変数なら先頭のスロットを `Load`、それ以外は評価して長さを `IPop` で捨てる
 - `&str` だけが持つメソッドは `strMethodArity` に引数の個数とともに並べる。`s.as_bytes()` は、`&str` と `&[u8]` の表現が同じなので、受け手の2スロットをそのまま `&[u8]` の値とする。`s.is_char_boundary(i)` は受け手・引数を積んで `IStrBoundary` を続ける（位置が長さ以上なら、バイトを読まずに長さと等しいかどうかを結果とする）
 
@@ -233,7 +235,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 評価は、評価済みの const だけを含む Env で `compileExprTyped` にかけて命令列にし、VM（`run`、→ 8）で実行する。型検査・ラップアラウンドは通常の式と同じになる。結果は型の正規形（i32 は符号拡張、u8・u32 はゼロ拡張）に揃える
 - static の配列は要素ごとに評価する（`[e; N]` は e を1回評価して N 個並べる。配列の配列は末端の値の並びへ平らにする）。構造体はフィールドごとに評価する。リテラルの検査（`structLitPlaces`）は fn の中の `compileStructLit` と共用する
 - `evalStatic` は末端の値を（先頭からのオフセット, 格納サイズ, 値）の並びとして求め、オフセットの順に並べて、隙間と末尾をパディング（`SPad`）で埋める。codegen は構造体の配置を知らなくてよい
-- スライス・`&str` は、先頭アドレスと長さの2つの `SVal W64` にする。`&str` の先頭アドレスは `SStr バイト列` で、codegen が `PushStr` と同じ文字列リテラルの表からラベルを引く（同じ内容の文字列は fn の中のものとも共有する）。スライスは `evalSliceConst` が static の配列のアドレスの定数として評価し、長さは型から得る
+- スライス・`&str` は、先頭アドレスと長さの2つの `SVal W64` にする。`&str` の先頭アドレスは `SStr バイト列` で、codegen が `PushStr` と同じ文字列リテラルの表からラベルを引く（同じ内容の文字列は fn の中のものとも共有する）。スライスは `evalSliceConst` が static の配列のアドレスの定数として評価し、長さは型から得る。バイト文字列リテラルの先頭アドレスは、ポインタ・スライスのどちらの static でも `SStr バイト列` にする（`evalStaticAddr`）
 - スライス・`&str` の static の読み書きは、`LoadGlobalAddr S` と `LoadIndSlots`・`StoreIndSlots`（`LoadGlobal`・`StoreGlobal` は1スロットの値だけ）
 - ポインタ型の要素は `evalAddrConst` がアドレスの定数として評価する（場所の評価は `evalStaticPlace` で、スライスと共用する）。受け付けるのは同じソースの static の `&X`（`SAddr X 0`）と `&T[i]`・`&T[i][j]`・`&S.x`（`SAddr T (i × 要素のバイト数)`。添字・フィールドの段ごとにオフセットを足す。i は `evalConstExpr` で usize として評価し、範囲を検査する）。アドレスはロード時まで決まらないので VM は使わない
 - const の型はスカラーだけなので長さを含まない（`traverse (const Nothing)` で変換できなければ `invalid type for constant`）。static の型と `[e; N]` の長さは、const を評価した後に同じソースの const（と、長さに書けば「定数でない」とするための static）だけの Env で解決する
@@ -269,7 +271,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - **シンボル**：pub の fn・static と main だけを `.globl` で公開する（`codegen` が `cmPublic` を受け取る）。非公開の fn・static はファイルローカルなシンボルになり、ほかのオブジェクトと同名でも衝突しない。`call` の対象や参照した static が未定義なら外部参照になる。`.L` ラベル（rodata の `.Lfmt64` 等を含む）はファイルローカルで、ユーザーのシンボルと衝突しない
 - **static**：`.data` セクションに（pub なら `.globl` と）`.balign`・`.quad`（64bit）／`.long`（32bit）／`.byte`（8bit）で初期値を（同じ幅の値が続く間は1行にまとめて）、`.zero` でパディングを置き（`dataSection`。アドレスの定数は `.quad X` / `.quad T+16` と書き、PIE でもロード時の再配置で解決される）、RIP 相対（`name(%rip)`）で読み書きする。32bit の読み出しは `movslq` で、u32 は `loadFixup` でゼロ拡張し直す。8bit は `movzbq` で読み、`movb` で書く
 - **共通部**：エラー処理（`.Ldiv_zero_error`、`.Lindex_error`、`.Lslice_error`、`.Lstr_boundary_error`：メッセージを `puts` して `exit(1)`。`runtimeErrors`）と rodata（`rodataSection`）はファイルごとに1回出力する。末尾にスタックを実行不可にする `.note.GNU-stack` を置く
-- **文字列リテラル**：`codegen` がファイル内の `PushStr` のバイト列を出現順に集め（同じ内容は1つにまとめる）、`.LstrLit0`・`.LstrLit1`… のラベルを振って `.rodata` に `.byte …, 0`（末尾に NUL）で置く（`strLitSection`。`.s` は常に ASCII になる）。`genBody` はバイト列からラベルを引く関数を受け取り、`PushStr` を `leaq .LstrLitN(%rip), %rax` にする
+- **文字列リテラル・バイト文字列リテラル**：`codegen` がファイル内の `PushStr` のバイト列を出現順に集め（同じ内容は1つにまとめる）、`.LstrLit0`・`.LstrLit1`… のラベルを振って `.rodata` に `.byte …, 0`（末尾に NUL）で置く（`strLitSection`。`.s` は常に ASCII になる）。`genBody` はバイト列からラベルを引く関数を受け取り、`PushStr` を `leaq .LstrLitN(%rip), %rax` にする
 - **main の &str**：`printf("%.*s\n", 長さ, 先頭ポインタ)` で表示する（`.LfmtStr`）
 
 ## 7. ドライバ

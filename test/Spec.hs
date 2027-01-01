@@ -5234,6 +5234,90 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "式の途中・関数の引数の途中でも使える" $
       runMain "1 + 2 * (if \"あ\".is_char_boundary({ let k = 3usize; k }) { sum(\"ab\".as_bytes()) } else { 0 })" `shouldReturn` "391"
 
+  describe "バイト文字列（tokenize・parse）" $ do
+    let mainBody src = progFns <$> (tokenize ("fn main() { " ++ src ++ " }") >>= parse)
+    it "エスケープを処理したバイト列になる" $ do
+      tokenize "b\"aZ 0\"" `shouldBe` Right [TByteString [97, 90, 32, 48]]
+      tokenize "b\"\\n\\r\\t\\\\\\'\\\"\\0\\x00\\x7f\\x80\\xFF\"" `shouldBe` Right [TByteString [10, 13, 9, 92, 39, 34, 0, 0, 127, 128, 255]]
+    it "改行はそのまま入り、行末の\\は続く空白を読み飛ばす" $
+      tokenize "b\"a\n b\\\n   c\" 1" `shouldBe` Right [TByteString [97, 10, 32, 98, 99], TInt 1]
+    it "識別子の末尾のbはバイト文字列の始まりにならない" $
+      tokenize "ab\"c\" b" `shouldBe` Right [TIdent "ab", TString "c", TIdent "b"]
+    it "ASCII以外の文字・\\uはエラー" $ do
+      tokenize "b\"aあ\"" `shouldBe` Left "non-ASCII character in byte string literal"
+      tokenize "b\"\\u{41}\"" `shouldBe` Left "unknown escape sequence: \\u"
+      tokenize "b\"\\x4\"" `shouldBe` Left "invalid \\x escape"
+    it "閉じていないもの・LFを伴わないCRはエラー" $ do
+      map tokenize ["b\"a", "b\"a\n", "b\"a\\", "b\"a\\\n "] `shouldBe` replicate 4 (Left "unterminated byte string literal")
+      tokenize "b\"a\rb\"" `shouldBe` Left "bare CR not allowed in byte string literal"
+    it "式の位置に書ける" $
+      mainBody "let a = b\"a\\xff\"; b\"b\"[0];"
+        `shouldBe` Right [FnDecl Private "main" [] TUnit ([SLetInferred "a" (ByteStrLit [97, 255]), SExpr (Index (ByteStrLit [98]) (Lit 0))], UnitLit)]
+    it "空のバイト文字列はエラー" $
+      mainBody "b\"\";" `shouldBe` Left "empty byte string literal is not supported"
+    it "importのパス・externのABIには書けない" $ do
+      (tokenize "import b\"a.sl\";" >>= parse) `shouldSatisfy` isLeft
+      (tokenize "extern b\"C\" { fn f(); }" >>= parse) `shouldSatisfy` isLeft
+
+  describe "バイト文字列（compile）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        instrsOf body = (\(_, _, is) -> is) <$> compileSource ("fn main() { " ++ body ++ " }")
+        end = [Push 0, Label ".Lfn_end0"]
+        statics src = cmStatics <$> (tokenize src >>= parse >>= compile testModule noImports)
+    it "先頭アドレスの1スロットになる" $
+      instrsOf "b\"a\\xff\";" `shouldBe` Right ([PushStr [97, 255], IPop] ++ end)
+    it "&[u8]が要る箇所では長さを続ける" $
+      instrsOf "let s: &[u8] = b\"ab\";" `shouldBe` Right ([PushStr [97, 98], Push 2, Store W64 (-8), Store W64 (-16)] ++ end)
+    it "staticの初期値はアドレスの定数になる" $ do
+      (map (\(_, _, items) -> items) <$> statics "static P: &[u8; 2] = b\"ab\";") `shouldBe` Right [[SVal W64 (SStr [97, 98])]]
+      (map (\(_, _, items) -> items) <$> statics "static S: &[u8] = b\"ab\";") `shouldBe` Right [[SVal W64 (SStr [97, 98]), SVal W64 (SInt 2)]]
+
+  describe "バイト文字列（意味論エラー）" $ do
+    let result src = () <$ (tokenize src >>= parse >>= compileMain)
+        inMain body = result ("fn f(b: &[u8; 2]) {}\nfn main() { " ++ body ++ " }")
+    it "型が合わなければエラー" $ do
+      inMain "let s: &str = b\"abc\";" `shouldBe` Left "type mismatch: expected &str, found &[u8; 3]"
+      inMain "let n: i64 = b\"abc\";" `shouldBe` Left "type mismatch: expected i64, found &[u8; 3]"
+      inMain "let s: &[i32] = b\"abc\";" `shouldBe` Left "type mismatch: expected &[i32], found &[u8; 3]"
+    it "長さが違えばエラー" $ do
+      inMain "f(b\"abc\");" `shouldBe` Left "type mismatch: expected &[u8; 2], found &[u8; 3]"
+      inMain "let a = [b\"a\", b\"bc\"];" `shouldBe` Left "type mismatch: &[u8; 1] and &[u8; 2]"
+    it "リテラルの添字の範囲外はコンパイルエラー" $
+      inMain "b\"ab\"[2];" `shouldBe` Left "index out of bounds: the length is 2 but the index is 2"
+    it "staticの初期値の型が合わなければエラー" $ do
+      result "static P: &[u8; 2] = b\"abc\";\nfn main() {}" `shouldBe` Left "type mismatch: expected &[u8; 2], found &[u8; 3]"
+      result "static S: &[i64] = b\"abc\";\nfn main() {}" `shouldBe` Left "type mismatch: expected &[i64], found &[u8; 3]"
+      result "static T: &str = b\"abc\";\nfn main() {}" `shouldSatisfy` isLeft
+
+  describe "compile + codegen + gcc（バイト文字列の結合テスト）" $ do
+    let decls =
+          "static P: &[u8; 3] = b\"\\x00\\xffz\";\nstatic S: &[u8] = b\"ab\\xfe\";\nstatic T: [&[u8]; 2] = [b\"a\", b\"bcd\"];\n"
+            ++ "struct H { n: i32, p: &[u8; 2], s: &[u8] }\nstatic R: H = H { n: 1, p: b\"pq\", s: b\"xyz\" };\n"
+            ++ "fn sum(b: &[u8]) -> i64 { let n = 0; for x in b { n = n + *x as i64; } n }\n"
+            ++ "fn ptr() -> &[u8; 2] { b\"\\x01\\x02\" }\nfn slice() -> &[u8] { b\"\\x03\\x04\\x05\" }\n"
+        program body = decls ++ "fn main() -> i64 {\n" ++ body ++ "\n}"
+        runMain body = compileSourceAndRun (program body)
+    it "sample/samp072-0.sl" $
+      (readFile "sample/samp072-0.sl" >>= compileSourceAndRun) `shouldReturn` "png"
+    it "添字・長さ・部分スライス・for" $ do
+      runMain "let b = b\"\\x00\\xff\\x80\"; b[1] as i64 * 1000 + b[2] as i64" `shouldReturn` "255128"
+      runMain "(b\"a\\0b\".len() * 10 + b\"abcd\"[1..].len()) as i64" `shouldReturn` "33"
+      runMain "sum(b\"\\x01\\x02\\xff\") * 1000 + sum(&b\"\\x01\\x02\\xff\"[..2])" `shouldReturn` "258003"
+      runMain "let n = 0; for x in b\"\\x01\\x02\\x03\" { n = n * 10 + *x as i64; } n" `shouldReturn` "123"
+    it "中身のコピーと比較" $ do
+      runMain "let a = *b\"abc\"; a[0] = b'z'; let p = b\"abc\"; if *p == [97, 98, 99] && a == *b\"zbc\" { 1 } else { 0 }" `shouldReturn` "1"
+    it "fnから返す・staticへ代入する" $
+      runMain "S = slice(); P = b\"\\x07\\x08\\x09\"; sum(ptr()) * 10000 + sum(S) * 100 + sum(P)" `shouldReturn` "31224"
+    it "staticの初期値" $ do
+      runMain "P[1] as i64 * 1000 + S[2] as i64" `shouldReturn` "255254"
+      runMain "(T[0].len() * 1000 + T[1].len() * 100 + R.p.len() * 10 + R.s.len()) as i64 * 1000 + T[1][2] as i64 + R.p[1] as i64 + R.s[2] as i64" `shouldReturn` "1323335"
+    it "長さの違うものをスライスの配列に入れる" $
+      runMain "let a: [&[u8]; 2] = [b\"a\", b\"bc\"]; (a[0].len() * 10 + a[1].len()) as i64" `shouldReturn` "12"
+    it "同じ内容の文字列リテラルと共存する" $
+      runMain "let s = \"abc\"; let b = b\"abc\"; if s.len() == 3 && s.as_bytes()[2] == b[2] { 1 } else { 0 }" `shouldReturn` "1"
+    it "添字の範囲外は実行時エラー" $
+      compileSourceAndRunExit (program "let i = 2usize; b\"ab\"[i] as i64") `shouldReturn` (ExitFailure 1, "index out of bounds")
+
   describe "&strの部分スライス（compile・codegen）" $ do
     let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { " ++ body ++ " }") >>= parse >>= compileMain)
         pops = [IPop, IPop, Push 0, Label ".Lfn_end0"]

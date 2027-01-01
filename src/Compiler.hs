@@ -23,7 +23,7 @@ import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), ForIter (..), Global
 
 data Instr
   = Push Int
-  | -- 文字列リテラルのバイト列（UTF-8）の先頭アドレスを積む。実体は codegen が .rodata に NUL 付きで置く
+  | -- 文字列リテラル（UTF-8）・バイト文字列リテラルのバイト列の先頭アドレスを積む。実体は codegen が .rodata に NUL 付きで置く
     -- （ラベルはファイルごとに codegen が振り、同じ内容のリテラルは1つにまとめる）
     PushStr [Int]
   | IAdd Width
@@ -420,7 +420,7 @@ moduleName base
 type Globals = Map String (Loc, Type)
 
 -- static の初期値の1要素: 整数、アドレスの定数（同じソースの static のシンボル名, バイトオフセット）、
--- または文字列リテラル（UTF-8 のバイト列）の先頭アドレス（ラベルは codegen が PushStr と同じ表から引く。docs/step059.md 1.1）
+-- または文字列リテラル（UTF-8 のバイト列）・バイト文字列リテラルの先頭アドレス（ラベルは codegen が PushStr と同じ表から引く。docs/step059.md 1.1）
 data StaticInit = SInt Int | SAddr String Int | SStr [Int]
   deriving (Show, Eq)
 
@@ -1114,6 +1114,7 @@ inferTyOf decls env expr = go expr
     go (LitTyped _ ty) = Right (ITKnown ty)
     go (BoolLit _) = Right (ITKnown TBool)
     go (StrLit _) = Right (ITKnown TStr)
+    go (ByteStrLit bytes) = Right (ITKnown (byteStrType bytes))
     go UnitLit = Right (ITKnown TUnit)
     go (Var name) =
       maybe (Left ("undeclared variable: " ++ name)) (Right . ITKnown . snd) (lookupVar name env)
@@ -1643,22 +1644,29 @@ evalStatic decls lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs
       Left ("array length mismatch: expected " ++ show len ++ ", found " ++ show found)
 
 -- ポインタ型の static の初期値（アドレスの定数）を評価する。書けるのは同じソースの static の
--- `&X` と、そこから添字（定数式）・フィールドをたどった `&T[i]`・`&S.x`・`&T[i].x` などだけ。アドレスはリンク時（PIEならロード時）まで決まらないため、
+-- `&X` と、そこから添字（定数式）・フィールドをたどった `&T[i]`・`&S.x`・`&T[i].x` など、それにバイト文字列リテラルだけ。アドレスはリンク時（PIEならロード時）まで決まらないため、
 -- VM では評価せずシンボル名とバイトオフセットの組にする
 evalAddrConst :: Decls -> Map String (Int, Type) -> Map String Type -> String -> Type -> Expr -> Either String StaticInit
 evalAddrConst decls consts staticTypes name pointeeTy expr = do
-  (x, off, ty) <- evalStaticPlace decls consts staticTypes name expr
+  (addr, ty) <- evalStaticAddr decls consts staticTypes name expr
   when (ty /= pointeeTy) $
     Left ("type mismatch: expected " ++ typeName (TPtr pointeeTy) ++ ", found " ++ typeName (TPtr ty))
-  Right (SAddr x off)
+  Right addr
 
--- スライス &[elemTy] の static の初期値（同じソースの static の配列のアドレスの定数）を、先頭アドレスと長さとして評価する
+-- スライス &[elemTy] の static の初期値（同じソースの static の配列のアドレスの定数か、バイト文字列リテラル）を、先頭アドレスと長さとして評価する
 evalSliceConst :: Decls -> Map String (Int, Type) -> Map String Type -> String -> Type -> Expr -> Either String (StaticInit, Int)
 evalSliceConst decls consts staticTypes name elemTy expr = do
-  (x, off, ty) <- evalStaticPlace decls consts staticTypes name expr
+  (addr, ty) <- evalStaticAddr decls consts staticTypes name expr
   case ty of
-    TArray t len | t == elemTy -> Right (SAddr x off, len)
+    TArray t len | t == elemTy -> Right (addr, len)
     _ -> Left ("type mismatch: expected " ++ typeName (TSlice elemTy) ++ ", found " ++ typeName (TPtr ty))
+
+-- アドレスの定数（`&場所` かバイト文字列リテラル）の (アドレス, 指す先の型)
+evalStaticAddr :: Decls -> Map String (Int, Type) -> Map String Type -> String -> Expr -> Either String (StaticInit, Type)
+evalStaticAddr _ _ _ _ (ByteStrLit bytes) = Right (SStr bytes, TArray (TyInt Unsigned W8) (length bytes))
+evalStaticAddr decls consts staticTypes name expr = do
+  (x, off, ty) <- evalStaticPlace decls consts staticTypes name expr
+  Right (SAddr x off, ty)
 
 -- アドレスの定数 `&場所` の、場所の (static の名前, バイトオフセット, 型)
 evalStaticPlace :: Decls -> Map String (Int, Type) -> Map String Type -> String -> Expr -> Either String (String, Int, Type)
@@ -1838,6 +1846,10 @@ compileExprTyped _ TStr (StrLit str) =
    in pure [PushStr bytes, Push (length bytes)]
 compileExprTyped _ expected (StrLit _) =
   failC ("type mismatch: expected " ++ typeName expected ++ ", found &str")
+-- [let ]xxx = b"...";（先頭アドレスの1スロット。長さは型 &[u8; N] が持つ）
+compileExprTyped _ expected (ByteStrLit bytes)
+  | expected == byteStrType bytes = pure [PushStr bytes]
+  | otherwise = failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName (byteStrType bytes))
 compileExprTyped _ expected UnitLit =
   failC ("type mismatch: expected " ++ typeName expected ++ ", found ()")
 -- [let ]xxx = yyy;
@@ -2071,6 +2083,10 @@ compileExprTyped ctx expected (While cond body)
 compileExprTyped ctx expected e@(For {})
   | expected /= TUnit = failC ("type mismatch: expected " ++ typeName expected ++ ", found ()")
   | otherwise = (++ [Push 0]) <$> compileUnitExpr ctx e
+
+-- バイト文字列リテラルの型 &[u8; N]
+byteStrType :: [Int] -> Type
+byteStrType bytes = TPtr (TArray (TyInt Unsigned W8) (length bytes))
 
 -- 文字列を UTF-8 のバイト列にする（ソースは UTF-8 で読み、文字列リテラルは Unicode の文字列で持っている）
 utf8Bytes :: String -> [Int]
@@ -2445,6 +2461,7 @@ mayHaveEffects e = case e of
   LitTyped _ _ -> False
   BoolLit _ -> False
   StrLit _ -> False
+  ByteStrLit _ -> False
   UnitLit -> False
   Var _ -> False
 

@@ -32,6 +32,8 @@ data Token
   | TExtern
   | -- 文字列リテラル `"..."`（import のパス指定にのみ使う。エスケープは無い）
     TString String
+  | -- バイト文字列リテラル `b"..."`（エスケープを処理した後のバイト列）
+    TByteString [Int]
   | TArrow
   | TComma
   | TColon
@@ -109,6 +111,8 @@ data Expr
   | Deref Expr
   | -- 文字列リテラル `"..."`（エスケープを処理した後の Unicode の文字列。型は &str で、compile 側が UTF-8 に符号化する）
     StrLit String
+  | -- バイト文字列リテラル `b"..."`（型は &[u8; N]。空のものはパーサでエラーにする。docs/step072.md）
+    ByteStrLit [Int]
   | -- 配列リテラル `[e1, e2, ...]`（letの初期化式でのみ使える）
     ArrayLit [Expr]
   | -- 繰り返し配列リテラル `[e; N]`（letの初期化式でのみ使える。N は usize の定数式で、compile 側で評価する）
@@ -260,6 +264,10 @@ tokenize ('-' : '>' : cs) = (TArrow :) <$> tokenize cs
 tokenize ('b' : '\'' : cs) = do
   (v, rest) <- byteLiteral cs
   (TIntSuffixed (toInteger v) (TyInt Unsigned W8) :) <$> tokenize rest
+-- バイト文字列リテラル b"..."
+tokenize ('b' : '"' : cs) = do
+  (bytes, rest) <- byteStringLiteral cs
+  (TByteString bytes :) <$> tokenize rest
 tokenize (c : cs)
   | isAsciiSpace c = tokenize cs
   | isDigit c = do
@@ -340,7 +348,7 @@ byteLiteral (c : _)
 byteLiteral _ = Left "invalid byte literal"
 
 -- エスケープシーケンス（'\' の後ろ）を読み、値と残りを返す。\xHH は2桁の16進で 0x00〜0xFF
--- （バイトリテラルと、step044 の文字列リテラルで共用する）
+-- （バイトリテラル・文字列リテラル・バイト文字列リテラルで共用する）
 escapeSequence :: String -> Either String (Int, String)
 escapeSequence ('n' : rest) = Right (10, rest)
 escapeSequence ('r' : rest) = Right (13, rest)
@@ -356,23 +364,41 @@ escapeSequence (c : _) = Left ("unknown escape sequence: \\" ++ [c])
 escapeSequence [] = Left "invalid byte literal"
 
 -- 文字列リテラルの開きの " より後ろ（閉じる " まで）を読み、エスケープを処理した文字列と残りを返す。
--- \x は \x7F まで（&str は正しい UTF-8 でなければならないため）。\u{…} で Unicode のコードポイントを書ける。
--- 改行はそのまま文字列に入る。行末の \ は、改行と続く空白を読み飛ばす（docs/step070.md）。CRLF は読み込み時に LF にそろえてある
+-- \x は \x7F まで（&str は正しい UTF-8 でなければならないため）。\u{…} で Unicode のコードポイントを書ける
 stringLiteral :: String -> Either String (String, String)
-stringLiteral = go []
+stringLiteral = quotedLiteral "string literal" Right escape
+  where
+    escape ('u' : rest) = unicodeEscape rest
+    escape cs = do
+      (v, rest) <- escapeSequence cs
+      if v > 0x7F then Left "out of range hex escape" else Right (toEnum v, rest)
+
+-- バイト文字列リテラルの開きの " より後ろを読み、バイト列と残りを返す。書けるのは ASCII の文字と、
+-- バイトリテラルと同じエスケープ（\x は \xFF まで。\u は不可）
+byteStringLiteral :: String -> Either String ([Int], String)
+byteStringLiteral = quotedLiteral "byte string literal" byte escapeSequence
+  where
+    byte c
+      | fromEnum c >= 0x80 = Left "non-ASCII character in byte string literal"
+      | otherwise = Right (fromEnum c)
+
+-- 文字列リテラルとバイト文字列リテラルに共通の読み取り。plain は文字1つ、escape は '\' の後ろを要素にする。
+-- 改行はそのまま入る。行末の \ は、改行と続く空白を読み飛ばす（docs/step070.md）。CRLF は読み込み時に LF にそろえてある
+quotedLiteral :: String -> (Char -> Either String a) -> (String -> Either String (a, String)) -> String -> Either String ([a], String)
+quotedLiteral kind plain escape = go []
   where
     go acc ('"' : rest) = Right (reverse acc, rest)
-    go _ ('\r' : _) = Left "bare CR not allowed in string literal"
-    go _ [] = Left "unterminated string literal"
-    go _ ['\\'] = Left "unterminated string literal"
+    go _ ('\r' : _) = Left ("bare CR not allowed in " ++ kind)
+    go _ [] = unterminated
+    go _ ['\\'] = unterminated
     go acc ('\\' : '\n' : rest) = go acc (dropWhile (`elem` " \t\n\r") rest)
-    go acc ('\\' : 'u' : rest) = do
-      (c, rest') <- unicodeEscape rest
-      go (c : acc) rest'
     go acc ('\\' : rest) = do
-      (v, rest') <- escapeSequence rest
-      if v > 0x7F then Left "out of range hex escape" else go (toEnum v : acc) rest'
-    go acc (c : rest) = go (c : acc) rest
+      (v, rest') <- escape rest
+      go (v : acc) rest'
+    go acc (c : rest) = do
+      v <- plain c
+      go (v : acc) rest
+    unterminated = Left ("unterminated " ++ kind)
 
 -- \u の後ろの {HHHHHH}（1〜6桁の16進）を読む。サロゲートと U+10FFFF を超える値は不可
 unicodeEscape :: String -> Either String (Char, String)
@@ -1155,6 +1181,9 @@ parsePrimary NoStructLit (TIdent _ : TLBrace : TIdent _ : TColon : _) =
   Left "struct literal is not allowed in condition (surround it with parentheses)"
 parsePrimary _ (TIdent name : rest) = Right (Var name, rest)
 parsePrimary _ (TString str : rest) = Right (StrLit str, rest)
+-- 長さ0の配列型が無いので、空のバイト文字列は書けない（docs/step072.md 1.2）
+parsePrimary _ (TByteString [] : _) = Left "empty byte string literal is not supported"
+parsePrimary _ (TByteString bytes : rest) = Right (ByteStrLit bytes, rest)
 parsePrimary _ (TLParen : rest) = do
   (expr, rest') <- parseExpr rest
   case rest' of
