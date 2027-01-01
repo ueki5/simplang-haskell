@@ -6586,7 +6586,7 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "演算・比較・型の定義" $ do
       "struct String { x: i64 } fn main() {}" `failsWith` "cannot redefine built-in type: String"
       "fn main() { let s = String::new(); s == &s; }" `failsWith` "type mismatch: String and &String"
-      "fn main() { let s = String::new(); s + s; }" `failsWith` "type mismatch: expected String, found arithmetic expression"
+      "fn main() { let s = String::new(); s - s; }" `failsWith` "type mismatch: expected String, found arithmetic expression"
       "fn main() { let s = String::new(); s[0]; }" `failsWith` "cannot index into a value of type String"
       "fn main() { let s = String::new(); s.x; }" `failsWith` "no field named x for type String"
       "fn main() { let s = String::new(); s as i64; !s; -s; }" `failsWith` "invalid cast: cannot cast String to i64"
@@ -6665,6 +6665,141 @@ main = (setUtf8Encoding >>) . hspec $ do
       $ \dir -> do
         build (BuildOpts [dir </> "main.sl"] (dir </> "out") Link (Just dir)) `shouldReturn` Right ()
         readProcess (dir </> "out") [] "" `shouldReturn` "lib\n"
+
+  describe "String の追記・連結（compile・codegen）" $ do
+    let mainInstrs src = (\(_, _, is) -> is) <$> (tokenize src >>= parse >>= compileMain)
+        calls name src = length . filter (\i -> case i of ICall n _ _ -> n == name; _ -> False) <$> mainInstrs ("fn main() {\nlet a = String::new(); " ++ src ++ "\n}")
+        asm src = (\(fs, t, is) -> codegen [] [] fs (Just (t, is))) <$> (tokenize src >>= parse >>= compileMain)
+        labels src = fmap (\s -> [l | l <- lines s, l `elem` [".Lbuf_clone:", ".Lbuf_append:", ".Lstr_push:", ".Lalloc_error:"]]) (asm src)
+    it "受け手のアドレス・引数を積んで、ランタイムの関数を呼ぶ" $ do
+      mainInstrs "fn main() { let s = String::new(); s.push_str(\"ab\"); }"
+        `shouldBe` Right [PushStr [], Push 0, LoadAddr (-24), Push 1, ICall ".Lbuf_clone" 4 1, IPop, LoadAddr (-24), PushStr [97, 98], Push 2, Push 1, ICall ".Lbuf_append" 4 1, IPop, Push 0, Label ".Lfn_end0"]
+      fmap (take 4 . drop 6) (mainInstrs "fn main() { let s = String::new(); s.push('あ'); }")
+        `shouldBe` Right [LoadAddr (-24), Push 0x3042, ICall ".Lstr_push" 2 1, IPop]
+    it "連結は左辺だけを複製し、途中の結果は複製しない" $ do
+      calls ".Lbuf_clone" "let b = a + \"x\" + &a + a;" `shouldBe` Right 2
+      calls ".Lbuf_append" "let b = a + \"x\" + &a + a;" `shouldBe` Right 3
+      calls ".Lbuf_clone" "let b = String::from(\"x\") + a;" `shouldBe` Right 2
+    it "ランタイムの関数は、使うファイルにだけ出力する" $ do
+      labels "fn main() { let s = \"a\"; }" `shouldBe` Right []
+      labels "fn main() { let s = String::new(); }" `shouldBe` Right [".Lbuf_clone:", ".Lalloc_error:"]
+      labels "fn f(s: &String) { s.push_str(\"a\"); } fn main() {}" `shouldBe` Right [".Lbuf_append:", ".Lalloc_error:"]
+      labels "fn f(s: &String) { s.push('a'); } fn main() {}" `shouldBe` Right [".Lbuf_append:", ".Lstr_push:", ".Lalloc_error:"]
+
+  describe "String の追記・連結（意味論エラー）" $ do
+    let failsWith src err = (src, fmap (const ()) (tokenize src >>= parse >>= compileMain)) `shouldBe` (src, Left err)
+        decls = "static N: String = String::new(); fn g() -> String { String::new() } fn f(s: &str) {}\n"
+        inBody src err = (decls ++ "fn main() { let s = String::new(); let p = &s; " ++ src ++ " }") `failsWith` err
+        okBody src = (src, fmap (const ()) (tokenize (decls ++ "fn main() { let s = String::new(); let p = &s; " ++ src ++ " }") >>= parse >>= compileMain)) `shouldBe` (src, Right ())
+    it "追記の引数" $ do
+      "s.push_str('a');" `inBody` "type mismatch: expected &str, found char"
+      "s.push_str(s);" `inBody` "type mismatch: expected &str, found String"
+      "s.push(\"a\");" `inBody` "type mismatch: expected char, found &str"
+      "s.push(97);" `inBody` "type mismatch: expected char, found integer literal"
+      "s.push_str();" `inBody` "wrong number of arguments for push_str: expected 1, found 0"
+      "s.push('a', 'b');" `inBody` "wrong number of arguments for push: expected 1, found 2"
+      "let x: i64 = s.push('a');" `inBody` "type mismatch: expected i64, found ()"
+    it "追記の受け手" $ do
+      "\"a\".push_str(\"b\");" `inBody` "no method named push_str for type &str"
+      "s.as_str().push('b');" `inBody` "no method named push for type &str"
+      "5.push('b');" `inBody` "no method named push for type integer literal"
+      "g().push_str(\"b\");" `inBody` "cannot modify a temporary value"
+      "(s + \"a\").push('b');" `inBody` "cannot modify a temporary value"
+      "({ s }).push('b');" `inBody` "cannot modify a temporary value"
+    it "連結の両辺" $ do
+      "s + 'a';" `inBody` "cannot add char to String (use push)"
+      "\"a\" + 'a';" `inBody` "cannot add char to String (use push)"
+      "'a' + s;" `inBody` "cannot add String to char"
+      "s + 1;" `inBody` "cannot add i64 to String"
+      "1 + s;" `inBody` "cannot add String to i64"
+      "let t: String = s + 1;" `inBody` "cannot add i64 to String"
+      "f(\"a\" + 1);" `inBody` "cannot add i64 to String"
+      "let t = \"a\"; s + &t;" `inBody` "cannot add &&str to String"
+      "let t: String = 1 + 2;" `inBody` "type mismatch: expected String, found integer literal"
+      "s - \"a\";" `inBody` "type mismatch: String and &str"
+    it "連結の結果は String の一時値" $ do
+      "f(s + \"a\");" `inBody` "type mismatch: expected &str, found String"
+      "let t: &str = \"a\" + \"b\";" `inBody` "type mismatch: expected &str, found String"
+      "let t: i64 = s + s;" `inBody` "type mismatch: expected i64, found String"
+      "let t = (s + \"a\").as_str();" `inBody` "cannot keep reference to a temporary value"
+      "let t = [s + \"a\"];" `inBody` "String cannot be used as an array element"
+      "static S: String = \"a\" + \"b\"; fn main() {}" `failsWith` "initializer of S is not a constant expression"
+    it "for でたどっている String への追記" $ do
+      "for c in s.chars() { s.push(c); }" `inBody` "cannot modify s while iterating over it"
+      "for c in s.chars() { if c == 'a' { s.push_str(\"x\"); break; } }" `inBody` "cannot modify s while iterating over it"
+      "for b in s.as_bytes() { s.push('a'); }" `inBody` "cannot modify s while iterating over it"
+      "for b in &s.as_bytes()[1..] { s.push('a'); }" `inBody` "cannot modify s while iterating over it"
+      "for c in s[1..].chars() { s.push('a'); }" `inBody` "cannot modify s while iterating over it"
+      "for c in s.as_str().chars() { for i in 0..3 { let n = { s.push(c); 1 }; } }" `inBody` "cannot modify s while iterating over it"
+      "for c in p.chars() { (*p).push(c); }" `inBody` "cannot modify p while iterating over it"
+      "for c in N.chars() { N.push(c); }" `inBody` "cannot modify N while iterating over it"
+    it "for の中でも、別の変数・ループの外の追記は書ける" $ do
+      okBody "let t = String::new(); for c in t.chars() { s.push(c); } t.push('a');"
+      okBody "for c in s.chars() { let s = String::new(); s.push(c); }"
+      okBody "for s in s.chars() { let t = String::new(); t.push(s); }"
+      okBody "for i in 0..s.len() { s.push('a'); }"
+
+  describe "compile + codegen + gcc（String の追記・連結の結合テスト）" $ do
+    let decls =
+          "extern \"C\" { fn strlen(s: &u8) -> usize; }\n"
+            ++ "static N: String = String::from(\"abc\");\nstatic M: String = \"abc\".to_string();\nstatic LOG: i64 = 0;\n"
+            ++ "fn mk(n: i64, s: &str) -> String { LOG = LOG * 10 + n; s.to_string() }\nfn st(n: i64, s: &str) -> &str { LOG = LOG * 10 + n; s }\n"
+            ++ "fn at(n: i64, s: &String) -> &String { LOG = LOG * 10 + n; s }\n"
+            ++ "fn add(s: &String, t: &str) { s.push_str(t); }\nfn local(s: String) -> String { s.push('!'); s }\n"
+            ++ "fn clen(s: &String) -> bool { strlen(s.as_ptr()) == s.len() }\n"
+            ++ "fn six(a: i64, b: i64, c: i64, d: String, e: i64, f: i64, g: String) -> String { d + g }\n"
+            ++ "fn rep(n: i64) -> String { if n == 0 { String::new() } else { rep(n - 1) + \"ab\" } }\n"
+        allTrue exprs = mapM_ (\e -> ((,) e <$> compileSourceAndRun (decls ++ "fn main() -> bool {\n" ++ e ++ "\n}")) `shouldReturn` (e, "true")) exprs
+    it "sample/samp079-0.sl" $
+      (readFile "sample/samp079-0.sl" >>= compileSourceAndRun) `shouldReturn` "「りんご・みかん」！"
+    it "追記：空から・伸長・空文字列・NUL・1〜4バイトの文字" $
+      allTrue
+        [ "let s = String::new(); s.push_str(\"\"); let z = s == \"\"; s.push_str(\"ab\"); s.push_str(\"cd\"); s.push_str(\"\"); s.push_str(\"efghijk\"); z && s == \"abcdefghijk\" && s.len() == 11 && clen(&s)",
+          "let s = String::new(); s.push('a'); s.push('é'); s.push('あ'); s.push('😀'); s == \"aéあ😀\" && s.len() == 10 && clen(&s)",
+          "let s = \"a\".to_string(); s.push('\\0'); s.push_str(\"b\\0c\"); s.len() == 5 && s == \"a\\0b\\0c\" && strlen(s.as_ptr()) == 1",
+          "let s = String::new(); for i in 0..100000 { s.push(if i % 2 == 0 { 'あ' } else { 'x' }); } let n = 0; for c in s.chars() { if c == 'あ' { n = n + 1; } } s.len() == 200000 && n == 50000 && clen(&s)"
+        ]
+    it "自分自身とその一部の追記" $
+      allTrue
+        [ "let s = \"abc\".to_string(); s.push_str(&s); s.push_str(&s[1..3]); s.push_str(s.as_str()); s == \"abcabcbcabcabcbc\" && clen(&s)",
+          "let s = \"x\".to_string(); for i in 0..16 { s.push_str(&s); } s.len() == 65536 && clen(&s)",
+          "let s = \"ab\".to_string(); s = s + s; s = s + \"-\" + s; s == \"abab-abab\" && clen(&s)"
+        ]
+    it "コピーとは独立で、ポインタ・static・関数を通しても追記できる" $
+      allTrue
+        [ "let a = \"ab\".to_string(); let b = a; b.push('c'); a.push('d'); let c = local(a); a == \"abd\" && b == \"abc\" && c == \"abd!\"",
+          "let a = \"ab\".to_string(); let p = &a; p.push('c'); (*p).push_str(\"d\"); add(p, \"e\"); add(&a, &a[..1]); a == \"abcdea\" && p.len() == 6",
+          "N.push_str(\"\"); N.push('d'); add(&N, \"e\"); let b = N; M.push_str(&M); N == \"abcde\" && b == N && M == \"abcabc\" && \"abc\".len() == 3 && &M[..3] == \"abc\""
+        ]
+    it "連結：両辺の組み合わせ・式の中" $
+      allTrue
+        [ "let a = \"a\".to_string(); let b = \"b\".to_string(); let p = &a; a + b == \"ab\" && a + &b == \"ab\" && a + \"b\" == \"ab\" && p + b == \"ab\" && p + &b == \"ab\" && p + \"b\" == \"ab\" && \"a\" + b == \"ab\" && \"a\" + &b == \"ab\" && \"a\" + \"b\" == \"ab\" && a == \"a\" && b == \"b\"",
+          "let a = \"あ\".to_string(); let c = a + \"-\" + &a + a + mk(1, \"z\") + \"\"; c == \"あ-ああz\" && clen(&c) && (a + \"b\").len() == 4 && (a + \"b\").as_str()[3..].len() == 1 && a + \"b\" < a + \"c\" && \"x\" + (a + \"y\") == \"xあy\"",
+          "let c = (if LOG == 0 { \"p\" } else { \"q\" }) + { let t = \"r\".to_string(); t + t }; let d: String = { c + \"s\" }; c == \"prr\" && d == \"prrs\" && local(c + \"t\") == \"prrt!\"",
+          "six(1, 2, 3, \"a\" + \"b\", 5, 6, N + \"c\") == \"ababcc\" && N == \"abc\" && rep(300).len() == 600"
+        ]
+    it "左から1回ずつ評価し、左辺は右辺より先に写す" $
+      allTrue
+        [ "let t = mk(1, \"a\") + st(2, \"b\") + mk(3, \"c\"); t == \"abc\" && LOG == 123",
+          "let s = \"s\".to_string(); at(1, &s).push_str(st(2, \"x\")); at(3, &s).push({ LOG = LOG * 10 + 4; 'y' }); s == \"sxy\" && LOG == 1234",
+          "let a = \"a\".to_string(); let t = a + { a = \"new\".to_string(); \"b\" } + { a.push('!'); a }; t == \"abnew!\" && a == \"new!\"",
+          "let s = \"s\".to_string(); s.push_str({ s.push('1'); \"2\" }); s == \"s12\""
+        ]
+    it "return・main の戻り値" $
+      compileSourceAndRun "fn f(s: &String) -> String { if s.len() > 2 { return s + \"?\"; } s + \"!\" }\nfn main() -> String { let s = \"ab\".to_string(); let t = f(&s); s.push('c'); t + f(&s) }" `shouldReturn` "ab!abc?"
+    it "伸長で確保できなければ実行時エラー" $
+      buildAndRun
+        (\binPath -> (\(code, out, _) -> (code, out)) <$> readProcessWithExitCode "sh" ["-c", "ulimit -v 65536; exec \"$0\"", binPath] "")
+        "fn main() { let s = \"a\".to_string(); while true { s.push_str(&s); } }"
+        `shouldReturn` (ExitFailure 1, "memory allocation failed\n")
+    it "別のソースの pub fn・pub static での追記"
+      $ withSources
+        [ ("main.sl", "import \"lib.sl\";\nfn main() -> String { let s = \"m\".to_string(); tag(&s); NAME.push('2'); s + NAME }"),
+          ("lib.sl", "pub static NAME: String = String::from(\"lib\");\npub fn tag(s: &String) { s.push_str(&NAME); NAME.push('1'); }")
+        ]
+      $ \dir -> do
+        build (BuildOpts [dir </> "main.sl"] (dir </> "out") Link (Just dir)) `shouldReturn` Right ()
+        readProcess (dir </> "out") [] "" `shouldReturn` "mliblib12\n"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String

@@ -1,6 +1,6 @@
 module CodeGen (codegen) where
 
-import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), bufCloneSym, frameSize, slotCount, widthBytes)
+import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), bufAppendSym, bufCloneSym, frameSize, slotCount, strPushSym, widthBytes)
 import Data.List (elemIndex, groupBy, intercalate, mapAccumL, nub, union)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -28,14 +28,18 @@ codegen public statics fns mainPart =
       ++ concatMap genFn fns
       ++ maybe [] genMain mainPart
       ++ runtimeErrors
-      ++ (if usesBuf then bufClone else [])
+      ++ bufRuntime
       ++ dataSection strLabel public statics
       ++ rodataSection
       ++ strLitSection strLits
       ++ ["    .section .note.GNU-stack,\"\",@progbits"]
   where
     allInstrs = map (\(_, _, is) -> is) fns ++ maybe [] (pure . snd) mainPart
-    usesBuf = or [name == bufCloneSym | instrs <- allInstrs, ICall name _ _ <- instrs]
+    calls name = or [callee == name | instrs <- allInstrs, ICall callee _ _ <- instrs]
+    -- ヒープの領域を扱う関数（strPush は bufAppend を呼ぶ）。確保の失敗の処理は共用する
+    bufRuntime = case [(bufCloneSym, bufClone) | calls bufCloneSym] ++ [(bufAppendSym, bufAppend) | calls bufAppendSym || calls strPushSym] ++ [(strPushSym, strPush) | calls strPushSym] of
+      [] -> []
+      used -> concat [(name ++ ":") : body | (name, body) <- used] ++ allocError
     -- ファイルに現れる文字列リテラル（fn の中、static の初期値の順。同じ内容は1つにまとめる）と、そのラベル
     strLits = nub [bytes | instrs <- allInstrs, PushStr bytes <- instrs] `union` nub [bytes | (_, _, items) <- statics, SStr bytes <- concatMap itemValues items]
     strLabel bytes = strLitLabel (fromMaybe 0 (elemIndex bytes strLits))
@@ -225,8 +229,7 @@ runtimeErrors =
 -- 空文字列のリテラルを指す容量 0 の値にする。String を使うファイルにだけ出力する（docs/step078.md 1.3）
 bufClone :: [String]
 bufClone =
-  [ bufCloneSym ++ ":",
-    "    pushq %rbx",
+  [ "    pushq %rbx",
     "    pushq %r12",
     "    pushq %r13",
     "    pushq %r14",
@@ -258,8 +261,120 @@ bufClone =
     "    popq  %r13",
     "    popq  %r12",
     "    popq  %rbx",
-    "    ret",
-    ".Lalloc_error:",
+    "    ret"
+  ]
+
+-- ヒープの領域を持つ値の末尾に追記する関数（対象のアドレス, 追記元, 要素数, 要素の大きさ）。0 を返す。
+-- 容量が足りなければ、今の容量の2倍と必要な長さの大きいほうを確保し、元の中身と追記元を写し終えてから元の領域を
+-- 解放する（追記元が元の領域の一部でもよい）。容量 0 はヒープの領域を持たないので解放しない。
+-- 要素数 0 なら何も書き込まない（static の初期値は読み取り専用の領域を指すため。docs/step079.md 1.1・1.2）
+bufAppend :: [String]
+bufAppend =
+  [ "    testq %rdx, %rdx",
+    "    je    3f",
+    "    pushq %rbx",
+    "    pushq %r12",
+    "    pushq %r13",
+    "    pushq %r14",
+    "    pushq %r15",
+    "    movq  %rdi, %rbx",
+    "    movq  %rsi, %r12",
+    "    movq  %rdx, %r13",
+    "    movq  %rcx, %r14",
+    "    movq  8(%rbx), %rax",
+    "    addq  %r13, %rax",
+    "    movq  16(%rbx), %r15",
+    "    cmpq  %r15, %rax",
+    "    jbe   2f",
+    "    addq  %r15, %r15",
+    "    cmpq  %rax, %r15",
+    "    cmovbq %rax, %r15",
+    "    movq  %r15, %rdi",
+    "    imulq %r14, %rdi",
+    "    incq  %rdi",
+    "    call  malloc",
+    "    testq %rax, %rax",
+    "    je    .Lalloc_error",
+    "    movq  (%rbx), %rsi",
+    "    movq  8(%rbx), %rcx",
+    "    imulq %r14, %rcx",
+    "    movq  %rax, %rdi",
+    "    rep movsb",
+    "    movq  %r13, %rcx",
+    "    imulq %r14, %rcx",
+    "    movq  %r12, %rsi",
+    "    rep movsb",
+    "    movb  $0, (%rdi)",
+    "    movq  (%rbx), %rdi",
+    "    movq  %rax, (%rbx)",
+    "    addq  %r13, 8(%rbx)",
+    "    cmpq  $0, 16(%rbx)",
+    "    movq  %r15, 16(%rbx)",
+    "    je    1f",
+    "    call  free",
+    "    jmp   1f",
+    "2:",
+    "    movq  8(%rbx), %rdi",
+    "    imulq %r14, %rdi",
+    "    addq  (%rbx), %rdi",
+    "    movq  %r13, %rcx",
+    "    imulq %r14, %rcx",
+    "    movq  %r12, %rsi",
+    "    rep movsb",
+    "    movb  $0, (%rdi)",
+    "    addq  %r13, 8(%rbx)",
+    "1:",
+    "    popq  %r15",
+    "    popq  %r14",
+    "    popq  %r13",
+    "    popq  %r12",
+    "    popq  %rbx",
+    "3:",
+    "    xorl  %eax, %eax",
+    "    ret"
+  ]
+
+-- String の末尾に文字を追記する関数（対象のアドレス, 文字）。文字を UTF-8 にしてスタックに後ろから並べ、bufAppend を呼ぶ
+strPush :: [String]
+strPush =
+  [ "    subq  $24, %rsp",
+    "    leaq  16(%rsp), %r8",
+    "    movl  %esi, %eax",
+    "    movq  %r8, %rsi",
+    "    xorl  %edx, %edx",
+    "    cmpl  $0x80, %eax",
+    "    jb    2f",
+    "    movl  $0x1f, %r9d",
+    "    movl  $0xc0, %edx",
+    "1:",
+    "    movl  %eax, %ecx",
+    "    andl  $0x3f, %ecx",
+    "    orl   $0x80, %ecx",
+    "    decq  %rsi",
+    "    movb  %cl, (%rsi)",
+    "    shrl  $6, %eax",
+    "    cmpl  %r9d, %eax",
+    "    jbe   2f",
+    "    shrl  $1, %r9d",
+    "    shrl  $1, %edx",
+    "    orl   $0x80, %edx",
+    "    jmp   1b",
+    "2:",
+    "    orl   %edx, %eax",
+    "    decq  %rsi",
+    "    movb  %al, (%rsi)",
+    "    movq  %r8, %rdx",
+    "    subq  %rsi, %rdx",
+    "    movl  $1, %ecx",
+    "    call  .Lbuf_append",
+    "    addq  $24, %rsp",
+    "    ret"
+  ]
+
+-- ヒープの領域を確保できなかったときの処理と、空文字列の領域
+allocError :: [String]
+allocError =
+  [ ".Lalloc_error:",
     "    leaq  .Lallocerrmsg(%rip), %rdi",
     "    call  puts",
     "    movl  $1, %edi",
