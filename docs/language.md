@@ -337,7 +337,7 @@ sum(&a) + sum(s) + s.len() as i64
     p == &b                         // false（アドレス）
     *p == *&b                       // true（配列の比較）
     ```
-  - 要素の型は、配列の比較と同じく整数・bool・char・`()`・ポインタ（アドレスの比較）と、それらの配列。要素が `&str`・スライスなら `cannot compare &[&str] (elements of type &str cannot be compared)`（配列 `[&str; N]` も同じ）、構造体なら `cannot compare structs`
+  - 要素の型は、配列の比較と同じく整数・bool・char・`()`・ポインタ（アドレスの比較）と、それらの配列。要素が `&str`・スライス・`String` なら `cannot compare &[&str] (elements of type &str cannot be compared)`（配列 `[&str; N]` も同じ）、構造体なら `cannot compare structs`
   - 大小比較は書けない（`slices can only be compared with == and !=`）
 - `as` によるキャストはエラー
 - スライスは、配列・スライスの要素、構造体のフィールド、ポインタの指す先に置ける
@@ -425,7 +425,19 @@ s.len()                    // 15（UTF-8 のバイト数）
     ```
   - **追記すると、それより前に作った中身を指す値（`&str`・`&[u8]`・`&u8`）は使えなくなることがある**（領域が足りなければ移し、元の領域を解放するため）。`let t = s.as_str(); s.push('a');` の後の t や、f の中で s に追記する `s == f(&s)` の左辺が当たり、検出しない。ただし、`for c in s.chars()`・`for b in s.as_bytes()` の本体に直接書いた s への追記はエラーにする（`cannot modify s while iterating over it`。直後に `break` する場合も）
   - 長さは `len()` で決まる（途中に `\0` を含んでもよい）。加えて、中身の後に必ず NUL が1バイト置かれるので、`puts(s.as_ptr())` のように C の関数へ渡せる
-  - 置けるのは、ローカル変数・仮引数・戻り値・static（→ 7）。配列・スライスの要素（`String cannot be used as an array element`）、構造体のフィールド（`String cannot be used as a struct field: name`）、const、extern の仮引数・戻り値には使えない。`&String` はどこにでも置ける
+  - 置けるのは、ローカル変数・仮引数・戻り値・static（→ 7）・配列やスライスの要素・構造体のフィールド。const と、extern の仮引数・戻り値には使えない。`&String` はどこにでも置ける
+  - **`String` を含む配列・構造体**（入れ子を含む）も、`String` と同じ規則に従う。コピーでは含まれる `String` の中身をすべて複製し、使い終わると（フィールド・要素への代入では、その元の中身を）自動で解放する
+    ```
+    struct Person { name: String, tags: [String; 2] }
+
+    let a = Person { name: "りんご".to_string(), tags: [String::from("赤"); 2] };   // tags の2つは別々の文字列
+    let b = a;                        // 中の String もすべて複製する
+    b.tags[1].push_str("い");         // a も b.tags[0] も変わらない
+    b.name = a.tags[0] + "色";
+    for t in &b.tags { puts(t.as_ptr()); }   // t は &String
+    ```
+    - `[e; N]` は e を1回だけ評価し、残りの要素にはその複製を作る
+    - 一時値の一部 `f().name` を変数などに入れると、その部分を複製し、一時値は文の終わりで丸ごと解放する
   - `String` の中身を指す値（`&s`・`&s[1..]`・`s.as_str()`・`s.as_bytes()`・`s.as_ptr()`）は、元の `String` がある間だけ使える。ローカルの `String` を指すものを返す・static に入れるとエラー（`cannot return reference to local variable: s`。main が `&str` を返す場合も）。一時値を指すものを変数に入れる・返すのもエラー（`let t = f().as_str();` は `cannot keep reference to a temporary value`）。`f().len()`・`g(f().as_str())` のように式の途中で使い切るのはよい。中間変数や関数を経由した場合は検出しない
   - `s.as_bytes()[0] = b'X';` は、文字列リテラルと違って実際に書き換わる（UTF-8 として正しいかは検査しない）
   - **自動解放**：確保した領域は、使い終わると自動で解放する（解放の書き方は無い）
@@ -434,8 +446,8 @@ s.len()                    // 15（UTF-8 のバイト数）
     - 一時値（`f().len()` の `f()` など）は、それを含む文の終わりで解放する。`if`・`while` の条件と、ブロックの末尾式の中のものは、それぞれの評価の終わり
     - static の中身は、プログラムの終了まで解放しない。実行時エラーで終わるときも解放しない
   - **解放した中身を指す値は使えない**。次の形はコンパイル時にエラーにする
-    - ブロックの値が、その中で宣言した `String` を指す：`let t = { let s = f(); s.as_str() };`（`cannot keep reference to local variable outside its block: s`）。外側の変数に入れる `{ let s = f(); t = &s; }` も同じ
-    - `for c in s.chars()`・`for b in s.as_bytes()` の本体での、s への代入（追記と同じ `cannot modify s while iterating over it`）
+    - ブロックの値が、その中で宣言した `String` を指す：`let t = { let s = f(); s.as_str() };`（`cannot keep reference to local variable outside its block: s`）。外側の変数に入れる `{ let s = f(); t = &s; }` も同じ。`String` を含む配列・構造体の全体や一部を指す `&p`・`p.name.as_str()`・`&a[0]` も同じ（指す先が `String` を含まない `&p.age` は検出しない）
+    - `for c in s.chars()`・`for b in s.as_bytes()` の本体での、s への代入（追記と同じ `cannot modify s while iterating over it`）。フィールドまで見て判定するので、`for c in p.name.chars()` の本体で `p.log.push(c)` と書けるが、`p = q;` は `cannot modify p while iterating over p.name`。添字は区別せず、`a[0]` をたどる間は `a[1]` も変更できない。要素をたどる `for x in &a` の本体では、a の要素に代入できる
     - 関数や中間変数を経由する形は検出しない。例えば、引数の一部を返す関数 `trim` があるとき、`let t = trim(f().as_str());` の t は、文の終わりで解放した一時値を指す。`let s = f(); let t = trim(&s);` のように、変数に入れてから使う。`let t = s.as_str(); s = f();` の後の t も使えない。`s == { s = f(); "a" }`・`g(&s, { s = f(); 1 })` のように、同じ式の中で、s の中身を指す値を作った後に s へ代入する形も同じ
   - 確保できなければ `memory allocation failed` を出力して終了コード 1 で終わる
 - **バイト文字列** `b"..."` は、文字とは限らない任意のバイト列を表す。型は `&[u8; N]`（N はバイト数）で、`&str` とは相互に変換できない
@@ -467,14 +479,14 @@ rs[1].min = rs[0].max;
 ```
 
 - **定義**：トップレベルに書く。フィールドは1つ以上で、末尾の `,` を書ける。構造体名は型の名前空間に置き、fn・変数と同名でもよい。組み込みの型名は使えない（`cannot redefine built-in type: i64`）
-  - フィールドの型は、整数・bool・char・`()`・ポインタ・配列・構造体・スライス・`&str`。配列の長さには同じソースの const を使える
+  - フィールドの型は、整数・bool・char・`()`・ポインタ・配列・構造体・スライス・`&str`・`String`（コピーと解放の規則は → 6.2）。配列の長さには同じソースの const を使える
   - 自分自身を値として含む型はエラー（`recursive struct has infinite size: A`）。`struct Node { v: i64, next: &Node }` のようにポインタを経由すれば書ける。ただし「何も指さない」ポインタの値は無いので、終端は自分自身を指す static（→ 7）などで表す
 - **リテラル** `Point { x: 1, y: 2 }`：すべてのフィールドを1回ずつ書く。順序は自由で、書いた順に評価する。`Point { x, y }` は `Point { x: x, y: y }` と同じ
   - if・while の条件式と for の範囲の端では、括弧 `( )`・`[ ]`・実引数・ブロックの外に書けない（`struct literal is not allowed in condition (surround it with parentheses)`。Rust と同じ）
 - **フィールドの参照** `s.x`：s は構造体がある場所（変数・`*p`・`a[i]`・`s.f`）か、`&Point` 型の任意の式（自動で1段だけ参照外しする。`&&Point` は `(*pp).x` と書く）。リテラル・ブロック・if・関数呼び出しの値へも直接書ける（`Point { x: 1, y: 2 }.x`・`f().x`。→ 6.4）
 - **代入・コピー**：`s.x = e;`、`s = t;`、`*p = e;`、`a[i] = e;`、`s.f = e;`。構造体は常にコピーする（Rust で `Copy` を付けた構造体と同じ。ムーブは無い）。評価順・一時領域の規則は配列のコピーと同じ（→ 6）。構造体を返すブロック・if も書ける
 - **比較**はできない（`cannot compare structs`。構造体を要素に持つ配列も同じ。`&Point` どうしの比較はアドレスの比較）
-- **メモリの配置**：フィールドを宣言順に、アラインメント（u8 は 1、i32・u32・bool・char・`()` は 4、それ以外のスカラー・ポインタは 8、配列は要素と同じ、スライス・`&str` は 8、構造体はフィールドの最大値）に揃えて並べ、全体の大きさを構造体のアラインメントの倍数に切り上げる（C・Rust の `#[repr(C)]` と同じ）。`Rect` は 40 バイト
+- **メモリの配置**：フィールドを宣言順に、アラインメント（u8 は 1、i32・u32・bool・char・`()` は 4、それ以外のスカラー・ポインタは 8、配列は要素と同じ、スライス・`&str`・`String` は 8、構造体はフィールドの最大値）に揃えて並べ、全体の大きさを構造体のアラインメントの倍数に切り上げる（C・Rust の `#[repr(C)]` と同じ）。`Rect` は 40 バイト
   - `extern "C"` の関数に `&Point` を渡せる。ただし bool は 4 バイトなので、C の `_Bool` を含む構造体とは配置が一致しない
 - **値渡し・値返し**：fn の仮引数・戻り値に、構造体と、構造体を要素に持つ配列を書ける（`fn add(a: Point, b: Point) -> Point`、`-> [Point; 2]`）。規則は配列の値渡し・値返しと同じ（→ 6）
   - 仮引数は実引数の写しなので、関数の中で書き換えても呼び出し側は変わらない。渡した後の変数も使える（ムーブは無い）

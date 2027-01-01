@@ -6,7 +6,7 @@ import Control.Monad.Trans.State (StateT, evalStateT, gets, modify)
 import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int32)
-import Data.List (isInfixOf, isPrefixOf, sort, sortOn, tails)
+import Data.List (elemIndex, isInfixOf, isPrefixOf, sortOn, tails)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
@@ -221,7 +221,9 @@ data StructDef = StructDef
     sdSize :: Int,
     sdAlign :: Int,
     -- この表を使うソースから使えないフィールド（ほかのソースの構造体の、pub の無いフィールド）
-    sdPrivate :: [String]
+    sdPrivate :: [String],
+    -- String を（入れ子を含めて）値として持つか
+    sdOwnsHeap :: Bool
   }
   deriving (Show, Eq)
 
@@ -300,6 +302,14 @@ alignOf :: Structs -> Type -> Int
 alignOf structs (TArray elemTy _) = alignOf structs elemTy
 alignOf structs (TStruct name) = maybe 1 sdAlign (Map.lookup name structs)
 alignOf _ ty = widthBytes (storageWidth ty)
+
+-- ヒープを持つ型（String と、String を値として含む配列・構造体）か。コピーで中身を複製し、使い終わると解放する（docs/step081.md）
+ownsHeap :: Structs -> Type -> Bool
+ownsHeap structs ty = case ty of
+  TOwnedStr -> True
+  TArray elemTy _ -> ownsHeap structs elemTy
+  TStruct name -> maybe False sdOwnsHeap (Map.lookup name structs)
+  _ -> False
 
 -- 操作スタックに載せず、メモリ上の場所として扱う型（配列・構造体・String）か
 isAggregate :: Type -> Bool
@@ -529,13 +539,13 @@ compile modName imports prog = do
   case Map.keys (Map.intersection ownNames importedNames) of
     (name : _) -> Left ("name already declared in imported file: " ++ name)
     [] -> Right ()
-  (fns, mainPart) <- evalStateT (compileProgram (Decls (Map.union ownSigs importedSigs) structs (scNames scope)) (Map.union ownGlobals importedGlobals) fnDecls) initialState
+  (fns, mainPart, glue) <- evalStateT (compileProgram (Decls (Map.union ownSigs importedSigs) structs (scNames scope)) (Map.union ownGlobals importedGlobals) fnDecls) initialState
   -- fn・static は、アセンブリ上はマングリングしたシンボル名で定義・公開する
   let symbol name = mangle modName name
       public =
         [symbol name | FnDecl Public name _ _ _ <- fnDecls, name /= "main"]
           ++ [symbol name | GlobalDecl Public GStatic name _ _ <- progGlobals prog]
-  Right (CompiledModule statics [(symbol name, retTy, instrs) | (name, retTy, instrs) <- fns] mainPart public)
+  Right (CompiledModule statics ([(symbol name, retTy, instrs) | (name, retTy, instrs) <- fns] ++ glue) mainPart public)
 
 -- 1ソース分の構造体の、フィールドの型を解決する（配置は layoutStructs が決める）。
 -- 型の名前は scope（そのソースから見える構造体）で、配列の長さは同じソースの const（globalDecls）で解決する。
@@ -555,7 +565,6 @@ resolveStructFields owner scope globalDecls structDecls = do
       | otherwise = Right (Map.insert field () seen)
     resolveField lenEnv vis name (fieldVis, field, tyExpr) = do
       ty <- resolveKnownType (scNames scope) lenEnv tyExpr
-      when (ty == TOwnedStr) $ Left ("String cannot be used as a struct field: " ++ field)
       when (vis == Public && fieldVis == Public) $ checkPublicType scope (name ++ "." ++ field) tyExpr
       -- 2スロットの値はポインタ経由で読み書きできない（配列の要素にできないのと同じ）
       Right (fieldVis, field, ty)
@@ -587,7 +596,7 @@ layoutStructs owner resolved = do
               private = [field | (Private, field, _) <- fields, not (ownStruct name)]
               size = alignUp align end
           checkSize (TStruct name) size
-          Right (Map.insert name (StructDef placed (fromInteger size) align private) done')
+          Right (Map.insert name (StructDef placed (fromInteger size) align private (any (\(_, _, ty) -> ownsHeap done' ty) fields)) done')
     ownStruct name = maybe (not ("::" `isInfixOf` name)) (\m -> (m ++ "::") `isPrefixOf` name) owner
     alignUp :: Int -> Integer -> Integer
     alignUp a n = (n + toInteger a - 1) `div` toInteger a * toInteger a
@@ -599,13 +608,15 @@ publicNames prog =
     ++ [name | ExternFn Public name _ _ <- progExterns prog]
     ++ [name | GlobalDecl Public _ name _ _ <- progGlobals prog]
 
-compileProgram :: Decls -> Globals -> [FnDecl] -> CompileM ([(String, Type, [Instr])], Maybe (Type, [Instr]))
+-- 戻り値は (main 以外の fn, main, 複製・解放の関数)。複製・解放の関数の名前は、そのファイルの中だけで使うシンボル名
+compileProgram :: Decls -> Globals -> [FnDecl] -> CompileM ([(String, Type, [Instr])], Maybe (Type, [Instr]), [(String, Type, [Instr])])
 compileProgram decls globals fnDecls = do
   fns <- mapM (compileFnDecl decls globals) fnDecls
   let mainPart = case [(retTy, instrs) | ("main", retTy, instrs) <- fns] of
         (m : _) -> Just m
         [] -> Nothing
-  pure ([fn | fn@(name, _, _) <- fns, name /= "main"], mainPart)
+  glue <- compileGlue (dclStructs decls)
+  pure ([fn | fn@(name, _, _) <- fns, name /= "main"], mainPart, glue)
 
 -- if の分岐ラベル採番用のカウンタを持ち回るモナド。
 -- Env/cursor はブロックやif分岐を抜けるたびに「呼び出し前の値へ巻き戻す」必要がある一方、
@@ -619,13 +630,23 @@ type CompileM = StateT CompileState (Either String)
 data CompileState = CompileState
   { -- 次のラベル番号
     csLabel :: Int,
-    -- 使用中の String の一時値の数と、コンパイル中の関数でのその最大（docs/step080.md 1.3）
-    csTemps :: Int,
-    csMaxTemps :: Int
+    -- 使用中の、ヒープを持つ型の一時値（後に割り当てたものから）
+    csTemps :: [Temp],
+    -- 今の単位（文など）で、内側の単位も含めて使った一時値の領域の端と、コンパイル中の関数でのその端（仮のオフセット）
+    csReached :: Int,
+    csLowest :: Int,
+    -- 使った複製・解放の関数（使った順）
+    csGlue :: [(GlueKind, Type)]
   }
 
+-- 一時値の (オフセット, 型, 大きさ)
+type Temp = (Int, Type, Int)
+
+-- 型ごとに生成する関数の種類（docs/step081.md 1.1）
+data GlueKind = GlueClone | GlueDrop deriving (Eq)
+
 initialState :: CompileState
-initialState = CompileState 0 0 0
+initialState = CompileState 0 [] tempBase tempBase []
 
 -- 新しい一意なラベル名を払い出す（.L はGASのローカルラベル慣習に合わせたプレフィックス）
 freshLabel :: String -> CompileM String
@@ -635,26 +656,22 @@ freshLabel prefix = do
   -- pTraceShowM ("freshLabel" :: String, ".L" ++ prefix ++ show n)
   pure (".L" ++ prefix ++ show n)
 
--- String の一時値の領域。関数ごとに番号で割り当て、フレームの最後に置く。位置は関数全体の大きさで決まるので、
+-- ヒープを持つ型の一時値の領域。関数ごとに割り当て、フレームの最後に置く。位置は関数全体の大きさで決まるので、
 -- コンパイル中は実際の変数と重ならない仮のオフセットを使い、最後に placeTemps が置き換える
 tempBase :: Int
 tempBase = negate (2 ^ (40 :: Int))
 
-strSize :: Int
-strSize = 24
-
-tempOffset :: Int -> Int
-tempOffset k = tempBase - strSize * (k + 1)
-
 isTempOffset :: Int -> Bool
 isTempOffset off = off < tempBase
 
--- 一時値の領域を1つ割り当てる。それを使う文などの終わり（withTemps）で解放される
-allocTemp :: CompileM Int
-allocTemp = do
-  k <- gets csTemps
-  modify (\s -> s {csTemps = k + 1, csMaxTemps = max (csMaxTemps s) (k + 1)})
-  pure (tempOffset k)
+-- 型 ty の一時値の領域を1つ割り当てる。それを使う文などの終わり（withTemps）で解放される。
+-- 同じ単位の中で内側の単位が使った場所は避ける（始めに 0 にした容量の位置に、別の型の値の残りが重ならないように。docs/step081.md 1.3）
+allocTemp :: Ctx -> Type -> CompileM Int
+allocTemp ctx ty = do
+  let size = stackBytes (ctxStructs ctx) ty
+  off <- gets (subtract size . csReached)
+  modify (\s -> s {csTemps = (off, ty, size) : csTemps s, csReached = off, csLowest = min off (csLowest s)})
+  pure off
 
 -- 仮のオフセットを、ローカル変数などの領域の下の実際の位置に置き換える
 placeTemps :: [Instr] -> [Instr]
@@ -671,34 +688,115 @@ placeTemps instrs = map place instrs
     place (LoadAddr off) = LoadAddr (reloc off)
     place i = i
 
--- String の一時値を解放する単位（文・条件・末尾式）をコンパイルする。(結果, 始めに置く命令列, 終わりに置く命令列) を返す。
+-- ヒープを持つ型の一時値を解放する単位（文・条件・末尾式）をコンパイルする。(結果, 始めに置く命令列, 終わりに置く命令列) を返す。
 -- 始めに容量を 0 にしておくので、評価されなかった一時値も終わりで一律に解放してよい（docs/step080.md 1.2・1.3）
 openTemps :: CompileM a -> CompileM (a, [Instr], [Instr])
 openTemps act = do
   before <- gets csTemps
+  reached <- gets csReached
+  modify (\s -> s {csReached = case before of (off, _, _) : _ -> off; [] -> tempBase})
   result <- act
-  after <- gets csTemps
-  modify (\s -> s {csTemps = before})
-  let offs = map tempOffset [before .. after - 1]
-  pure (result, concatMap clearStr offs, concatMap dropLocal (reverse offs))
+  temps <- gets (\s -> take (length (csTemps s) - length before) (csTemps s))
+  modify (\s -> s {csTemps = before, csReached = min reached (csReached s)})
+  drops <- dropTemps temps
+  pure (result, concatMap clearTemp (reverse temps), drops)
 
 withTemps :: CompileM [Instr] -> CompileM [Instr]
 withTemps act = (\(instrs, clears, drops) -> clears ++ instrs ++ drops) <$> openTemps act
 
--- オフセット off の String を、解放するものの無い状態（容量 0）にする・解放する
-clearStr, dropLocal :: Int -> [Instr]
-clearStr off = [Push 0, Store W64 (off + 16)]
-dropLocal off = [LoadAddr off, ICall bufDropSym 1 1, IPop]
+-- 一時値・変数を、解放するものの無い状態（含まれる String の容量がすべて 0）にする。
+-- String のほかは、先頭の8バイトを 0 にし、8バイトずらした位置へ重ねて写して、全体を 0 で埋める
+clearTemp :: Temp -> [Instr]
+clearTemp (off, TOwnedStr, _) = [Push 0, Store W64 (off + 16)]
+clearTemp (off, _, size) = [Push 0, Store W64 off, LoadAddr off, LoadAddr (off + 8), IMemCopy (size - 8)]
 
--- スコープで宣言した String の変数のオフセット（後に宣言したものから）
-ownedVars :: Map String (Loc, Type) -> [Int]
-ownedVars scope = sort [off | (LLocal off, TOwnedStr) <- Map.elems scope]
+clearLocal :: Ctx -> Type -> Int -> [Instr]
+clearLocal ctx ty off = clearTemp (off, ty, stackBytes (ctxStructs ctx) ty)
 
--- return・break・continue で抜けるとき、番号が from 以降の一時値と、スコープの変数を解放する
-dropOnExit :: Int -> Env -> CompileM [Instr]
-dropOnExit from scopes = do
-  temps <- gets csTemps
-  pure (concatMap dropLocal (map tempOffset (reverse [from .. temps - 1]) ++ concatMap ownedVars scopes))
+dropTemps :: [Temp] -> CompileM [Instr]
+dropTemps temps = dropLocals [(off, ty) | (off, ty, _) <- temps]
+
+-- ローカルの領域にある、ヒープを持つ型の値を順に解放する
+dropLocals :: [(Int, Type)] -> CompileM [Instr]
+dropLocals vars = concat <$> mapM (\(off, ty) -> (\drop' -> LoadAddr off : drop' ++ [IPop]) <$> dropValue ty) vars
+
+-- 操作スタック先頭のアドレスにある、型 ty の値を解放する（アドレスは残す）
+dropValue :: Type -> CompileM [Instr]
+dropValue TOwnedStr = pure [ICall bufDropSym 1 1]
+dropValue ty = (\sym -> [ICall sym 1 1]) <$> useGlue GlueDrop ty
+
+-- srcAddr にある型 ty の値を複製し、dstAddr に作る（どちらもアドレスを積む命令列）
+cloneValue :: Type -> [Instr] -> [Instr] -> CompileM [Instr]
+cloneValue TOwnedStr srcAddr dstAddr = pure (loadStrView srcAddr ++ dstAddr ++ cloneBytes)
+cloneValue ty srcAddr dstAddr = (\sym -> srcAddr ++ dstAddr ++ [ICall sym 2 1, IPop]) <$> useGlue GlueClone ty
+
+-- 型 ty の複製・解放の関数を使うことを記録し、その名前を返す
+useGlue :: GlueKind -> Type -> CompileM String
+useGlue kind ty = do
+  used <- gets csGlue
+  case elemIndex (kind, ty) used of
+    Just i -> pure (glueSym kind i)
+    Nothing -> do
+      modify (\s -> s {csGlue = used ++ [(kind, ty)]})
+      pure (glueSym kind (length used))
+
+glueSym :: GlueKind -> Int -> String
+glueSym GlueClone i = ".Lclone_ty" ++ show i
+glueSym GlueDrop i = ".Ldrop_ty" ++ show i
+
+-- 記録した型の複製・解放の関数を作る。作る途中で、含まれる型の関数が加わることがある
+compileGlue :: Structs -> CompileM [(String, Type, [Instr])]
+compileGlue structs = go 0
+  where
+    go i = do
+      used <- gets (drop i . csGlue)
+      case used of
+        [] -> pure []
+        ((kind, ty) : _) -> do
+          instrs <- glueBody structs kind ty
+          ((glueSym kind i, TUsize, instrs) :) <$> go (i + 1)
+
+-- 複製の関数（コピー元・コピー先のアドレス → 0）と、解放の関数（対象のアドレス → 同じアドレス）の本体。
+-- 配列は前から1要素ずつ処理する（複製した要素が次のコピー元になることを [e; N] の初期化で使う。docs/step081.md 1.2）
+glueBody :: Structs -> GlueKind -> Type -> CompileM [Instr]
+glueBody structs kind ty =
+  (\body -> spill ++ body ++ result) <$> case ty of
+    TArray elemTy len -> do
+      startLabel <- freshLabel "elem_start"
+      endLabel <- freshLabel "elem_end"
+      one <- each elemTy 0
+      let advance slot = Load W64 slot : addOffset (stackBytes structs elemTy) ++ [Store W64 slot]
+      pure $
+        [Push len, Store W64 remaining, Label startLabel, Load W64 remaining, JmpIfZero endLabel]
+          ++ one
+          ++ concatMap advance cursors
+          ++ [Load W64 remaining, Push 1, ISub W64, Store W64 remaining, Jmp startLabel, Label endLabel]
+    TStruct name -> do
+      let fields = maybe [] sdFields (Map.lookup name structs)
+          whole = if kind == GlueClone then [Load W64 src, Load W64 dst, IMemCopy (stackBytes structs ty)] else []
+      (whole ++) . concat <$> sequence [each fieldTy off | (_, off, fieldTy) <- fields, ownsHeap structs fieldTy]
+    _ -> failC ("no heap-owning parts: " ++ typeName ty)
+  where
+    self = -8
+    remaining = -16
+    src = -24
+    dst = -32
+    (spill, cursors, result) = case kind of
+      GlueClone -> ([StoreArg 0 W64 src, StoreArg 1 W64 dst], [src, dst], [Push 0])
+      GlueDrop -> ([StoreArg 0 W64 self, Load W64 self, Store W64 src], [src], [Load W64 self])
+    each partTy off = case kind of
+      GlueClone -> cloneValue partTy (Load W64 src : addOffset off) (Load W64 dst : addOffset off)
+      GlueDrop -> (\drop' -> (Load W64 src : addOffset off) ++ drop' ++ [IPop]) <$> dropValue partTy
+
+-- スコープで宣言した、ヒープを持つ型の変数の (オフセット, 型)（後に宣言したものから）
+ownedVars :: Ctx -> Map String (Loc, Type) -> [(Int, Type)]
+ownedVars ctx scope = sortOn fst [(off, ty) | (LLocal off, ty) <- Map.elems scope, ownsHeap (ctxStructs ctx) ty]
+
+-- return・break・continue で抜けるとき、始めの keep 個を除く一時値と、スコープの変数を解放する
+dropOnExit :: Ctx -> Int -> Env -> CompileM [Instr]
+dropOnExit ctx keep scopes = do
+  temps <- gets (\s -> take (length (csTemps s) - keep) (csTemps s))
+  (++) <$> dropTemps temps <*> dropLocals (concatMap (ownedVars ctx) scopes)
 
 -- 直近の外側ループの continue・break のラベルと、本体の外側の範囲（抜けるときに解放しない、スコープの数と一時値の数）。ループの外側では Nothing であり、
 -- break/continueの使用はコンパイルエラーとなる。
@@ -728,7 +826,7 @@ data Ctx = Ctx
     ctxLoop :: LoopCtx,
     ctxReturn :: ReturnCtx,
     -- 外側の for がたどっている String の変数の場所（本体での追記の検査用。docs/step079.md 1.7）
-    ctxIterating :: [Loc]
+    ctxIterating :: [PlacePath]
   }
 
 -- 文脈の構造体の表
@@ -750,6 +848,7 @@ compileStmtsFrom ctx0 stmts = foldM stmt (ctxEnv ctx0, ctxCursor ctx0, []) stmts
       pure (env', cursor', acc ++ clears ++ instrs ++ case s of SReturn _ -> []; _ -> drops)
     decls = ctxDecls ctx0
     structs = dclStructs decls
+    owns = ownsHeap structs
     at env cursor = ctx0 {ctxEnv = env, ctxCursor = cursor}
     -- let xxx: 型 = ...
     step (env, cursor, acc) (SLet name tyExpr expr) = do
@@ -786,12 +885,12 @@ compileStmtsFrom ctx0 stmts = foldM stmt (ctxEnv ctx0, ctxCursor ctx0, []) stmts
           | slotCount ty == 1 -> pure (DestStatic sym, [StoreGlobal (storageWidth ty) sym])
           | otherwise -> pure (DestStatic sym, [LoadGlobalAddr sym, storeInd ty])
         LConst _ -> failC ("cannot assign to constant: " ++ name)
-      when (ty == TOwnedStr && loc `elem` ctxIterating ctx0) $ failC (iteratingError name)
+      when (owns ty) $ checkNotIterating (at env cursor) (Var name)
       lift (checkNoLocalStore decls env name expr)
       lift (checkNoTempRef decls env expr)
       instrs <-
-        if ty == TOwnedStr
-          then compileStrAssign (at env cursor) dest expr
+        if owns ty
+          then compileOwnedAssign (at env cursor) ty dest expr
           else
             if isAggregate ty
               then -- 配列・構造体全体への代入は末端の値ごとのコピー（右辺が先。docs/step046.md 1.1）
@@ -813,12 +912,12 @@ compileStmtsFrom ctx0 stmts = foldM stmt (ctxEnv ctx0, ctxCursor ctx0, []) stmts
       lift (checkNoTempRef decls env expr)
       -- 左辺の型が配列・構造体なら末端の値ごとのコピー。右辺を先に評価するため、addressOf で左辺を先に評価しない
       lhsTy <- lift (placeType decls env lhs)
-      when (lhsTy == TOwnedStr) $ checkNotIterating (at env cursor) lhs
+      when (owns lhsTy) $ checkNotIterating (at env cursor) lhs
       if isAggregate lhsTy
         then do
           instrs <-
-            if lhsTy == TOwnedStr
-              then compileStrAssign (at env cursor) (DestPlace lhs) expr
+            if owns lhsTy
+              then compileOwnedAssign (at env cursor) lhsTy (DestPlace lhs) expr
               else compileAggregateCopy (at env cursor) lhsTy (DestPlace lhs) expr
           pure (env, cursor, acc ++ instrs)
         else do
@@ -846,8 +945,8 @@ compileStmtsFrom ctx0 stmts = foldM stmt (ctxEnv ctx0, ctxCursor ctx0, []) stmts
     step (env, cursor, acc) (SReturn expr) = do
       (fnName, retTy, endLabel, retDest) <- lift (maybe (Left "return used outside function") Right (ctxReturn ctx0))
       lift (checkNoLocalRef decls fnName env expr)
-      instrs <- compileReturnValue (at env cursor) (concatMap ownedVars env) retTy retDest expr
-      drops <- dropOnExit 0 env
+      instrs <- compileReturnValue (at env cursor) (concatMap (ownedVars ctx0) env) retTy retDest expr
+      drops <- dropOnExit ctx0 0 env
       pure (env, cursor, acc ++ instrs ++ drops ++ [Jmp endLabel])
     -- expr;（letの型注釈省略と同じ規則で型を決めてコンパイルし、値は捨てる）
     -- 値が配列・構造体なら、cursor の下の一時領域へ書き込んで捨てる（docs/step051.md 1.5）
@@ -856,7 +955,7 @@ compileStmtsFrom ctx0 stmts = foldM stmt (ctxEnv ctx0, ctxCursor ctx0, []) stmts
       instrs <- case ty of
         -- 値が () なら、';' の無い with-block 式の文と同じく値を積まない（docs/step063.md 1.4）
         TUnit -> compileUnitExpr (at env cursor) expr
-        TOwnedStr -> allocTemp >>= \off -> compileAggregateInto (at env cursor) ty (DestLocal off) expr
+        _ | owns ty -> allocTemp (at env cursor) ty >>= \off -> compileAggregateInto (at env cursor) ty (DestLocal off) expr
         _ | isAggregate ty -> do
           let off = cursor - stackBytes structs ty
           compileAggregateInto (at env off) ty (DestLocal off) expr
@@ -864,7 +963,7 @@ compileStmtsFrom ctx0 stmts = foldM stmt (ctxEnv ctx0, ctxCursor ctx0, []) stmts
       pure (env, cursor, acc ++ instrs)
 
     -- ループの本体の中の変数と一時値を解放する
-    dropInLoop loop env = dropOnExit (lpTemps loop) (take (length env - lpScopes loop) env)
+    dropInLoop loop env = dropOnExit ctx0 (lpTemps loop) (take (length env - lpScopes loop) env)
 
 -- ブロック式 `{ stmts; t }`：新しいスコープで文の列をコンパイルし、その後の Env/cursor で末尾式を期待型でコンパイルする。
 -- 呼び出し側の Env/cursor は変えないので、スコープアウトとスタック領域の巻き戻しが同時に実現される
@@ -873,7 +972,7 @@ compileBlock ctx expected (stmts, tailExpr) = do
   (env', cursor', instrs) <- compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
   when (isRefType expected) $ lift (checkNoBlockRef (ctxDecls ctx) env' tailExpr)
   tailInstrs <- withTemps (compileExprTyped ctx {ctxEnv = env', ctxCursor = cursor'} expected tailExpr)
-  pure (instrs ++ tailInstrs ++ dropScope env')
+  (\drops -> instrs ++ tailInstrs ++ drops) <$> dropScope ctx env'
   where
     isRefType ty = case ty of
       TPtr _ -> True
@@ -881,16 +980,16 @@ compileBlock ctx expected (stmts, tailExpr) = do
       TStr -> True
       _ -> False
 
--- ブロックの終わりで、そのブロックで宣言した String の変数を解放する（env はブロックの文の列の後の Env）
-dropScope :: Env -> [Instr]
-dropScope env = concatMap dropLocal (concatMap ownedVars (take 1 env))
+-- ブロックの終わりで、そのブロックで宣言した、ヒープを持つ型の変数を解放する（env はブロックの文の列の後の Env）
+dropScope :: Ctx -> Env -> CompileM [Instr]
+dropScope ctx env = dropLocals (concatMap (ownedVars ctx) (take 1 env))
 
 -- 値を使わないブロック（if/whileの本体など）。末尾式は () でなければならず、compileUnitExpr で値を積まずにコンパイルする
 compileUnitBlock :: Ctx -> Body -> CompileM [Instr]
 compileUnitBlock ctx (stmts, tailExpr) = do
   (env', cursor', instrs) <- compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
   tailInstrs <- withTemps (compileUnitExpr ctx {ctxEnv = env', ctxCursor = cursor'} tailExpr)
-  pure (instrs ++ tailInstrs ++ dropScope env')
+  (\drops -> instrs ++ tailInstrs ++ drops) <$> dropScope ctx env'
 
 -- 値が () の式を、値を積まずにコンパイルする（文の位置の with-block 式・値を使わないブロックの末尾式）。
 -- () リテラル・ブロック・if・while は値 0 を積んで捨てるだけの命令を出さず、それ以外は期待型 () でコンパイルして捨てる
@@ -961,7 +1060,7 @@ compileWhile ctx cond body = do
 
 -- ループの本体をコンパイルする前に作る。今のスコープ・一時値は、break・continue で抜けても解放しない
 newLoop :: Ctx -> String -> String -> CompileM Loop
-newLoop ctx startLabel endLabel = Loop startLabel endLabel (length (ctxEnv ctx)) <$> gets csTemps
+newLoop ctx startLabel endLabel = Loop startLabel endLabel (length (ctxEnv ctx)) <$> gets (length . csTemps)
 
 -- for を展開する（値は積まない）。次に渡す値を名前の無いスロットに置き、毎回の先頭で「続きがあるかを調べ、
 -- 次の値をループ変数へ写し、次へ進める」。本体より前に進めるので、continue は while と同じく先頭へ飛べばよく、
@@ -995,18 +1094,36 @@ compileFor ctx name iter body = do
     )
   where
     iterated = case iter of
-      ForEach e -> fst <$> (viewedVar e >>= \x -> lookupVar x (ctxEnv ctx))
+      ForEach e -> viewedString ctx e
       _ -> Nothing
 
--- 文字列の中身を指す式（s.chars()・s.as_bytes()・&s.as_bytes()[1..] など）の元の変数
-viewedVar :: Expr -> Maybe String
-viewedVar e = case e of
-  Var name -> Just name
-  Deref p -> viewedVar p
-  AddrOf (Var name) -> Just name
-  MethodCall recv name _ | name `elem` ["chars", "as_bytes", "as_str"] -> viewedVar recv
-  AddrOf (SliceRange base _ _) -> viewedVar base
+-- 変数から始まる場所：変数の場所・変数名・たどったフィールド（添字は区別せず Nothing とする。docs/step081.md 1.5）
+data PlacePath = PlacePath Loc String [Maybe String]
+
+-- 文字列の中身を指す式（s.chars()・s.as_bytes()・&s.as_bytes()[1..] など）が指す String の場所
+viewedString :: Ctx -> Expr -> Maybe PlacePath
+viewedString ctx e
+  | Right (Just ty) <- inferMaybeType (ctxDecls ctx) (ctxEnv ctx) e, isStringRecv ty = placePath ctx e
+  | otherwise = case e of
+      MethodCall recv name _ | name `elem` ["chars", "as_bytes", "as_str"] -> viewedString ctx recv
+      AddrOf (SliceRange base _ _) -> viewedString ctx base
+      _ -> Nothing
+
+-- 場所の式か、そのアドレスの式（&s・変数 p など）の場所。ポインタの変数 p とその指す先 *p は区別しない
+placePath :: Ctx -> Expr -> Maybe PlacePath
+placePath ctx e = case e of
+  Var name -> (\(loc, _) -> PlacePath loc name []) <$> lookupVar name (ctxEnv ctx)
+  Deref p -> placePath ctx p
+  AddrOf place -> placePath ctx place
+  Index base _ -> placePath ctx base >>= step Nothing
+  SliceRange base _ _ -> placePath ctx base
+  Field base field -> placePath ctx base >>= step (Just field)
   _ -> Nothing
+  where
+    step s (PlacePath loc name steps) = Just (PlacePath loc name (steps ++ [s]))
+
+showPath :: PlacePath -> String
+showPath (PlacePath _ name steps) = name ++ concatMap (maybe "[_]" ('.' :)) steps
 
 -- for の取り出し方（取り出すものの種類によって違う部分）
 data ForSteps = ForSteps
@@ -1127,7 +1244,7 @@ allocParams structs params = (reverse revAssigned, Map.fromList [(n, (LLocal o, 
 -- レジスタからスタックへスピルする（StoreArg）。早期returnと末尾式のフォールスルーは同じ関数末尾ラベルへ合流する
 compileFnDecl :: Decls -> Globals -> FnDecl -> CompileM (String, Type, [Instr])
 compileFnDecl decls globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
-  modify (\s -> s {csTemps = 0, csMaxTemps = 0})
+  modify (\s -> s {csTemps = [], csReached = tempBase, csLowest = tempBase})
   endLabel <- freshLabel "fn_end"
   lift (mapM_ (\(p, _) -> checkNotGlobal p [globals]) paramDecls)
   -- 仮引数・戻り値の型は、配列の長さを解決済みのシグネチャ（buildFnSigs）から取る
@@ -1144,8 +1261,9 @@ compileFnDecl decls globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
       (retDest, bodyCursor) = case retSlot of
         Just slot -> (Just (DestIndirect slot 0), slot)
         Nothing
-          | retTy == TOwnedStr -> (Just (DestLocal (paramCursor - strSize)), paramCursor - strSize)
+          | retTy == TOwnedStr -> (Just (DestLocal mainStr), mainStr)
           | otherwise -> (Nothing, paramCursor)
+      mainStr = paramCursor - stackBytes (dclStructs decls) TOwnedStr
       -- 配列・構造体の仮引数は、渡された先頭アドレスを置く一時スロットをその下に1つずつ取る（docs/step050.md 1.3）
       aggregateSlots = Map.fromList (zip [n | (n, _, ty) <- assigned, isAggregate ty] [bodyCursor - 8, bodyCursor - 16 ..])
       -- 引数の位置はスロットの通し番号（戻り先のアドレスが第1引数。スライスは先頭ポインタと長さで2つ使う。配列・構造体は先頭アドレスの1つ）
@@ -1164,9 +1282,10 @@ compileFnDecl decls globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
       ctx0 = Ctx decls env0 bodyCursor Nothing (Just (name, retTy, endLabel, retDest)) []
   (env1, cursor1, stmtInstrs) <- compileStmtsFrom ctx0 stmts
   lift (checkNoLocalRef decls name env1 tailExpr)
-  tailInstrs <- withTemps (compileReturnValue ctx0 {ctxEnv = env1, ctxCursor = cursor1} (concatMap ownedVars (take 1 env1)) retTy retDest tailExpr)
-  temps <- gets csMaxTemps
-  let instrs = (if temps > 0 then placeTemps else id) (spillInstrs ++ copyInstrs ++ stmtInstrs ++ tailInstrs ++ dropScope env1 ++ [Label endLabel])
+  tailInstrs <- withTemps (compileReturnValue ctx0 {ctxEnv = env1, ctxCursor = cursor1} (concatMap (ownedVars ctx0) (take 1 env1)) retTy retDest tailExpr)
+  drops <- dropScope ctx0 env1
+  lowest <- gets csLowest
+  let instrs = (if lowest < tempBase then placeTemps else id) (spillInstrs ++ copyInstrs ++ stmtInstrs ++ tailInstrs ++ drops ++ [Label endLabel])
       frame = localBytes instrs
   when (frame > maxFrameSize) $
     failC ("stack frame too large: " ++ name ++ " needs " ++ show frame ++ " bytes (maximum is " ++ show maxFrameSize ++ ")")
@@ -1192,8 +1311,8 @@ frameSize instrs = (localBytes instrs + 15) `div` 16 * 16
 
 -- fn から返す値（return の式・末尾式）を積む命令列。配列・構造体を返す fn では、戻り値を戻り先スロットが指す先
 -- （呼び出し側が用意した戻り先）へ書き込み、戻り先のアドレスを積む（epilogue が %rax で返す。docs/step051.md 1.3）。
--- main の String も同じで、epilogue が表示してから解放する。movable は、返した直後に無くなる String の変数（compileAggregateMoving）
-compileReturnValue :: Ctx -> [Int] -> Type -> Maybe AggregateDest -> Expr -> CompileM [Instr]
+-- main の String も同じで、epilogue が表示してから解放する。movable は、返した直後に無くなる変数（compileAggregateMoving）
+compileReturnValue :: Ctx -> [(Int, Type)] -> Type -> Maybe AggregateDest -> Expr -> CompileM [Instr]
 compileReturnValue ctx movable retTy (Just dest) e = (++) <$> compileAggregateMoving movable ctx retTy dest e <*> aggregateDest ctx retTy dest
 compileReturnValue ctx _ retTy _ e = compileExprTyped ctx retTy e
 
@@ -1225,7 +1344,7 @@ checkNoLocalStore :: Decls -> Env -> String -> Expr -> Either String ()
 checkNoLocalStore decls env target expr = case lookupVar target env of
   Just (LStatic _, _) | Just _ <- isLocalRef decls env expr -> Left ("cannot store reference to local variable in static: " ++ target)
   -- 外側の変数に、先に解放される内側の String を指す値を入れる形（docs/step080.md 1.6）
-  Just (LLocal _, _) | Just (RefLocal name TOwnedStr depth) <- refTarget decls env expr, depth > scopeDepth target env -> Left (outlivesError name)
+  Just (LLocal _, _) | Just (RefLocal name ty depth) <- refTarget decls env expr, ownsHeap (dclStructs decls) ty, depth > scopeDepth target env -> Left (outlivesError name)
   _ -> Right ()
 
 -- 添字・フィールドの基底を、配列・構造体である限りたどって行き着く変数（`a` / `a[i]` / `a[i].x` … の a）。
@@ -1267,7 +1386,8 @@ isLocalRef decls env e = case refTarget decls env e of
   Just (RefLocal name _ _) -> Just name
   _ -> Nothing
 
--- 式の値が直接指すもの：ローカル変数（名前・型・スコープの深さ scopeDepth）か、一時値の String
+-- 式の値が直接指すもの：ローカル変数かその一部（変数名・指す先の型・変数のスコープの深さ scopeDepth）か、一時値の String。
+-- String の中身を指す値では、指す先の型を String とする
 data RefTarget = RefLocal String Type Int | RefTemp
 
 -- 変数を宣言したスコープの深さ（外側ほど小さい）
@@ -1277,7 +1397,7 @@ scopeDepth name = length . dropWhile (Map.notMember name)
 -- ブロックの値が、そのブロックの終わりで解放する String を直接指していればエラーとする（docs/step080.md 1.6）
 checkNoBlockRef :: Decls -> Env -> Expr -> Either String ()
 checkNoBlockRef decls env expr = case refTarget decls env expr of
-  Just (RefLocal name TOwnedStr depth) | depth == length env -> Left (outlivesError name)
+  Just (RefLocal name ty depth) | ownsHeap (dclStructs decls) ty, depth == length env -> Left (outlivesError name)
   Just RefTemp -> Left "cannot keep reference to a temporary value"
   _ -> Right ()
 
@@ -1288,7 +1408,7 @@ refTarget :: Decls -> Env -> Expr -> Maybe RefTarget
 refTarget decls env expr = case expr of
   AddrOf place -> case place of
     Var name | Just (LLocal _, ty) <- lookupVar name env -> Just (RefLocal name ty (scopeDepth name env))
-    _ | Just base <- placeBase place -> firstJust (ofAggregate base) (ofView base)
+    _ | Just base <- placeBase place -> firstJust (ofAggregate pointee base) (ofView base)
     _ -> Nothing
   MethodCall {} -> ofView expr
   Block (stmts, tailExpr) ->
@@ -1299,23 +1419,29 @@ refTarget decls env expr = case expr of
   _ -> Nothing
   where
     firstJust a b = maybe b Just a
-    -- ローカルの配列・構造体・String の一部
-    ofAggregate e
+    -- expr がポインタ・スライスのときの、指す先の型
+    pointee = case inferMaybeType decls env expr of
+      Right (Just (TPtr t)) -> t
+      Right (Just (TSlice t)) -> t
+      Right (Just TStr) -> TOwnedStr
+      _ -> TUnit
+    -- ローカルの配列・構造体・String の一部（指す先の型は target）
+    ofAggregate target e
       | Just name <- aggregateRoot decls env e,
         Just (LLocal _, ty) <- lookupVar name env,
         isAggregate ty =
-          Just (RefLocal name ty (scopeDepth name env))
+          Just (RefLocal name target (scopeDepth name env))
       | otherwise = Nothing
     -- String の中身を指す値（s.as_str()・s.as_bytes()・s.as_ptr() と、その部分 s.as_str()[1..]・s.as_bytes()[1..]）
     ofView (MethodCall recv name _)
       | name `elem` ["as_str", "as_bytes", "as_ptr"] =
           case inferMaybeType decls env recv of
             Right (Just TOwnedStr)
-              | isPlaceExpr recv -> ofAggregate recv
+              | isPlaceExpr recv, not (isTemporaryPart decls env recv) -> ofAggregate TOwnedStr recv
               | otherwise -> Just RefTemp
             Right (Just TStr) -> ofView recv
             _ -> Nothing
-    ofView (AddrOf (SliceRange base _ _)) = firstJust (ofAggregate base) (ofView base)
+    ofView (AddrOf (SliceRange base _ _)) = firstJust (ofAggregate TOwnedStr base) (ofView base)
     ofView _ = Nothing
 
 -- ブロック内の宣言だけをたどった Env（型推論・ダングリングの検査用。場所はダミーのローカル変数とする）。
@@ -1441,11 +1567,9 @@ inferTyOf decls env expr = go expr
     -- 要素の型が決まらなければ（全要素が無型リテラル）、要素の型の決まらない配列のまま他と単一化する
     go (ArrayLit es) = do
       elemTy <- foldM (\acc e -> go e >>= unifyInferTy acc) ITIntLit es
-      when (elemTy == ITKnown TOwnedStr) $ Left stringElemError
       Right (arrayInferTy (length es) elemTy)
     go (ArrayRepeat e lenExpr) = do
       elemTy <- go e
-      when (elemTy == ITKnown TOwnedStr) $ Left stringElemError
       n <- evalArrayLen env lenExpr
       Right (arrayInferTy n elemTy)
     -- a[i] の型は配列の要素型（p[i] のように配列へのポインタも自動デリファレンスする）
@@ -2185,21 +2309,7 @@ resolveType env = traverse (evalArrayLen env)
 resolveKnownType :: StructNames -> Env -> TypeExpr -> Either String Type
 resolveKnownType names env tyExpr = do
   checkKnownTypes names tyExpr
-  checkNoStringElems tyExpr
   renameStructs (\name -> Map.findWithDefault name name names) <$> resolveType env tyExpr
-
--- String は配列・スライスの要素にできない（コピーで中身が共有されてしまうため。docs/step078.md 1.6）
-checkNoStringElems :: TypeOf n -> Either String ()
-checkNoStringElems ty = case ty of
-  TPtr t -> checkNoStringElems t
-  TArray TOwnedStr _ -> Left stringElemError
-  TSlice TOwnedStr -> Left stringElemError
-  TArray t _ -> checkNoStringElems t
-  TSlice t -> checkNoStringElems t
-  _ -> Right ()
-
-stringElemError :: String
-stringElemError = "String cannot be used as an array element"
 
 -- 型の大きさも検査する resolveKnownType
 resolveSizedType :: Structs -> StructNames -> Env -> TypeExpr -> Either String Type
@@ -2617,10 +2727,10 @@ compileCompare ctx expected l r allowBool cmp
       case opTy of
         TBool | not allowBool -> failC "type mismatch: expected i32 or i64, found bool"
         TUnit | not allowBool -> failC "type mismatch: expected i32 or i64, found ()"
-        -- 要素の &str・スライスは、バイトで比べると中身でなくアドレスの比較になるので比べられない（docs/step077.md 1.3）
+        -- 要素の &str・スライス・String は、バイトで比べると中身でなくアドレスの比較になるので比べられない（docs/step077.md 1.3）
         _
           | Just elemTy <- comparedElemType opTy,
-            slotCount elemTy > 1 ->
+            slotCount elemTy > 1 || elemTy == TOwnedStr ->
               failC ("cannot compare " ++ typeName opTy ++ " (elements of type " ++ typeName elemTy ++ " cannot be compared)")
         -- Rust で #[derive(PartialEq)] を付けない構造体と同じく比べられない（構造体を要素に持つ配列も）
         _ | containsStruct (fromMaybe opTy (comparedElemType opTy)) -> failC "cannot compare structs"
@@ -2648,14 +2758,14 @@ compileCompare ctx expected l r allowBool cmp
       ri <- compileStrValue ctx r
       pure (li ++ ri ++ instrs)
 
--- for でたどっている String を変更しようとしていればエラーとする（docs/step079.md 1.7）。place は String の場所か &String
+-- for でたどっている String を変更しようとしていればエラーとする（docs/step079.md 1.7・step081.md 1.5）。
+-- place は変更する値の場所か、そのアドレスの式。一方が他方と同じか、他方を含むときに当たる
 checkNotIterating :: Ctx -> Expr -> CompileM ()
-checkNotIterating ctx place = case viewedVar place >>= \x -> (,) x <$> lookupVar x (ctxEnv ctx) of
-  Just (x, (loc, _)) | loc `elem` ctxIterating ctx -> failC (iteratingError x)
+checkNotIterating ctx place = case placePath ctx place of
+  Just path | (iterated : _) <- filter (overlaps path) (ctxIterating ctx) -> failC ("cannot modify " ++ showPath path ++ " while iterating over " ++ (if showPath path == showPath iterated then "it" else showPath iterated))
   _ -> pure ()
-
-iteratingError :: String -> String
-iteratingError name = "cannot modify " ++ name ++ " while iterating over it"
+  where
+    overlaps (PlacePath loc _ steps) (PlacePath loc' _ steps') = loc == loc' && and (zipWith (==) steps steps')
 
 -- s.push_str(t)・s.push(c)。受け手の String のアドレス → 引数の順に評価し、ランタイムの関数を呼ぶ。関数の返す 0 を () とする
 compileAppend :: Ctx -> Expr -> String -> [Expr] -> CompileM [Instr]
@@ -2731,11 +2841,11 @@ aggregateOperand ctx ty e = case e of
   _ -> compileExprTyped ctx ty e >> failC ("array cannot be used as a value: " ++ show e)
 
 -- 配列の式の値を cursor の下の一時領域へ書き込む。戻り値は aggregateOperand と同じ。
--- String は、文の終わりで解放するまで上書きされない領域（allocTemp）に作る
+-- ヒープを持つ型は、文の終わりで解放するまで上書きされない領域（allocTemp）に作る
 aggregateTemp :: Ctx -> Type -> Expr -> CompileM ([Instr], Int)
-aggregateTemp ctx TOwnedStr e = do
-  off <- allocTemp
-  instrs <- compileAggregateInto ctx TOwnedStr (DestLocal off) e
+aggregateTemp ctx ty e | ownsHeap (ctxStructs ctx) ty = do
+  off <- allocTemp ctx ty
+  instrs <- compileAggregateInto ctx ty (DestLocal off) e
   pure (instrs ++ [LoadAddr off], ctxCursor ctx)
 aggregateTemp ctx ty e = do
   let off = ctxCursor ctx - stackBytes (ctxStructs ctx) ty
@@ -2751,17 +2861,17 @@ compilePlaceAddr ctx ty place = do
 
 -- 実引数を左から順にコンパイルする。配列・構造体の実引数は cursor の下の一時領域に写しを作ってその先頭アドレスを積み、
 -- 後の実引数はその下を cursor にする（後の実引数の評価が写しを壊さないように。docs/step050.md 1.1）
--- 後の実引数が return などで抜けうるときは、抜けるときに解放できるよう、String の写しを一時値の領域（allocTemp）に作る。
--- 渡した String は呼ばれた関数が解放するので、呼び出しの後で容量を 0 にする。戻り値は (実引数を積む命令列, 呼び出しの後の命令列)
+-- 後の実引数が return などで抜けうるときは、抜けるときに解放できるよう、ヒープを持つ型の写しを一時値の領域（allocTemp）に作る。
+-- 渡した値は呼ばれた関数が解放するので、呼び出しの後で容量を 0 にする。戻り値は (実引数を積む命令列, 呼び出しの後の命令列)
 compileCallArgs :: Ctx -> [Type] -> [Expr] -> CompileM ([Instr], [Instr])
 compileCallArgs ctx paramTys args = (\(_, acc, after) -> (acc, after)) <$> foldM compileArg (ctxCursor ctx, [], []) (zip3 paramTys args (drop 1 (tails args)))
   where
     structs = ctxStructs ctx
     compileArg (cursor, acc, after) (ty, arg, rest)
-      | ty == TOwnedStr && any mayExit rest = do
-          off <- allocTemp
+      | ownsHeap structs ty && any mayExit rest = do
+          off <- allocTemp ctx ty
           instrs <- compileAggregateInto ctx {ctxCursor = cursor} ty (DestLocal off) arg
-          pure (cursor, acc ++ instrs ++ [LoadAddr off], after ++ clearStr off)
+          pure (cursor, acc ++ instrs ++ [LoadAddr off], after ++ clearLocal ctx ty off)
       | isAggregate ty = do
           let off = cursor - stackBytes structs ty
           instrs <- compileAggregateInto ctx {ctxCursor = off} ty (DestLocal off) arg
@@ -2784,19 +2894,19 @@ compileCallArgs ctx paramTys args = (\(_, acc, after) -> (acc, after)) <$> foldM
 compileAggregateInto :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
 compileAggregateInto = compileAggregateMoving []
 
--- compileAggregateInto と同じ。ただし movable は、式を評価した直後に無くなる String の変数のオフセットで、
+-- compileAggregateInto と同じ。ただし movable は、式を評価した直後に無くなる、ヒープを持つ型の変数（オフセットと型）で、
 -- 値がその変数そのもの（ブロック・if の末尾式を含む）なら、複製せずに写して変数の容量を 0 にする（docs/step080.md 1.4）
-compileAggregateMoving :: [Int] -> Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
+compileAggregateMoving :: [(Int, Type)] -> Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
 compileAggregateMoving movable ctx ty dest e = case e of
   Var name
-    | ty == TOwnedStr, Just (LLocal off, TOwnedStr) <- lookupVar name (ctxEnv ctx), off `elem` movable -> moveStr ctx off dest
+    | Just (LLocal off, varTy) <- lookupVar name (ctxEnv ctx), varTy == ty, (off, ty) `elem` movable -> moveLocal ctx ty off dest
   Block (stmts, tailExpr) -> do
     (env', cursor', instrs) <- compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
-    tailInstrs <- withTemps (compileAggregateMoving (movable ++ concatMap ownedVars (take 1 env')) ctx {ctxEnv = env', ctxCursor = cursor'} ty dest tailExpr)
-    pure (instrs ++ tailInstrs ++ dropScope env')
+    tailInstrs <- withTemps (compileAggregateMoving (movable ++ concatMap (ownedVars ctx) (take 1 env')) ctx {ctxEnv = env', ctxCursor = cursor'} ty dest tailExpr)
+    (\drops -> instrs ++ tailInstrs ++ drops) <$> dropScope ctx env'
   If branches maybeElse -> compileIf ctx (compileAggregateMoving movable ctx ty dest . Block) branches maybeElse
   Call name args -> compileAggregateCall ctx ty dest name args
-  StructLit name inits -> compileStructLit ctx ty dest name inits
+  StructLit name inits -> viaTempIfExits ctx ty dest (map snd inits) (\dest' -> compileStructLit ctx ty dest' name inits)
   PathCall tyName name args -> do
     _ <- lift (pathCallType tyName name args)
     compileNewString ctx ty dest (listToMaybe args)
@@ -2807,7 +2917,8 @@ compileAggregateMoving movable ctx ty dest e = case e of
   Add l r | ty == TOwnedStr -> do
     concats <- lift (isStrConcat ctx l r)
     if concats then compileConcat ctx dest l r else compileAggregateCopy ctx ty dest e
-  _ | isArrayLiteral e -> compileArrayLit ctx ty dest e
+  ArrayLit es -> viaTempIfExits ctx ty dest es (\dest' -> compileArrayLit ctx ty dest' e)
+  ArrayRepeat _ _ -> compileArrayLit ctx ty dest e
   _ -> compileAggregateCopy ctx ty dest e
 
 -- 文字列 e（&str。省略なら空文字列）を複製した String を書き込み先に作る
@@ -2822,16 +2933,7 @@ compileNewString ctx ty dest e = do
 -- l が一時値（連結・関数の戻り値など）なら、書き込み先に直接作るので複製しない（docs/step079.md 1.5）
 -- r が return などで抜けうるときは、作りかけの値を解放できるよう、一時値の領域で作ってから写す（1.5）
 compileConcat :: Ctx -> AggregateDest -> Expr -> Expr -> CompileM [Instr]
-compileConcat ctx dest l r
-  | mayExit r,
-    not (isTemp dest) = do
-      off <- allocTemp
-      instrs <- compileConcat ctx (DestLocal off) l r
-      (instrs ++) <$> moveStr ctx off dest
-  where
-    isTemp (DestLocal off) = isTempOffset off
-    isTemp _ = False
-compileConcat ctx dest l r = do
+compileConcat ctx dest0 l r = viaTempIfExits ctx TOwnedStr dest0 [l, r] $ \dest -> do
   leftTy <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) l)
   leftInstrs <-
     if leftTy == TOwnedStr
@@ -2841,24 +2943,39 @@ compileConcat ctx dest l r = do
   rightInstrs <- compileStrValue ctx r
   pure (leftInstrs ++ destAddr ++ rightInstrs ++ appendBytes ++ [IPop])
 
--- String への代入。右辺を一時領域に作り終えてから、代入先の元の領域を解放し、写す（右辺が代入先の中身を使ってよい）。
+-- ヒープを持つ型 ty の値を、parts を順に評価しながら書き込み先に作る。2つ目以降が return などで抜けうるときは、
+-- 作りかけの値を解放できるよう、一時値の領域で作ってから写す（docs/step080.md 1.5・step081.md 1.3）
+viaTempIfExits :: Ctx -> Type -> AggregateDest -> [Expr] -> (AggregateDest -> CompileM [Instr]) -> CompileM [Instr]
+viaTempIfExits ctx ty dest parts build
+  | ownsHeap (ctxStructs ctx) ty && any mayExit (drop 1 parts) && not (isTemp dest) = do
+      off <- allocTemp ctx ty
+      instrs <- build (DestLocal off)
+      (instrs ++) <$> moveLocal ctx ty off dest
+  | otherwise = build dest
+  where
+    isTemp (DestLocal off) = isTempOffset off
+    isTemp _ = False
+
+-- ヒープを持つ型の代入。右辺を一時領域に作り終えてから、代入先の元の中身を解放し、写す（右辺が代入先の中身を使ってよい）。
 -- 代入先のアドレスの計算が return などで抜けうるときは、右辺を一時値の領域に作る（docs/step080.md 1.5）
-compileStrAssign :: Ctx -> AggregateDest -> Expr -> CompileM [Instr]
-compileStrAssign ctx dest e = do
-  let destExits = case dest of
+compileOwnedAssign :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
+compileOwnedAssign ctx ty dest e = do
+  let size = stackBytes (ctxStructs ctx) ty
+      destExits = case dest of
         DestPlace place -> mayExit place
         _ -> False
-  off <- if destExits then allocTemp else pure (ctxCursor ctx - strSize)
+  off <- if destExits then allocTemp ctx ty else pure (ctxCursor ctx - size)
   let ctx' = if destExits then ctx else ctx {ctxCursor = off}
-  instrs <- compileAggregateInto ctx' TOwnedStr (DestLocal off) e
-  destAddr <- aggregateDest ctx' TOwnedStr dest
-  pure (instrs ++ [LoadAddr off] ++ destAddr ++ [ICall bufDropSym 1 1, IMemCopy strSize] ++ (if destExits then clearStr off else []))
+  instrs <- compileAggregateInto ctx' ty (DestLocal off) e
+  destAddr <- aggregateDest ctx' ty dest
+  dropOld <- dropValue ty
+  pure (instrs ++ [LoadAddr off] ++ destAddr ++ dropOld ++ [IMemCopy size] ++ (if destExits then clearLocal ctx ty off else []))
 
--- オフセット off の String を、複製せずに書き込み先へ移す。元の変数・一時値は、解放するものの無い状態にする
-moveStr :: Ctx -> Int -> AggregateDest -> CompileM [Instr]
-moveStr ctx off dest = do
-  destAddr <- aggregateDest ctx TOwnedStr dest
-  pure ([LoadAddr off] ++ destAddr ++ [IMemCopy strSize] ++ clearStr off)
+-- オフセット off の、ヒープを持つ型の値を、複製せずに書き込み先へ移す。元の変数・一時値は、解放するものの無い状態にする
+moveLocal :: Ctx -> Type -> Int -> AggregateDest -> CompileM [Instr]
+moveLocal ctx ty off dest = do
+  destAddr <- aggregateDest ctx ty dest
+  pure ([LoadAddr off] ++ destAddr ++ [IMemCopy (stackBytes (ctxStructs ctx) ty)] ++ clearLocal ctx ty off)
 
 -- 操作スタックの [String のアドレス, 先頭アドレス, 長さ] を取り、String の末尾に追記して 0 を積む命令列
 appendBytes :: [Instr]
@@ -2919,7 +3036,14 @@ compileArrayLit ctx ty dest initExpr = do
       first <- writeValue ctx dest 0 elemTy e
       src <- aggregateDest ctx ty dest
       dst <- aggregateDest ctx ty (shiftDest size dest)
-      pure (first ++ if len == 1 then [] else src ++ dst ++ [IMemCopy ((len - 1) * size)])
+      (first ++)
+        <$> if len == 1
+          then pure []
+          else
+            if ownsHeap (ctxStructs ctx) elemTy
+              then -- 要素ごとに中身を複製する（docs/step081.md 1.2）
+                cloneValue (TArray elemTy (len - 1)) src dst
+              else pure (src ++ dst ++ [IMemCopy ((len - 1) * size)])
     _ -> failC "array must be initialized with an array literal"
   where
     lengthMismatch :: Int -> Int -> CompileM a
@@ -3103,11 +3227,10 @@ compileAggregateCopy ctx ty dest src = do
   (srcAddr, cursorSrc) <- if viaTemp then aggregateTemp ctx ty src else aggregateOperand ctx ty src
   -- コピー先のアドレスの計算は、コピー元の一時領域の下で行う
   dstAddr <- aggregateDest ctx {ctxCursor = cursorSrc} ty dest
-  pure $
-    if ty == TOwnedStr && isPlaceExpr src && not viaTemp
-      then -- 場所にある String は中身を複製する。一時値ならほかから使われないので、そのまま写す（docs/step078.md 1.1）
-        loadStrView srcAddr ++ dstAddr ++ cloneBytes
-      else srcAddr ++ dstAddr ++ [IMemCopy (stackBytes (ctxStructs ctx) ty)]
+  if ownsHeap (ctxStructs ctx) ty && isPlaceExpr src && not viaTemp
+    then -- 場所にある値は中身を複製する。一時値ならほかから使われないので、そのまま写す（docs/step078.md 1.1）
+      cloneValue ty srcAddr dstAddr
+    else pure (srcAddr ++ dstAddr ++ [IMemCopy (stackBytes (ctxStructs ctx) ty)])
 
 -- 配列・構造体のコピー先・書き込み先の先頭アドレスを積む命令列
 aggregateDest :: Ctx -> Type -> AggregateDest -> CompileM [Instr]

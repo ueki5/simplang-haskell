@@ -6548,10 +6548,6 @@ main = (setUtf8Encoding >>) . hspec $ do
   describe "String（意味論エラー）" $ do
     let failsWith src err = (src, fmap (const ()) (tokenize src >>= parse >>= compileMain)) `shouldBe` (src, Left err)
     it "置ける場所" $ do
-      "fn main() { let s = [\"a\".to_string()]; }" `failsWith` "String cannot be used as an array element"
-      "fn main() { let s = [String::new(); 3]; }" `failsWith` "String cannot be used as an array element"
-      "fn f(s: &[String]) {} fn main() {}" `failsWith` "String cannot be used as an array element"
-      "struct P { name: String } fn main() {}" `failsWith` "String cannot be used as a struct field: name"
       "const C: String = String::new(); fn main() {}" `failsWith` "invalid type for constant: C"
       "static S: String = \"abc\"; fn main() {}" `failsWith` "type mismatch: expected String, found &str"
       "static T: String = String::new(); static S: String = T; fn main() {}" `failsWith` "initializer of S is not a constant expression"
@@ -6722,7 +6718,6 @@ main = (setUtf8Encoding >>) . hspec $ do
       "let t: &str = \"a\" + \"b\";" `inBody` "type mismatch: expected &str, found String"
       "let t: i64 = s + s;" `inBody` "type mismatch: expected i64, found String"
       "let t = (s + \"a\").as_str();" `inBody` "cannot keep reference to a temporary value"
-      "let t = [s + \"a\"];" `inBody` "String cannot be used as an array element"
       "static S: String = \"a\" + \"b\"; fn main() {}" `failsWith` "initializer of S is not a constant expression"
     it "for でたどっている String への追記" $ do
       "for c in s.chars() { s.push(c); }" `inBody` "cannot modify s while iterating over it"
@@ -6937,6 +6932,148 @@ main = (setUtf8Encoding >>) . hspec $ do
         ("static N: String = String::from(\"" ++ replicate 60000 'a' ++ "\");\nfn f(s: String) -> String { s + \"b\" }\nfn main() -> usize { let n = 0usize; for i in 0..3000 { let s = N; s = f(s); n = n + (s + \"c\").len(); } n }")
         `shouldReturn` (ExitSuccess, "180006000\n")
 
+  describe "String のフィールド・要素（compile・codegen）" $ do
+    let fns src = (\(fs, _, is) -> [(n, i) | (n, _, i) <- fs] ++ [("main", is)]) <$> (tokenize src >>= parse >>= compileMain)
+        glue src = filter (isPrefixOf ".L") . map fst <$> fns src
+        calls name src = fmap (\fs -> [c | (n, is) <- fs, n == name, ICall c _ _ <- is]) (fns src)
+        decls = "struct P { name: String, age: i64 } struct Q { ps: [P; 2], id: i64 } struct R { name: &String, age: i64 }\n"
+    it "使う型の複製・解放の関数だけを、1つずつ加える" $ do
+      glue (decls ++ "fn main() { let a = R { name: &String::new(), age: 1 }; }") `shouldBe` Left "invalid operand for &: not an lvalue: PathCall \"String\" \"new\" []"
+      glue (decls ++ "static N: String = String::new(); fn main() { let a = R { name: &N, age: 1 }; let b = a; let s = N; }") `shouldBe` Right []
+      glue (decls ++ "fn main() { let a = P { name: String::new(), age: 1 }; let b = P { name: String::new(), age: 1 }; }") `shouldBe` Right [".Ldrop_ty0"]
+      glue (decls ++ "fn main() { let a = P { name: String::new(), age: 1 }; let b = a; }") `shouldBe` Right [".Lclone_ty0", ".Ldrop_ty1"]
+      -- 含まれる型の関数（Q → [P; 2] → P）も加わる
+      fmap length (glue (decls ++ "fn f(q: Q) {} fn main() {}")) `shouldBe` Right 3
+    it "返す変数・一時値は複製せず、変数の一部は複製する" $ do
+      let clones src = fmap (length . filter (\c -> "Lclone" `isInfixOf` c || c == ".Lbuf_clone")) (calls "_SL4main1f" (decls ++ src ++ " fn g() -> P { P { name: String::new(), age: 1 } } fn main() {}"))
+      clones "fn f(p: P) -> P { p }" `shouldBe` Right 0
+      clones "fn f(p: P, c: bool) -> P { if c { return p; } let q = g(); { q } }" `shouldBe` Right 0
+      clones "fn f() { let p = g(); p = g(); g(); }" `shouldBe` Right 0
+      clones "fn f(p: P) -> String { p.name }" `shouldBe` Right 1
+      clones "fn f() { let n = g().name; }" `shouldBe` Right 1
+      clones "fn f(p: P) { let q = p; let a = [p, g()]; p = q; }" `shouldBe` Right 3
+
+  describe "String のフィールド・要素（意味論エラー）" $ do
+    let decls = "struct P { name: String, log: String, tags: [String; 2], title: &str, age: i64 }\nfn mk() -> String { String::new() }\nfn mp() -> P { P { name: mk(), log: mk(), tags: [mk(), mk()], title: \"\", age: 1 } }\nfn g(s: &str) -> &str { s }\n"
+        check src = tokenize (decls ++ src) >>= parse >>= compileMain
+        body src = "fn main() { let p = mp(); let a = [mk(), mk()]; let r: &str = \"\"; let q = &p; " ++ src ++ " }"
+        failsWith src err = (src, fmap (const ()) (check (body src))) `shouldBe` (src, Left err)
+        ok src = (src, fmap (const ()) (check (body src))) `shouldBe` (src, Right ())
+        outlives x = "cannot keep reference to local variable outside its block: " ++ x
+        temp = "cannot keep reference to a temporary value"
+    it "型" $ do
+      ok "let b: [String; 2] = [mk(); 2]; let c: &[String] = &b; let d = [[mk(); 2]; 3]; let e = d[1][0] + a[0]; e.len() == 0;"
+      "let b: [String; 3] = a;" `failsWith` "type mismatch: expected [String; 3], found [String; 2]"
+      "let b: [String; 1] = [\"a\"];" `failsWith` "type mismatch: expected String, found &str"
+      "let b = [mk(), \"a\"];" `failsWith` "type mismatch: String and &str"
+      "a[0] = \"a\";" `failsWith` "type mismatch: expected String, found &str"
+      fmap (const ()) (check "struct A { b: [A; 2], s: String } fn main() {}") `shouldBe` Left "recursive struct has infinite size: A"
+      fmap (const ()) (check "extern \"C\" { fn f(p: P); } fn main() {}") `shouldBe` Left "type not allowed in extern function signature: P (f)"
+    it "比較はできない" $ do
+      "a == a;" `failsWith` "cannot compare [String; 2] (elements of type String cannot be compared)"
+      "&a[..] == &a[..];" `failsWith` "cannot compare &[String] (elements of type String cannot be compared)"
+      "p == p;" `failsWith` "cannot compare structs"
+      ok "a[0] == a[1]; p.name < p.log; p.tags[0] == \"a\"; for t in &a { *t == \"a\"; }"
+    it "解放した領域を指す値" $ do
+      "let u = { let t = mp(); t.name.as_str() };" `failsWith` outlives "t"
+      "let u = { let t = mp(); &t };" `failsWith` outlives "t"
+      "let u = { let t = mp(); &t.tags };" `failsWith` outlives "t"
+      "let u = { let t = mp(); &t.tags[0][1..] };" `failsWith` outlives "t"
+      "let u = { let t = [mk()]; &t[..] };" `failsWith` outlives "t"
+      "{ let t = [mk(), mk()]; r = &t[0]; }" `failsWith` outlives "t"
+      "{ let t = mp(); q = &t; }" `failsWith` outlives "t"
+      "let u = mp().name.as_str();" `failsWith` temp
+      "let u = mp().tags[0].as_bytes();" `failsWith` temp
+      "g({ mp().name.as_str() });" `failsWith` temp
+      fmap (const ()) (check "fn f() -> &str { let t = mp(); &t.name } fn main() {}") `shouldBe` Left "cannot return reference to local variable: t"
+      fmap (const ()) (check "fn main() -> &str { let t = mp(); t.tags[0].as_str() }") `shouldBe` Left "cannot return reference to local variable: t"
+    it "近い形でも、解放した領域を指さないものは書ける" $ do
+      ok "let u = { let t = mp(); &t.age }; let v = { let t = mp(); t.title }; let w = { let t = mp(); t.name }; let x = { let t = mp(); &p.name };"
+      ok "g(mp().name.as_str()); mp().tags[0].len(); let n = mp().name; { let t = mp(); r = &p.name; r = t.title; }"
+    it "for でたどっている String の変更は、フィールドまで見て判定する" $ do
+      let over x y = "cannot modify " ++ x ++ " while iterating over " ++ y
+      "for c in p.name.chars() { p.name.push(c); }" `failsWith` over "p.name" "it"
+      "for c in p.name.chars() { p.name = mk(); }" `failsWith` over "p.name" "it"
+      "for c in p.name.chars() { p = mp(); }" `failsWith` over "p" "p.name"
+      "for c in q.name.chars() { *q = mp(); }" `failsWith` over "q" "q.name"
+      "for c in q.name.chars() { (*q).name = mk(); }" `failsWith` over "q.name" "it"
+      "for b in p.tags[0].as_bytes() { p.tags[1] = mk(); }" `failsWith` over "p.tags[_]" "it"
+      "for c in p.tags[0].chars() { p.tags = [mk(), mk()]; }" `failsWith` over "p.tags" "p.tags[_]"
+      "for c in (&a[0][1..]).chars() { a[1].push(c); }" `failsWith` over "a[_]" "it"
+      "for t in &a { for c in t.chars() { *t = mk(); } }" `failsWith` over "t" "it"
+      ok "for c in p.name.chars() { p.log.push(c); p.tags[0].push(c); p.tags = a; p.age = 2; q = &p; }"
+      ok "for t in &a { a[0] = mk(); a = [mk(), mk()]; t.push('a'); } for c in p.title.chars() { p = mp(); } for c in p.name.chars() { let p = mp(); p = mp(); }"
+    it "一時値の一部は変更できない" $ do
+      "mp().name.push('a');" `failsWith` "cannot modify a temporary value"
+      "mp().name = mk();" `failsWith` "cannot assign to a temporary value"
+
+  describe "compile + codegen + gcc（String のフィールド・要素の結合テスト）" $ do
+    let decls =
+          "struct P { name: String, tags: [String; 2], age: i64 }\nstruct Q { id: u8, ps: [P; 2], note: String }\n"
+            ++ "static NS: [String; 3] = [String::from(\"n0\"), String::new(), \"n2\".to_string()];\nstatic SP: P = P { age: 7, tags: [String::from(\"s\"); 2], name: String::from(\"sp\") };\n"
+            ++ "fn mk(s: &str) -> String { s.to_string() }\nfn mp(s: &str) -> P { P { name: mk(s), tags: [mk(\"t0\"), mk(s) + \"1\"], age: 3 } }\n"
+            ++ "fn show(p: &P) -> String { p.name + \"/\" + p.tags[0] + \"/\" + p.tags[1] }\nfn id(p: P) -> P { p }\n"
+            ++ "fn ren(p: P, s: &str) -> P { p.name = mk(s); p.tags[0].push('!'); p }\nfn name(p: P) -> String { p.name }\nfn join(xs: &[String]) -> String { let r = mk(\"\"); for x in xs { r.push_str(x); r.push(','); } r }\n"
+            ++ "fn arr(xs: [String; 2], n: i64) -> [String; 2] { if n == 0 { return xs; } [xs[1], xs[0]] }\nfn two(a: P, b: P) -> i64 { a.age + b.age }\n"
+            ++ "fn litExit(n: i64) -> i64 { let a = [mk(\"a\"), { if n == 1 { return 1; } mk(\"b\") }, { if n == 2 { return 2; } mk(\"c\") }]; let p = P { name: mk(\"x\"), tags: [mk(\"y\"), { if n == 3 { return 3; } mk(\"z\") }], age: { if n == 4 { return 4; } 0 } }; let qs = [[p, { if n == 5 { return 5; } p }], [p; 2]]; a.len() as i64 + 10 }\n"
+            ++ "fn argExit(n: i64) -> i64 { two(mp(\"a\"), { if n == 1 { return 100; } mp(\"b\") }) }\n"
+            ++ "fn dstExit(n: i64) -> String { let a = [mp(\"a\"), mp(\"b\")]; a[{ if n == 1 { return a[0].name; } 1usize }] = mp(\"c\"); a[1].name }\n"
+            -- 内側のブロックが使い終えた領域の残りを、大きさの違う作りかけの値の一部として解放しない
+            ++ "struct D { x: String, y: String, u: i64, v: i64 }\n"
+            ++ "fn reuseExit(n: i64) -> i64 { let r = { [mk(\"0123456789\"), mk(\"k\")][0].len() as i64 } + D { x: mk(\"a\"), y: { if n == 1 { return 1; } mk(\"b\") }, u: 3, v: 4 }.v; r }\n"
+        clean bodies =
+          runValgrind
+            ( decls
+                ++ concat ["fn t" ++ show i ++ "() -> bool {\n" ++ b ++ "\n}\n" | (i, b) <- zip [1 :: Int ..] bodies]
+                ++ "fn main() -> i64 {\n"
+                ++ concat ["if !t" ++ show i ++ "() { return " ++ show i ++ "; }\n" | i <- [1 .. length bodies]]
+                ++ "0\n}"
+            )
+            `shouldReturn` (ExitSuccess, "0\n")
+    it "sample/samp081-0.sl" $
+      (readFile "sample/samp081-0.sl" >>= runValgrind) `shouldReturn` (ExitSuccess, "33\n")
+    it "コピー・代入・自分自身の代入" $
+      clean
+        [ "let p = mp(\"a\"); let q = p; q.name.push('b'); q.tags[1] = mk(\"z\"); show(&p) == \"a/t0/a1\" && show(&q) == \"ab/t0/z\"",
+          "let p = mp(\"a\"); p = p; p.tags = p.tags; p.tags[0] = p.tags[1]; p.name = p.tags[0] + p.name; let r = &p; *r = *r; r.name = r.name; r.tags = [r.tags[1], r.name]; show(&p) == \"a1a/a1/a1a\"",
+          "let a = [mk(\"x\"), mk(\"y\")]; a = [a[1], a[0]]; let t = a[0]; a[0] = a[1]; a[1] = t; let b = a; b[0].push_str(&b[1]); join(&a) == \"x,y,\" && join(&b) == \"xy,y,\"",
+          "let p = mp(\"a\"); let q = Q { id: 1, ps: [p, mp(\"b\")], note: p.name }; let r = q; q.ps[0] = q.ps[1]; r.ps[1].tags = q.ps[0].tags; q = r; show(&q.ps[1]) == \"b/t0/b1\" && show(&q.ps[0]) == \"a/t0/a1\" && q.note == \"a\" && q.id == 1"
+        ]
+    it "[e; N] は要素ごとに別の領域を持つ" $
+      clean
+        [ "let a = [mk(\"x\"); 4]; a[1].push('1'); a[3].push('3'); join(&a) == \"x,x1,x,x3,\"",
+          "let a = [mp(\"p\"); 3]; a[2].name = mk(\"q\"); a[0].tags[1].push('!'); let b = [mk(\"o\"); 1]; show(&a[0]) == \"p/t0/p1!\" && show(&a[1]) == \"p/t0/p1\" && show(&a[2]) == \"q/t0/p1\" && join(&b) == \"o,\"",
+          "let a = [[mk(\"x\"); 2]; 3]; a[1][1] = mk(\"y\"); join(&a[0]) == \"x,x,\" && join(&a[1]) == \"x,y,\" && join(&a[2]) == \"x,x,\""
+        ]
+    it "値渡し・値返しと一時値" $
+      clean
+        [ "let p = mp(\"a\"); let q = ren(p, \"b\"); let r = id(id(ren(q, \"c\"))); show(&p) == \"a/t0/a1\" && show(&q) == \"b/t0!/a1\" && show(&r) == \"c/t0!!/a1\" && name(p) == \"a\" && name(mp(\"d\")) == \"d\"",
+          "let n = mp(\"a\").name; let t = mp(\"b\").tags; let u = mp(\"c\").tags[1]; let l = mp(\"d\").tags[1].len() + [mk(\"e\"), mk(\"fg\")][1].len(); mp(\"g\"); [mk(\"h\"); 3]; P { name: n, tags: t, age: 1 }; n == \"a\" && join(&t) == \"t0,b1,\" && u == \"c1\" && l == 4",
+          "let x = arr([mk(\"a\"), mk(\"b\")], 0); let y = arr(x, 1); arr(y, 0)[0].len() == 1 && join(&x) == \"a,b,\" && join(&y) == \"b,a,\" && two(mp(\"a\"), id(mp(\"b\"))) == 6",
+          "let p = { let t = mp(\"a\"); t.name.push('x'); t }; let q = if p.age == 3 { let u = p; u } else { mp(\"z\") }; let s = { let t = mp(\"b\"); t.tags[0] }; show(&q) == \"ax/t0/a1\" && s == \"t0\"",
+          -- 評価されない一時値
+          "let c = mk(\"1\").len() == 9 && mp(\"a\").age == 3; let d = { let x = mk(\"0123456789\").len(); mp(\"zz\").name.len() + x } > 5 && { mk(\"012345678901234567890123\").len() > 99 } && mp(\"b\").age == 3; !c && !d"
+        ]
+    it "ループ・途中で抜ける形" $
+      clean
+        [ "let n = 0usize; for i in 0..6 { let p = mp(\"ab\"); let a = [p.name, mk(\"c\")]; if i == 1 { continue; } let q = ren(p, \"x\"); if i == 4 { break; } n = n + q.tags[0].len() + a[0].len(); } n == 15",
+          "let n = 0; for i in 0..5 { let a = [mk(\"a\"), { if i == 1 { continue; } mk(\"b\") }]; let p = P { name: a[0], tags: [a[1], { if i == 3 { break; } mk(\"c\") }], age: 1 }; n = n + p.age; } n == 2",
+          "litExit(0) == 13 && litExit(1) == 1 && litExit(2) == 2 && litExit(3) == 3 && litExit(4) == 4 && litExit(5) == 5 && reuseExit(0) == 14 && reuseExit(1) == 1",
+          "argExit(0) == 6 && argExit(1) == 100 && dstExit(0) == \"c\" && dstExit(1) == \"a\"",
+          "let p = mp(\"abc\"); let log = mk(\"\"); for c in p.name.chars() { p.tags[0].push(c); if c == 'b' { break; } } for t in &p.tags { for c in t.chars() { log.push(c); } } for c in mp(\"xy\").name.chars() { log.push(c); } log == \"t0ababc1xy\""
+        ]
+    it "static" $
+      clean
+        [ "let a = NS; NS[1] = mk(\"new\"); NS[0].push('!'); let b = NS; NS = [mk(\"z\"); 3]; join(&a) == \"n0,,n2,\" && join(&b) == \"n0!,new,n2,\" && join(&NS) == \"z,z,z,\"",
+          "let p = SP; SP.name = mk(\"q\"); SP.tags[1].push('2'); let q = SP; SP = id(p); show(&p) == \"sp/s/s\" && show(&q) == \"q/s/s2\" && SP.age == 7 && show(&SP) == \"sp/s/s\""
+        ]
+    it "非公開のフィールドを持つ、別のソースの構造体" $
+      withSystemTempDirectory "simplang-test" $ \dir -> do
+        writeFile (dir </> "lib.sl") "pub struct C { key: String, pub val: [String; 2] }\npub fn make(k: &str) -> C { C { key: k.to_string(), val: [String::from(\"v\"); 2] } }\npub fn key(c: &C) -> String { c.key }"
+        writeFile (dir </> "main.sl") "import \"lib.sl\";\nfn main() -> String { let a = make(\"k\"); let b = a; b.val[0].push('w'); let cs = [a, b]; a = cs[1]; key(&a) + a.val[0] + cs[0].val[0] }"
+        build (BuildOpts [dir </> "main.sl"] (dir </> "out") Link (Just dir)) `shouldReturn` Right ()
+        runValgrindOn (dir </> "out") `shouldReturn` (ExitSuccess, "kvwv\n")
+
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"
@@ -7022,11 +7159,15 @@ compileSourceAndRun = buildAndRun (\binPath -> takeWhile (/= '\n') <$> readProce
 -- （static が持つ領域は、終了時にも指されているので漏れに数えない）。Valgrind が無ければ保留にする。
 -- ただし CI では失敗にし、検査されないまま成功するのを防ぐ（docs/step080.md 1.7）
 runValgrind :: String -> IO (ExitCode, String)
-runValgrind src = do
+runValgrind = buildAndRun runValgrindOn
+
+-- ビルド済みのプログラムを Valgrind で実行する
+runValgrindOn :: FilePath -> IO (ExitCode, String)
+runValgrindOn binPath = do
   valgrind <- findExecutable "valgrind"
   ci <- lookupEnv "CI"
   case (valgrind, ci) of
-    (Just path, _) -> buildAndRun (\binPath -> readProcessWithExitCode path (opts ++ [binPath]) "" >>= checkStarted) src
+    (Just path, _) -> readProcessWithExitCode path (opts ++ [binPath]) "" >>= checkStarted
     (Nothing, Just _) -> expectationFailure "valgrind not found" >> pure (ExitFailure 1, "")
     (Nothing, Nothing) -> pendingWith "valgrind not found (use the devShell)" >> pure (ExitFailure 1, "")
   where
