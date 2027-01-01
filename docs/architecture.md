@@ -79,10 +79,10 @@ data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fs
 type FnSigs  = Map String FnSig             -- fn 名 → シグネチャ
 type Globals = Map String (Loc, Type)       -- const/static 名 → (LConst 値 / LStatic 名, 型)
 data StaticInit = SInt Int | SAddr String Int | SStr [Int]   -- static の初期値の要素：整数 / アドレスの定数（シンボル名, バイトオフセット） / 文字列リテラル（UTF-8 のバイト列）・バイト文字列リテラルの先頭アドレス
-data StaticItem = SVal Width StaticInit | SPad Int   -- 静的領域に並べるもの：格納幅を持つ値 / 構造体のパディング（バイト数）
+data StaticItem = SVal Width StaticInit | SPad Int | SRepeat Int [StaticItem]   -- 静的領域に並べるもの：格納幅を持つ値 / 構造体のパディング（バイト数） / [e; N] の要素1つ分の並びの N 回の繰り返し
 type StaticData = (String, Int, [StaticItem])    -- static の初期値（シンボル名, アラインメント, 値とパディングの列）
 data CompiledModule = CompiledModule { cmStatics :: [StaticData], cmFns :: [(String, Type, [Instr])], cmMain :: Maybe (Type, [Instr]) }  -- fn は (名前, 戻り値の型, 命令列)
-data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | PushStr [Int] | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ。PushStr は文字列リテラル・バイト文字列リテラルのバイト列の先頭アドレスを積む。IDecodeChar はアドレスを取り、次の文字のアドレスと復号した文字を積む）
+data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | Jmp String | JmpDrop String | ICall String Int Int | PushStr [Int] | IPop | LoadGlobal Width String | ...   -- スタックマシンの中間命令（ICall は 名前・引数のスロット数・戻り値のスロット数。JmpDrop は操作スタックを飛び先の深さまで捨ててから飛ぶ。PushStr は文字列リテラル・バイト文字列リテラルのバイト列の先頭アドレスを積む。IDecodeChar はアドレスを取り、次の文字のアドレスと復号した文字を積む。IMemCopy n・IMemEq n は2つのアドレスを取り、n バイトをまとめて写す・比べる）
 ```
 
 ## 4. パーサ
@@ -164,7 +164,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 ### 5.5 場所式とポインタ
 
 - 場所式（`&` の対象・代入の左辺）は `addressOf` が一本化して扱う。認めるのは `Var`、`Deref`、`Index`、`Field` の4種類で、それ以外は `not an lvalue` エラー
-- `addressOf`（と `indexAddr`・`arrayBase`）は、アドレスを積む命令列に加えて**後に使う cursor** を返す。要素・フィールドの基底（`aggregateAddr`）が一時値（関数呼び出し・リテラル・ブロック・if）なら、`aggregateTemp` で cursor の下の一時領域へ作り、その先頭アドレスを基底とする。そのアドレスを使っている間（添字の式の評価、`aggregateOperand` での末端の値の読み出し）は、返された cursor で後の式をコンパイルして一時領域を壊さないようにする。基底が一時値でなければ cursor は変わらない
+- `addressOf`（と `indexAddr`・`arrayBase`）は、アドレスを積む命令列に加えて**後に使う cursor** を返す。要素・フィールドの基底（`aggregateAddr`）が一時値（関数呼び出し・リテラル・ブロック・if）なら、`aggregateTemp` で cursor の下の一時領域へ作り、その先頭アドレスを基底とする。そのアドレスを使っている間（添字の式の評価、`aggregateOperand` の値の読み出し）は、返された cursor で後の式をコンパイルして一時領域を壊さないようにする。基底が一時値でなければ cursor は変わらない
 - `addressOf` に渡す `hint` は参照先の期待型で、型の決まらない配列リテラル（`[1, 2][0]`）の要素の型を決めるのに使う（`fitsType` で合うときだけ採用し、合わなければ既定の i64 とする）
 - 一時値の一部（`isTemporaryPart`。`.x`・`[i]` の基底を配列・構造体である限りさかのぼって一時値に行き着くもの）は、`&` の対象（`checkNotTemporaryPart`）・代入の左辺（`SAssignPlace`）ならエラー
 - `&x` は `LoadAddr off`（static なら `LoadGlobalAddr name`）、`&*p` は `p` の値そのもの、`&a[i]` は要素アドレス、`&s.x` は構造体のアドレス（`p.x` なら `p` の値）にフィールドのオフセットを足したもの（ローカル変数ならコンパイル時に足して `LoadAddr` 1つにする）
@@ -177,21 +177,21 @@ main の有無は `compile` では検査しない（main の無いソースも�
 ### 5.6 配列
 
 - 配列変数の先頭（最下位アドレス）を `off = cursor - stackBytes ty` とし、要素 i は `off + i * stackBytes 要素の型`
-- 配列の配列は、型 `TArray` の入れ子で表す。`stackBytes` は再帰的に求める。コピー・比較・値渡しは、型を末端の値の（先頭からのオフセット, 型）の並びへ平らにした `leaves :: Type -> [Leaf]` の単位で行うので、段数によらない（以下の「要素ごと」は末端の値ごと）
-- 配列リテラル（`compileArrayLit`）は要素ごとに書き込み先へ書き込む。要素が配列なら、書き込み先を `shiftDest` でずらして `compileAggregateInto` を呼ぶ。`[e; N]` は e を1回だけ評価して要素0へ格納し、残りはそこからコピーする
+- 配列の配列は、型 `TArray` の入れ子で表す。`stackBytes` は再帰的に求める。コピー・比較・値渡しは、値の全体を `stackBytes` バイトのまとまりとして扱うので、段数にも要素数にもよらない長さの命令列になる
+- 配列リテラル（`compileArrayLit`）は要素ごとに書き込み先へ書き込む。要素が配列なら、書き込み先を `shiftDest` でずらして `compileAggregateInto` を呼ぶ。`[e; N]` は e を1回だけ評価して要素0へ格納し、残りは1要素ずらした位置への `IMemCopy` で埋める（前から順に写すので、写した要素が次のコピー元になる。docs/step075.md 1.2）
 - 添字の基底は `arrayBase` が解決する：配列（変数・`*p`・`a[i]`・`s.x`・一時値）なら `aggregateAddr` で求めた先頭アドレス、`&[T; N]` 型の式（`p[i]` の自動参照外し）ならその値を先頭アドレスとする。`N` は型から得られる
 - 要素アドレスは `indexAddr` が `基底 + 添字（期待型 usize）+ IBoundsCheck N + Push size; IMul W64; IAdd W64` で計算する（size は `stackBytes 要素の型`）。添字がリテラルならコンパイル時にも範囲を検査する
 - `arrayBase` は長さを `BaseLen`（`StaticLen N` / `DynLen`）で返す。スライスの基底は (先頭ポインタ, 長さ) の2スロットを積み、`indexAddr` は `IBoundsCheckDyn`（積まれた長さと添字を比べ、添字だけを積み直す）で検査する
 - 部分スライス `&a[1..3]` は `AddrOf (SliceRange 基底 開始 終了)`（省略した端は `Nothing`）で、2スロットの値になる。`arrayBase` で基底を、`usize` で両端をコンパイルし、`ISliceRange`（操作スタックの [先頭アドレス, 長さ, 開始, 終了] を [新しい先頭アドレス, 新しい長さ] に置き換える。終了を省略した形では終了を積まない）を続ける。基底が配列なら長さを定数で積むので、配列とスライスを同じ命令で扱える。`ISliceRange` は添字の単位（`SliceUnit`）を持ち、要素なら `SliceElems 大きさ`、`&str` なら `SliceStr`。`&str` は添字の基底にならない（`arrayBase` は受け付けない）ので、値の2スロットを直接積む。リテラルの端は `checkLiteralSliceRange` でコンパイル時にも検査する。`&` の無い `SliceRange` は、パーサ（`autoRef`）が後に添字・範囲・メソッドの続くものに `AddrOf` を補い、残りは `inferTyOf`・`placeType` でエラーにする
-- 配列どうしの `==`・`!=`（`compileArrayCompare`）は、要素ごとに両辺の要素を読んで `ICmpNe` し、`IAdd W64` で足し合わせ、最後に `Push 0; ICmpEq`（`!=` は `ICmpNe`）で bool にする（分岐なしの展開）。両辺の準備と要素の読み出しは `aggregateOperand` が作る：配列変数は要素へ直接（ローカルは `Load`、static は `LoadGlobalAddr` からの `LoadInd`）、場所の式（`*e`・要素が配列の `a[i]`）は `addressOf` でアドレスを1回だけ計算して cursor の下の一時スロットへ退避し、配列リテラルは cursor の下の一時領域へ格納する。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
-- 配列のコピー（`compileAggregateCopy`）は、コピー元の型を検査し（配列リテラル・ブロック・if 以外は `inferMaybeType` で求めてコピー先と比べる）、コピー元の準備（`aggregateOperand`）、コピー先の準備（`aggregateDest`）の順に命令を並べ、要素ごとに「コピー元の要素を読む → コピー先の要素へ書く」を展開する。`aggregateDest` はローカルの配列変数なら要素へ直接 `Store`、static なら `LoadGlobalAddr` からの `StoreInd`、場所の式（`*p`・`a[i]`。`DestPlace`）ならアドレスを1回だけ計算してコピー元の一時領域の下の一時スロットへ退避し、そこからの `StoreInd` を作る。let の初期化（`compileLetInit`）は `compileAggregateInto` で変数の領域へ直接書き込む。配列全体への代入（`SAssign`、左辺の型が配列の `SAssignPlace`）は常に `compileAggregateCopy` で、右辺の配列リテラルは一時領域へ格納してから写す。左辺の型は `placeType` で求め、アドレスの計算は右辺の後に置く。左辺に関数呼び出し・ブロックなどを含む（`mayHaveEffects`）なら、左辺の評価が右辺の変数を書き換えうるので、`aggregateTemp` で右辺を一時領域へ写し終えてから左辺を評価する
+- 配列どうしの `==`・`!=`（`compileArrayCompare`）は、両辺のアドレスを積んで `IMemEq 大きさ` で比べ、最後に `Push 1; ICmpEq`（`!=` は `ICmpNe`）で bool にする。比較できる型にはパディングが無く、等しい値は同じバイト列になるので、バイトで比べてよい（docs/step075.md 1.3）。アドレスは `aggregateOperand` が作る：配列変数は `LoadAddr`・`LoadGlobalAddr`、場所の式（`*e`・要素が配列の `a[i]`）は `addressOf` で1回だけ計算し、配列リテラル・ブロック・if・関数呼び出しは cursor の下の一時領域へ格納してそのアドレスとする。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
+- 配列のコピー（`compileAggregateCopy`）は、コピー元の型を検査し（配列リテラル・ブロック・if 以外は `inferMaybeType` で求めてコピー先と比べる）、コピー元のアドレス（`aggregateOperand`）、コピー先のアドレス（`aggregateDest`）の順に積んで、`IMemCopy 大きさ` で写す。`aggregateDest` は、ローカルなら `LoadAddr`、static なら `LoadGlobalAddr`、場所の式（`*p`・`a[i]`。`DestPlace`）ならコピー元の一時領域の下の cursor で計算したアドレス、戻り先（`DestIndirect`）なら戻り先スロットの値とオフセットの和を積む。let の初期化（`compileLetInit`）は `compileAggregateInto` で変数の領域へ直接書き込む。配列全体への代入（`SAssign`、左辺の型が配列の `SAssignPlace`）は常に `compileAggregateCopy` で、右辺の配列リテラルは一時領域へ格納してから写す。左辺の型は `placeType` で求め、アドレスの計算は右辺の後に置く。左辺に関数呼び出し・ブロックなどを含む（`mayHaveEffects`）なら、左辺の評価が右辺の変数を書き換えうるので、`aggregateTemp` で右辺を一時領域へ写し終えてから左辺を評価する
 - 配列の式の値を書き込み先（宣言中の let の変数か名前の無い一時領域 `DestLocal`、または配列を返す fn の戻り先 `DestIndirect`）へ書き込むのは `compileAggregateInto`：配列リテラルは `compileArrayLit`、関数呼び出しは `compileAggregateCall`、ブロックは文をコンパイルしてから末尾式を再帰で同じ書き込み先へ、if は `compileIf` の各分岐をブロックとして同じ書き込み先へ、それ以外は `compileAggregateCopy`。ブロックの変数は書き込み先の下に置く。末尾式ごとにコピー先の型で検査するので、ブロック・if そのものの型は事前に検査しない。`aggregateOperand` は配列リテラルとブロック・if を cursor の下の一時領域へ `compileAggregateInto` で書き込むので、代入のコピー元と比較のオペランドの両方でブロック・if が使える
 - 比較の被演算子の型（`operandType`）は、片方が配列リテラルなら他方の型に合わせる（両方なら要素の型を `InferTy` のまま単一化し、決まらなければ i64）。どちらも直接の配列リテラルでなければ、`inferTyOf` で求めて `unifyInferTy` で単一化する（ブロック・if の中のリテラルも他方に合わせる）。`inferMaybeType` の `Eq`・`Neq` も同じ判定を使う
 - `e.len()`（`MethodCall`）は、受け手が配列なら `Push N`、配列へのポインタなら式を、要素が配列の `a[i]` ならアドレスを（範囲の検査を含めて）評価して捨ててから `Push N`、スライスの変数なら長さのスロットを `Load`、それ以外のスライスの式なら評価して `INip`（2段目の先頭ポインタを捨てる）。受け手の型の検査は `methodRecvType`
 
 **構造体**は、配列と同じく「メモリ上で扱う型」（`isAggregate`）として、上の仕組みを共用する。
 
-- `leaves` が構造体をフィールドごとの末端の値に分けるので、コピー（`compileAggregateCopy`）はそのまま働く。パディングは末端に含まれないので写さない
+- 構造体のコピー（`compileAggregateCopy`）は配列と同じで、パディングごとまとめて写す
 - 構造体リテラルは `compileStructLit` が、フィールドを書いた順に「書き込み先 + オフセット」へ書き込む。要素・フィールドの書き込みは `writeValue` で配列リテラルと共用する
 - フィールドの (オフセット, 型) は `fieldOfType` が引く。値の読み出し（`compileExprTyped` の `Field`）は、アドレスが `LoadAddr off` だけならローカル変数と同じ `Load`、それ以外は `LoadInd`
 - 値渡し・値返しも配列と同じ仕組み（→ 5.7）で、構造体は大きさによらず先頭アドレスの1スロットで渡し、sret で返す。16 バイト以下の構造体をレジスタで受け渡す SysV ABI とは異なるので、extern の宣言ではエラーにする（docs/step054.md 1.1）
@@ -202,11 +202,11 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 値が操作スタック・引数の位置で占める8バイトのスロットの数を `slotCount :: Type -> Int` で求める（スライスと `&str` は 2、それ以外は 1）。変数の格納場所は `stackBytes`（スライスと `&str` は16バイト。先頭ポインタが `off`、長さが `off+8`）
 - ローカル変数の読み書きは `loadLocal` / `storeLocal` がスロットごとの `Load` / `Store` に展開する（書き込みは最上段の最後のスロットから）。式文はスロット数だけ `IPop` する（型が `()` なら `compileUnitExpr` を使い、値を積まない）
 - 仮引数のスピル（`StoreArg i`）の i はスロットの通し番号で、スライスは2つの引数の位置を使う。レジスタとスタックにまたがって分かれてもよい（Rust と同じ）
-- 配列・構造体（`isAggregate`）の値渡し（以下「配列」は構造体を含む）：呼び出し側は、配列の実引数ごとに cursor の下の一時領域へ `compileAggregateInto` で写しを作り、`LoadAddr 一時領域` を積む（1スロット）。後の実引数はその下を cursor にしてコンパイルする。呼ばれる側（`compileFnDecl`）は、配列の仮引数の先頭アドレスを仮引数の領域の下の一時スロット（仮引数ごとに別）へ `StoreArg i W64` し、すべての引数をスピルした後に、要素ごとに `Load W64 一時スロット`（+ オフセット）・`LoadInd`・`Store` で仮引数の領域へ写す（写す命令列が引数レジスタを壊しうるため）。仮引数はローカルの配列変数（`LLocal`）になり、本体の変数は仮引数の領域の直下から置く（一時スロットは再利用される）
+- 配列・構造体（`isAggregate`）の値渡し（以下「配列」は構造体を含む）：呼び出し側は、配列の実引数ごとに cursor の下の一時領域へ `compileAggregateInto` で写しを作り、`LoadAddr 一時領域` を積む（1スロット）。後の実引数はその下を cursor にしてコンパイルする。呼ばれる側（`compileFnDecl`）は、配列の仮引数の先頭アドレスを仮引数の領域の下の一時スロット（仮引数ごとに別）へ `StoreArg i W64` し、すべての引数をスピルした後に、`Load W64 一時スロット`・`LoadAddr 仮引数の領域`・`IMemCopy` で写す（`IMemCopy` が引数レジスタを壊すため）。仮引数はローカルの配列変数（`LLocal`）になり、本体の変数は仮引数の領域の直下から置く（一時スロットは再利用される）
 - 配列・構造体の値返し（sret。以下「配列」は構造体を含む）：配列を返す fn は、呼び出し側が用意した戻り先のアドレスを隠し引数（第1引数、スロット 0）で受け取り、通常の引数は1つずつ後ろへずれる。呼ばれる側（`compileFnDecl`）は戻り先のアドレスを仮引数の領域の下の戻り先スロットへ `StoreArg 0 W64` し（本体の変数はその下から置く）、末尾式・`return` の式（`compileReturnValue`）を `compileAggregateInto` で `DestIndirect 戻り先スロット 0`（2つ目は戻り先の先頭からのオフセット）へ書き込んでから `Load W64 戻り先スロット` を積む（1スロットの値として `epilogueRet` が `%rax` で返す。codegen は変えない）。`ReturnCtx` は戻り先スロットを持つ。呼び出し（`compileAggregateCall`。`compileAggregateInto` が関数呼び出しのときに呼ぶ）は、書き込み先のアドレス（`LoadAddr off` か `Load W64 戻り先スロット`）・通常の実引数の順に積み、`ICall sym (n + 1) 1` の後に戻ってきたアドレスを `IPop` で捨てる。書き込み先は名前から触れない領域に限るので、`let a = f();` は a の領域、代入・比較・実引数・式文（`SExpr` の値が配列なら一時領域へ `compileAggregateInto` して捨てる）は一時領域（`aggregateOperand`）を戻り先にする
 - 呼び出しは `ICall 名前 引数のスロット数 戻り値のスロット数`。fn の命令列は戻り値の型と一緒に codegen へ渡す（`cmFns`）
 - 期待型が `TSlice T` で、式の推論型が `TPtr (TArray T N)` なら、`compileExprTyped` の入口で式を配列へのポインタとしてコンパイルし `Push N` を続ける（unsized coercion。型推論 `inferMaybeType` では変換しない）
-- 配列の要素・構造体のフィールドに置いたスライス・`&str` は、`leaves` が usize 2つ（オフセット 0 と 8）に分けるので、コピー・値渡し・値返しは他の値と同じ展開で済む。式の値を書き込む `writeValue` は、後ろのスロットから順に書き込む
+- 配列の要素・構造体のフィールドに置いたスライス・`&str` は、16 バイトの値として、配列・構造体ごとまとめて写される。式の値を書き込む `writeValue` は、ローカルの領域なら `storeLocal`、戻り先なら `storeInd` を使う
 - スライス・`&str` へのポインタ（`isSlotsPtr`）は、添字（`arrayBase`）とメソッド（`methodRecvType`）で1段だけ `Deref` を補う
 - スライスどうしの比較（要素に持つ配列を含む。`arrayLeafType` で判定する）は `compileCompare` でエラー、main の戻り値のスライスは `buildFnSigs` でエラーにする
 - let の初期化（`compileLetInit`）で、配列の要素型が2スロットの型（型注釈の無い `let a = [s, t];` で推論されたもの）ならエラーにする（配列の要素は1スロットが前提）
@@ -235,7 +235,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 定数式は `checkConstExpr` が AST で検査する（リテラル・変数参照・単項/二項演算・キャストのみ。static の参照は不可）
 - const は `evalConst` が依存する const を深さ優先で先に評価する（評価中の const に戻ってきたら循環エラー）。参照できるのは同じソースの const だけ
 - 評価は、評価済みの const だけを含む Env で `compileExprTyped` にかけて命令列にし、VM（`run`、→ 8）で実行する。型検査・ラップアラウンドは通常の式と同じになる。結果は型の正規形（i32 は符号拡張、u8・u32 はゼロ拡張）に揃える
-- static の配列は要素ごとに評価する（`[e; N]` は e を1回評価して N 個並べる。配列の配列は末端の値の並びへ平らにする）。構造体はフィールドごとに評価する。リテラルの検査（`structLitPlaces`）は fn の中の `compileStructLit` と共用する
+- static の配列は要素ごとに評価する（`[e; N]` は e を1回評価し、要素1つ分の並びを N 回繰り返す `SRepeat` にする。要素を並べて書いた配列は末端の値の並びへ平らにする）。構造体はフィールドごとに評価する。リテラルの検査（`structLitPlaces`）は fn の中の `compileStructLit` と共用する
 - `evalStatic` は末端の値を（先頭からのオフセット, 格納サイズ, 値）の並びとして求め、オフセットの順に並べて、隙間と末尾をパディング（`SPad`）で埋める。codegen は構造体の配置を知らなくてよい
 - スライス・`&str` は、先頭アドレスと長さの2つの `SVal W64` にする。`&str` の先頭アドレスは `SStr バイト列` で、codegen が `PushStr` と同じ文字列リテラルの表からラベルを引く（同じ内容の文字列は fn の中のものとも共有する）。スライスは `evalSliceConst` が static の配列のアドレスの定数として評価し、長さは型から得る。バイト文字列リテラルの先頭アドレスは、ポインタ・スライスのどちらの static でも `SStr バイト列` にする（`evalStaticAddr`）
 - スライス・`&str` の static の読み書きは、`LoadGlobalAddr S` と `LoadIndSlots`・`StoreIndSlots`（`LoadGlobal`・`StoreGlobal` は1スロットの値だけ）
@@ -271,7 +271,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - **main**：他の fn と同じく `compileFnDecl` でコンパイルするが、`ret` の代わりに戻り値を型に応じたフォーマットで `printf` して終了するエピローグで終わる（`epilogue`）。char はエピローグの中で UTF-8 に符号化し、`&str` と同じ書式で表示する。そのため main は呼び出せない
 - **シンボル名（名前マングリング）**：fn（main を除く）・static は `mangle modName name` = `_SL` ＋ 長さ付きのモジュール名 ＋ 長さ付きの名前（数字か `_` で始まる要素は長さの後に区切りの `_` を挟む。Rust の v0 方式と同じ）。モジュール名はソースの basename の `-` を `_` に置き換えたもの（`moduleName`。英数字と `_` 以外が残ればエラー）。ユーザーのシンボルはすべて `_SL` で始まるので、ランタイムが呼ぶ libc の `puts`/`exit`/`printf` と衝突しない（docs/step039.md）
 - **シンボル**：pub の fn・static と main だけを `.globl` で公開する（`codegen` が `cmPublic` を受け取る）。非公開の fn・static はファイルローカルなシンボルになり、ほかのオブジェクトと同名でも衝突しない。`call` の対象や参照した static が未定義なら外部参照になる。`.L` ラベル（rodata の `.Lfmt64` 等を含む）はファイルローカルで、ユーザーのシンボルと衝突しない
-- **static**：`.data` セクションに（pub なら `.globl` と）`.balign`・`.quad`（64bit）／`.long`（32bit）／`.byte`（8bit）で初期値を（同じ幅の値が続く間は1行にまとめて）、`.zero` でパディングを置き（`dataSection`。アドレスの定数は `.quad X` / `.quad T+16` と書き、PIE でもロード時の再配置で解決される）、RIP 相対（`name(%rip)`）で読み書きする。32bit の読み出しは `movslq` で、u32 は `loadFixup` でゼロ拡張し直す。8bit は `movzbq` で読み、`movb` で書く
+- **static**：`.data` セクションに（pub なら `.globl` と）`.balign`・`.quad`（64bit）／`.long`（32bit）／`.byte`（8bit）で初期値を（同じ幅の値が続く間は1行にまとめて）、`.zero` でパディングを置き（`dataSection`。`SRepeat` は、すべて 0 なら `.zero`、1つの整数なら `.fill`、それ以外は `.rept` … `.endr`。docs/step075.md 1.4。アドレスの定数は `.quad X` / `.quad T+16` と書き、PIE でもロード時の再配置で解決される）、RIP 相対（`name(%rip)`）で読み書きする。32bit の読み出しは `movslq` で、u32 は `loadFixup` でゼロ拡張し直す。8bit は `movzbq` で読み、`movb` で書く
 - **共通部**：エラー処理（`.Ldiv_zero_error`、`.Lindex_error`、`.Lslice_error`、`.Lstr_boundary_error`：メッセージを `puts` して `exit(1)`。`runtimeErrors`）と rodata（`rodataSection`）はファイルごとに1回出力する。末尾にスタックを実行不可にする `.note.GNU-stack` を置く
 - **文字列リテラル・バイト文字列リテラル**：`codegen` がファイル内の `PushStr` のバイト列を出現順に集め（同じ内容は1つにまとめる）、`.LstrLit0`・`.LstrLit1`… のラベルを振って `.rodata` に `.byte …, 0`（末尾に NUL）で置く（`strLitSection`。`.s` は常に ASCII になる）。`genBody` はバイト列からラベルを引く関数を受け取り、`PushStr` を `leaq .LstrLitN(%rip), %rax` にする
 - **main の &str**：`printf("%.*s\n", 長さ, 先頭ポインタ)` で表示する（`.LfmtStr`）

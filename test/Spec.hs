@@ -1555,10 +1555,9 @@ main = (setUtf8Encoding >>) . hspec $ do
             TyInt Unsigned W32,
             [ Push 5,
               Store W32 (-12),
-              Load W32 (-12),
-              Store W32 (-8),
-              Load W32 (-12),
-              Store W32 (-4),
+              LoadAddr (-12),
+              LoadAddr (-8),
+              IMemCopy 8,
               LoadAddr (-12),
               Push 0,
               IBoundsCheck 3,
@@ -2330,7 +2329,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "static X: i64 = 1;\nfn f() -> &i64 { &X }\nfn main() -> i64 { *f() }" `shouldSatisfy` isRight
     it "compileはstaticの初期値を返す" $
       compileStatics "const N: i32 = 2;\nstatic A: [i32; 3] = [1, -N, 3];\nstatic B: u32 = 4294967295;\nstatic C: bool = true;\nstatic D: [i64; 3] = [7; 3];"
-        `shouldBe` Right [flat (sym "A") W32 (map SInt [1, -2, 3]), flat (sym "B") W32 ([SInt 4294967295]), flat (sym "C") W32 ([SInt 1]), flat (sym "D") W64 (map SInt [7, 7, 7])]
+        `shouldBe` Right [flat (sym "A") W32 (map SInt [1, -2, 3]), flat (sym "B") W32 ([SInt 4294967295]), flat (sym "C") W32 ([SInt 1]), (sym "D", 8, [SRepeat 3 [SVal W64 (SInt 7)]])]
     it "importしたconst/staticを参照できる" $
       (tokenize "fn main() -> i64 { N + X }" >>= parse >>= compile testModule noImports {impGlobals = Map.fromList [("N", (LConst 4, TyInt Signed W64)), ("X", (LStatic "X", TyInt Signed W64))]})
         `shouldBe` Right (CompiledModule [] [] (Just (TyInt Signed W64, [Push 4, LoadGlobal W64 "X", IAdd W64, Label ".Lfn_end0"])) [])
@@ -2485,7 +2484,7 @@ main = (setUtf8Encoding >>) . hspec $ do
           ]
     it "32bitの配列の要素のオフセットは4バイト単位" $
       compileStatics "const I: usize = 1;\nstatic T: [u32; 3] = [0u32; 3];\nstatic P: &u32 = &T[I + 1];"
-        `shouldBe` Right [flat (sym "T") W32 (map SInt [0, 0, 0]), flat (sym "P") W64 ([SAddr (sym "T") 8])]
+        `shouldBe` Right [(sym "T", 4, [SRepeat 3 [SVal W32 (SInt 0)]]), flat (sym "P") W64 ([SAddr (sym "T") 8])]
     it "ポインタの配列とポインタへのポインタ" $
       compileStatics "static A: i64 = 1;\nstatic B: i64 = 2;\nstatic PS: [&i64; 2] = [&A, &B];\nstatic P: &i64 = &B;\nstatic PP: &&i64 = &P;\nstatic QS: [&i64; 2] = [&A; 2];"
         `shouldBe` Right
@@ -2494,7 +2493,7 @@ main = (setUtf8Encoding >>) . hspec $ do
             flat (sym "PS") W64 ([SAddr (sym "A") 0, SAddr (sym "B") 0]),
             flat (sym "P") W64 ([SAddr (sym "B") 0]),
             flat (sym "PP") W64 ([SAddr (sym "P") 0]),
-            flat (sym "QS") W64 ([SAddr (sym "A") 0, SAddr (sym "A") 0])
+            (sym "QS", 8, [SRepeat 2 [SVal W64 (SAddr (sym "A") 0)]])
           ]
     it "後で宣言したstaticのアドレスも書ける" $
       compileStatics "static P: &bool = &B;\nstatic B: bool = true;"
@@ -3420,7 +3419,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileSource "const N: usize = 4;\nfn main() -> i64 {\nlet a: [i64; N] = [0; 4];\nlet p: &[i64; 4] = &a;\np[3]\n}" `shouldSatisfy` isRight
     it "staticの型と初期値の長さをconstで書ける" $
       compileStatics "const N: usize = 3;\nstatic T: [i32; N + 1] = [9; N + 1];\nfn main() {}"
-        `shouldBe` Right [flat (sym "T") W32 (replicate 4 (SInt 9))]
+        `shouldBe` Right [(sym "T", 4, [SRepeat 4 [SVal W32 (SInt 9)]])]
     it "externの宣言の長さをconstで書ける" $
       compileSource "const N: usize = 2;\nextern \"C\" { fn g(p: &[i64; N]) -> i64; }\nfn main() -> i64 {\nlet a: [i64; 2] = [1, 2];\ng(&a)\n}" `shouldSatisfy` isRight
 
@@ -3898,10 +3897,7 @@ main = (setUtf8Encoding >>) . hspec $ do
   describe "配列の比較（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
         mainInstrs src = (\(_, _, instrs) -> instrs) <$> compileSource src
-        runMain src = mainInstrs src >>= run . filter (not . isLabel)
-        isLabel (Label _) = True
-        isLabel _ = False
-    it "ローカルの配列どうしは要素ごとにICmpNeしてIAddで足し、0と比べる" $
+    it "ローカルの配列どうしは、両方のアドレスを積んでIMemEqで比べる" $
       mainInstrs "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 3];\na == b\n}"
         `shouldBe` Right
           [ Push 1,
@@ -3912,21 +3908,17 @@ main = (setUtf8Encoding >>) . hspec $ do
             Store W64 (-32),
             Push 3,
             Store W64 (-24),
-            Load W64 (-16),
-            Load W64 (-32),
-            ICmpNe,
-            Load W64 (-8),
-            Load W64 (-24),
-            ICmpNe,
-            IAdd W64,
-            Push 0,
+            LoadAddr (-16),
+            LoadAddr (-32),
+            IMemEq 16,
+            Push 1,
             ICmpEq,
             Label ".Lfn_end0"
           ]
-    it "!= は最後にICmpNeで0と比べる" $
-      fmap (drop 15) (mainInstrs "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 3];\na != b\n}")
-        `shouldBe` Right [Push 0, ICmpNe, Label ".Lfn_end0"]
-    it "*eは1回だけ評価し、先頭アドレスを一時スロットに置く" $
+    it "!= は最後にICmpNeで1と比べる" $
+      fmap (drop 11) (mainInstrs "fn main() -> bool {\nlet a = [1, 2];\nlet b = [1, 3];\na != b\n}")
+        `shouldBe` Right [Push 1, ICmpNe, Label ".Lfn_end0"]
+    it "*eは1回だけ評価し、そのアドレスを使う" $
       mainInstrs "fn main() -> bool {\nlet a: [i32; 2] = [1, 2];\nlet p = &a;\n*p == a\n}"
         `shouldBe` Right
           [ Push 1,
@@ -3936,19 +3928,9 @@ main = (setUtf8Encoding >>) . hspec $ do
             LoadAddr (-8),
             Store W64 (-16),
             Load W64 (-16),
-            Store W64 (-24),
-            Load W64 (-24),
-            LoadInd W32,
-            Load W32 (-8),
-            ICmpNe,
-            Load W64 (-24),
-            Push 4,
-            IAdd W64,
-            LoadInd W32,
-            Load W32 (-4),
-            ICmpNe,
-            IAdd W64,
-            Push 0,
+            LoadAddr (-8),
+            IMemEq 8,
+            Push 1,
             ICmpEq,
             Label ".Lfn_end0"
           ]
@@ -3959,30 +3941,26 @@ main = (setUtf8Encoding >>) . hspec $ do
             Store W8 (-2),
             Push 2,
             Store W8 (-1),
+            LoadAddr (-2),
             Push 1,
             Store W8 (-4),
             Push 2,
             Store W8 (-3),
-            Load W8 (-2),
-            Load W8 (-4),
-            ICmpNe,
-            Load W8 (-1),
-            Load W8 (-3),
-            ICmpNe,
-            IAdd W64,
-            Push 0,
+            LoadAddr (-4),
+            IMemEq 2,
+            Push 1,
             ICmpEq,
             Label ".Lfn_end0"
           ]
-    it "VMで実行した結果" $ do
-      runMain "fn main() -> bool {\nlet a = [1, 2, 3];\nlet b = [1, 2, 3];\na == b\n}" `shouldBe` Right 1
-      runMain "fn main() -> bool {\nlet a = [1, 2, 3];\nlet b = [1, 0, 3];\na == b\n}" `shouldBe` Right 0
-      runMain "fn main() -> bool {\nlet a = [1, 2, 3];\nlet b = [9, 2, 9];\na != b\n}" `shouldBe` Right 1
-      runMain "fn main() -> bool {\nlet a = [7; 3];\nlet p = &a;\n*p == [7, 7, 7]\n}" `shouldBe` Right 1
-      runMain "fn main() -> bool {\nlet b: [u32; 2] = [4294967295, 1];\nb == [4294967295, 1]\n}" `shouldBe` Right 1
+    it "実行した結果" $ do
+      compileSourceAndRun "fn main() -> bool {\nlet a = [1, 2, 3];\nlet b = [1, 2, 3];\na == b\n}" `shouldReturn` "true"
+      compileSourceAndRun "fn main() -> bool {\nlet a = [1, 2, 3];\nlet b = [1, 0, 3];\na == b\n}" `shouldReturn` "false"
+      compileSourceAndRun "fn main() -> bool {\nlet a = [1, 2, 3];\nlet b = [9, 2, 9];\na != b\n}" `shouldReturn` "true"
+      compileSourceAndRun "fn main() -> bool {\nlet a = [7; 3];\nlet p = &a;\n*p == [7, 7, 7]\n}" `shouldReturn` "true"
+      compileSourceAndRun "fn main() -> bool {\nlet b: [u32; 2] = [4294967295, 1];\nb == [4294967295, 1]\n}" `shouldReturn` "true"
     it "配列リテラルの要素の型は他方に合わせる（型注釈の無いletの推論でも）" $ do
-      runMain "fn main() -> bool {\nlet b: [i32; 2] = [5, 6];\nlet x = b == [5, 6];\nx\n}" `shouldBe` Right 1
-      runMain "fn main() -> bool {\n[5, 6] != [5i32, 7]\n}" `shouldBe` Right 1
+      compileSourceAndRun "fn main() -> bool {\nlet b: [i32; 2] = [5, 6];\nlet x = b == [5, 6];\nx\n}" `shouldReturn` "true"
+      compileSourceAndRun "fn main() -> bool {\n[5, 6] != [5i32, 7]\n}" `shouldReturn` "true"
 
   describe "配列の比較（意味論エラー）" $ do
     let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
@@ -4026,20 +4004,16 @@ main = (setUtf8Encoding >>) . hspec $ do
   describe "配列のコピー（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
         mainInstrs src = (\(_, _, instrs) -> instrs) <$> compileSource src
-        runMain src = mainInstrs src >>= run . filter (not . isLabel)
-        isLabel (Label _) = True
-        isLabel _ = False
-    it "let b = a; はローカルの要素ごとにLoadしてStoreする" $
+    it "let b = a; は両方のアドレスを積んでIMemCopyする" $
       mainInstrs "fn main() -> i64 {\nlet a = [1, 2];\nlet b = a;\nb[1]\n}"
         `shouldBe` Right
           [ Push 1,
             Store W64 (-16),
             Push 2,
             Store W64 (-8),
-            Load W64 (-16),
-            Store W64 (-32),
-            Load W64 (-8),
-            Store W64 (-24),
+            LoadAddr (-16),
+            LoadAddr (-32),
+            IMemCopy 16,
             LoadAddr (-32),
             Push 1,
             IBoundsCheck 2,
@@ -4050,20 +4024,20 @@ main = (setUtf8Encoding >>) . hspec $ do
             Label ".Lfn_end0"
           ]
     it "型注釈付きのletでコピーできる" $
-      runMain "fn main() -> i64 {\nlet a = [3, 4];\nlet b: [i64; 2] = a;\nb[0] + b[1]\n}" `shouldBe` Right 7
+      compileSourceAndRun "fn main() -> i64 {\nlet a = [3, 4];\nlet b: [i64; 2] = a;\nb[0] + b[1]\n}" `shouldReturn` "7"
     it "コピーした後に元を書き換えても写しは変わらない" $
-      runMain "fn main() -> i64 {\nlet a = [1, 2];\nlet b = a;\na[0] = 10;\nb[0]\n}" `shouldBe` Right 1
+      compileSourceAndRun "fn main() -> i64 {\nlet a = [1, 2];\nlet b = a;\na[0] = 10;\nb[0]\n}" `shouldReturn` "1"
     it "配列全体への代入" $
-      runMain "fn main() -> i64 {\nlet a = [1, 2];\nlet b = [5, 6];\na = b;\na[0] * 10 + a[1]\n}" `shouldBe` Right 56
+      compileSourceAndRun "fn main() -> i64 {\nlet a = [1, 2];\nlet b = [5, 6];\na = b;\na[0] * 10 + a[1]\n}" `shouldReturn` "56"
     it "配列リテラルの代入（要素の型は代入先に合わせる）" $
-      runMain "fn main() -> i32 {\nlet a: [i32; 2] = [1, 2];\na = [3, 4];\na[0] * 10 + a[1]\n}" `shouldBe` Right 34
+      compileSourceAndRun "fn main() -> i32 {\nlet a: [i32; 2] = [1, 2];\na = [3, 4];\na[0] * 10 + a[1]\n}" `shouldReturn` "34"
     it "右辺のリテラルが代入先を読んでも入れ替えになる" $
-      runMain "fn main() -> i64 {\nlet a = [1, 2, 3];\na = [a[2], a[1], a[0]];\na[0] * 100 + a[1] * 10 + a[2]\n}" `shouldBe` Right 321
+      compileSourceAndRun "fn main() -> i64 {\nlet a = [1, 2, 3];\na = [a[2], a[1], a[0]];\na[0] * 100 + a[1] * 10 + a[2]\n}" `shouldReturn` "321"
     it "自己代入" $
-      runMain "fn main() -> i64 {\nlet a = [1, 2];\na = a;\na[0] * 10 + a[1]\n}" `shouldBe` Right 12
+      compileSourceAndRun "fn main() -> i64 {\nlet a = [1, 2];\na = a;\na[0] * 10 + a[1]\n}" `shouldReturn` "12"
     it "u8・boolの要素" $ do
-      runMain "fn main() -> u8 {\nlet a: [u8; 2] = [1, 255];\nlet b = a;\nb[1]\n}" `shouldBe` Right 255
-      runMain "fn main() -> bool {\nlet a = [false, true];\nlet b = [true, false];\nb = a;\nb[1]\n}" `shouldBe` Right 1
+      compileSourceAndRun "fn main() -> u8 {\nlet a: [u8; 2] = [1, 255];\nlet b = a;\nb[1]\n}" `shouldReturn` "255"
+      compileSourceAndRun "fn main() -> bool {\nlet a = [false, true];\nlet b = [true, false];\nb = a;\nb[1]\n}" `shouldReturn` "true"
 
   describe "配列のコピー（意味論エラー）" $ do
     let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
@@ -4116,7 +4090,7 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "staticの配列の要素への代入は値＋アドレス計算＋StoreInd" $
       mainInstrs "static T: [i64; 2] = [1, 2];\nfn main() {\nT[1] = 5;\n}"
         `shouldBe` Right [Push 5, LoadGlobalAddr (sym "T"), Push 1, IBoundsCheck 2, Push 8, IMul W64, IAdd W64, StoreInd W64, Push 0, Label ".Lfn_end0"]
-    it "*pへの配列のコピーは要素ごとに値＋アドレス＋StoreInd" $
+    it "*pへの配列のコピーは右辺・左辺のアドレスの順に積んでIMemCopy" $
       mainInstrs "fn main() {\nlet a = [1, 2];\nlet p = &a;\n*p = a;\n}"
         `shouldBe` Right
           [ Push 1,
@@ -4125,16 +4099,9 @@ main = (setUtf8Encoding >>) . hspec $ do
             Store W64 (-8),
             LoadAddr (-16),
             Store W64 (-24),
+            LoadAddr (-16),
             Load W64 (-24),
-            Store W64 (-32),
-            Load W64 (-16),
-            Load W64 (-32),
-            StoreInd W64,
-            Load W64 (-8),
-            Load W64 (-32),
-            Push 8,
-            IAdd W64,
-            StoreInd W64,
+            IMemCopy 16,
             Push 0,
             Label ".Lfn_end0"
           ]
@@ -4178,24 +4145,21 @@ main = (setUtf8Encoding >>) . hspec $ do
   describe "配列を返すブロック・if（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
         mainInstrs src = (\(_, _, instrs) -> instrs) <$> compileSource src
-        runMain src = mainInstrs src >>= run . filter (not . isLabel)
-        isLabel (Label _) = True
-        isLabel _ = False
     it "letの初期化ではブロックの末尾式を変数の領域へ直接書き込む（ブロックの変数はその下）" $
       mainInstrs "fn main() {\nlet b: [i64; 2] = { let x = 1; [x, 2] };\n}"
         `shouldBe` Right [Push 1, Store W64 (-24), Load W64 (-24), Store W64 (-16), Push 2, Store W64 (-8), Push 0, Label ".Lfn_end0"]
     it "配列変数を末尾式にするブロック" $
-      runMain "fn main() -> i64 {\nlet a = [1, 2];\nlet b = { a };\nb[0] * 10 + b[1]\n}" `shouldBe` Right 12
+      compileSourceAndRun "fn main() -> i64 {\nlet a = [1, 2];\nlet b = { a };\nb[0] * 10 + b[1]\n}" `shouldReturn` "12"
     it "末尾式の配列リテラルの要素の型はコピー先に合わせる" $
-      runMain "fn main() -> i32 {\nlet b: [i32; 2] = { let x: i32 = 5; [x, x + 1] };\nb[1]\n}" `shouldBe` Right 6
+      compileSourceAndRun "fn main() -> i32 {\nlet b: [i32; 2] = { let x: i32 = 5; [x, x + 1] };\nb[1]\n}" `shouldReturn` "6"
     it "ネストしたブロック" $
-      runMain "fn main() -> i64 {\nlet a = [1, 2];\nlet b = { let t = 3; { [a[1], t] } };\nb[0] * 10 + b[1]\n}" `shouldBe` Right 23
+      compileSourceAndRun "fn main() -> i64 {\nlet a = [1, 2];\nlet b = { let t = 3; { [a[1], t] } };\nb[0] * 10 + b[1]\n}" `shouldReturn` "23"
     it "代入ではブロックの値を作り終えてから写す（入れ替えになる）" $
-      runMain "fn main() -> i64 {\nlet a = [1, 2];\na = { [a[1], a[0]] };\na[0] * 10 + a[1]\n}" `shouldBe` Right 21
+      compileSourceAndRun "fn main() -> i64 {\nlet a = [1, 2];\na = { [a[1], a[0]] };\na[0] * 10 + a[1]\n}" `shouldReturn` "21"
     it "ブロックの中で代入先を書き換えても、ブロックの値で上書きされる" $
-      runMain "fn main() -> i64 {\nlet a = [1, 2];\nlet b = [7, 8];\na = { a[0] = 5; b };\na[0] * 10 + a[1]\n}" `shouldBe` Right 78
+      compileSourceAndRun "fn main() -> i64 {\nlet a = [1, 2];\nlet b = [7, 8];\na = { a[0] = 5; b };\na[0] * 10 + a[1]\n}" `shouldReturn` "78"
     it "ブロックを比較のオペランドにする" $
-      runMain "fn main() -> bool {\nlet a = [1, 2];\na == { let b = [1, 2]; b }\n}" `shouldBe` Right 1
+      compileSourceAndRun "fn main() -> bool {\nlet a = [1, 2];\na == { let b = [1, 2]; b }\n}" `shouldReturn` "true"
 
   describe "配列を返すブロック・if（意味論エラー）" $ do
     let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
@@ -4249,7 +4213,7 @@ main = (setUtf8Encoding >>) . hspec $ do
         `shouldBe` Right [Store W32 (-4), Store W32 (-12), Store W32 (-8), Store W32 (-12), Store W32 (-8)]
     it "分岐の配列変数の型に合わせる" $
       stores <$> mainInstrs "fn main() {\nlet c = true;\nlet b: [u8; 2] = [1, 2];\nlet x = if c { [7, 8] } else { b };\n}"
-        `shouldBe` Right [Store W32 (-4), Store W8 (-6), Store W8 (-5), Store W8 (-8), Store W8 (-7), Store W8 (-8), Store W8 (-7)]
+        `shouldBe` Right [Store W32 (-4), Store W8 (-6), Store W8 (-5), Store W8 (-8), Store W8 (-7)]
 
   describe "型の決まらない配列リテラルの型推論（意味論エラー）" $ do
     let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
@@ -4288,13 +4252,8 @@ main = (setUtf8Encoding >>) . hspec $ do
         `shouldBe` Right
           [ [ StoreArg 0 W64 (-24),
               Load W64 (-24),
-              LoadInd W64,
-              Store W64 (-16),
-              Load W64 (-24),
-              Push 8,
-              IAdd W64,
-              LoadInd W64,
-              Store W64 (-8),
+              LoadAddr (-16),
+              IMemCopy 16,
               LoadAddr (-16),
               Push 1,
               IBoundsCheck 2,
@@ -4312,13 +4271,8 @@ main = (setUtf8Encoding >>) . hspec $ do
               StoreArg 1 W64 (-32),
               StoreArg 2 W64 (-24),
               Load W64 (-32),
-              LoadInd W32,
-              Store W32 (-16),
-              Load W64 (-32),
-              Push 4,
-              IAdd W64,
-              LoadInd W32,
-              Store W32 (-12),
+              LoadAddr (-16),
+              IMemCopy 8,
               Load W64 (-8),
               Label ".Lfn_end0"
             ]
@@ -4330,10 +4284,9 @@ main = (setUtf8Encoding >>) . hspec $ do
             Store W64 (-16),
             Push 2,
             Store W64 (-8),
-            Load W64 (-16),
-            Store W64 (-32),
-            Load W64 (-8),
-            Store W64 (-24),
+            LoadAddr (-16),
+            LoadAddr (-32),
+            IMemCopy 16,
             LoadAddr (-32),
             ICall (sym "f") 1 1,
             Label ".Lfn_end1"
@@ -4398,7 +4351,7 @@ main = (setUtf8Encoding >>) . hspec $ do
           ]
     it "配列の仮引数は第2引数以降にずれ、一時スロットは戻り先スロットの下に取る" $
       fnInstrs "fn h(a: [i64; 1]) -> [i64; 1] { a }\nfn main() {}"
-        `shouldBe` Right [[StoreArg 0 W64 (-16), StoreArg 1 W64 (-24), Load W64 (-24), LoadInd W64, Store W64 (-8), Load W64 (-8), Load W64 (-16), StoreInd W64, Load W64 (-16), Label ".Lfn_end0"]]
+        `shouldBe` Right [[StoreArg 0 W64 (-16), StoreArg 1 W64 (-24), Load W64 (-24), LoadAddr (-8), IMemCopy 8, LoadAddr (-8), Load W64 (-16), IMemCopy 8, Load W64 (-16), Label ".Lfn_end0"]]
     it "letでは宣言する変数の領域、式文では一時領域を戻り先にする" $
       mainInstrs "fn f() -> [i64; 2] { [1, 2] }\nfn main() {\nlet a = f();\nf();\n}"
         `shouldBe` Right [LoadAddr (-16), ICall (sym "f") 1 1, IPop, LoadAddr (-32), ICall (sym "f") 1 1, IPop, Push 0, Label ".Lfn_end1"]
@@ -4465,10 +4418,8 @@ main = (setUtf8Encoding >>) . hspec $ do
   describe "配列の配列（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
         mainInstrs src = (\(_, _, is) -> is) <$> compileSource src
-        isStoreInstr i = case i of
-          Store _ _ -> True
-          StoreInd _ -> True
-          _ -> False
+        isCopy (IMemCopy _) = True
+        isCopy _ = False
     it "リテラルは末端の値を行優先で隙間なく格納する" $
       mainInstrs "fn main() { let a = [[1, 2], [3, 4]]; }"
         `shouldBe` Right
@@ -4480,8 +4431,8 @@ main = (setUtf8Encoding >>) . hspec $ do
               ++ [Push 0, IBoundsCheck 2, Push 8, IMul W64, IAdd W64, LoadInd W64, Label ".Lfn_end0"]
           )
     it "左辺に副作用が無ければ、行のコピーに一時領域を作らない" $
-      fmap (length . filter isStoreInstr . drop 8) (mainInstrs "fn main() { let a = [[1, 2], [3, 4]]; a[0] = a[1]; }")
-        `shouldBe` Right 4
+      filter isCopy <$> mainInstrs "fn main() { let a = [[1, 2], [3, 4]]; a[0] = a[1]; }"
+        `shouldBe` Right [IMemCopy 16]
 
   describe "配列の配列（意味論エラー）" $ do
     let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
@@ -4706,17 +4657,17 @@ main = (setUtf8Encoding >>) . hspec $ do
   describe "構造体の値渡し・値返し（compile）" $ do
     let compileSource source = tokenize source >>= parse >>= compileMain
         src = "struct P { x: i64, t: u8 }\nfn f(p: P) -> u8 { p.t }\nfn main() -> u8 { let p = P { x: 1, t: 2 }; f(p) }"
-    it "呼ばれる側は、渡されたアドレスの先から仮引数の領域へ末端の値ごとに写す" $
+    it "呼ばれる側は、渡されたアドレスの先から仮引数の領域へパディングごとまとめて写す" $
       fmap (\(fns, _, _) -> fns) (compileSource src)
         `shouldBe` Right
           [ ( sym "f",
               TyInt Unsigned W8,
-              [StoreArg 0 W64 (-24), Load W64 (-24), LoadInd W64, Store W64 (-16), Load W64 (-24), Push 8, IAdd W64, LoadInd W8, Store W8 (-8), Load W8 (-8), Label ".Lfn_end0"]
+              [StoreArg 0 W64 (-24), Load W64 (-24), LoadAddr (-16), IMemCopy 16, Load W8 (-8), Label ".Lfn_end0"]
             )
           ]
     it "呼び出し側は、一時領域に写しを作ってその先頭アドレスを渡す" $
       fmap (\(_, _, is) -> drop 4 is) (compileSource src)
-        `shouldBe` Right [Load W64 (-16), Store W64 (-32), Load W8 (-8), Store W8 (-24), LoadAddr (-32), ICall (sym "f") 1 1, Label ".Lfn_end1"]
+        `shouldBe` Right [LoadAddr (-16), LoadAddr (-32), IMemCopy 16, LoadAddr (-32), ICall (sym "f") 1 1, Label ".Lfn_end1"]
 
   describe "構造体の値渡し・値返し（意味論エラー）" $ do
     let compileSource body = fmap (const ()) (tokenize (decls ++ body) >>= parse >>= compileMain)
@@ -4906,7 +4857,7 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "先頭アドレスと長さの2つの値にする" $ do
       compileStatics "static A: [&str; 2] = [\"a\", \"あ\"];\nfn main() {}" `shouldBe` Right [(sym "A", 8, str [97] ++ str [0xE3, 0x81, 0x82])]
       compileStatics "static T: [[u8; 3]; 2] = [[0; 3]; 2];\nstatic S: &[u8] = &T[1];\nfn main() {}"
-        `shouldBe` Right [(sym "T", 1, replicate 6 (SVal W8 (SInt 0))), (sym "S", 8, [SVal W64 (SAddr (sym "T") 3), SVal W64 (SInt 3)])]
+        `shouldBe` Right [(sym "T", 1, [SRepeat 2 [SRepeat 3 [SVal W8 (SInt 0)]]]), (sym "S", 8, [SVal W64 (SAddr (sym "T") 3), SVal W64 (SInt 3)])]
       compileStatics "struct A { x: u8, s: &str }\nstatic S: A = A { s: \"\", x: 1 };\nfn main() {}" `shouldBe` Right [(sym "S", 8, [SVal W8 (SInt 1), SPad 7] ++ str [])]
     it "文字列の本体はfnの中のリテラルと共有する" $ do
       let asm = codegen [] [("S", 8, str [97] ++ str [98] ++ str [97])] [("f", TStr, [PushStr [98], Push 1])] Nothing
@@ -5506,6 +5457,87 @@ main = (setUtf8Encoding >>) . hspec $ do
     it "式の途中・本体での関数呼び出し" $
       runMain "1 + 2 * { let n = 0; for c in \"あい\".chars() { n = n + count(\"xyz\") * find(\"いあ\", c); } n }" `shouldReturn` "7"
 
+  describe "配列の一括処理（compile・codegen）" $ do
+    let compileModule src = tokenize src >>= parse >>= compile testModule noImports
+        mainInstrs src = (\(_, _, instrs) -> instrs) <$> (tokenize src >>= parse >>= compileMain)
+        staticAsm src = (\m -> codegen [] (cmStatics m) [] Nothing) <$> compileModule src
+        shouldEmit src expected = either expectationFailure (`shouldContain` expected) (staticAsm src)
+    it "命令列の長さは要素数によらない" $ do
+      let count n = length <$> mainInstrs ("fn main() -> bool { let a = [1; " ++ n ++ "]; let b = a; b = a; a == b }")
+      count "3" `shouldBe` count "100000000"
+    it "N = 1 なら要素0だけを書き込む" $
+      mainInstrs "fn main() { let a = [5; 1]; }" `shouldBe` Right [Push 5, Store W64 (-8), Push 0, Label ".Lfn_end0"]
+    it "IMemCopy は %rdi にコピー先、%rsi にコピー元を取る" $
+      codegenMain [] TUnit [LoadAddr (-16), LoadAddr (-8), IMemCopy 8, Push 0] `shouldContain` "    popq  %rdi\n    popq  %rsi\n    movabsq $8, %rcx\n    rep movsb\n"
+    it "IMemEq は結果の 0/1 を積む" $
+      codegenMain [] TBool [LoadAddr (-16), LoadAddr (-8), IMemEq 8] `shouldContain` "    repe cmpsb\n    sete  %al\n    movzbl %al, %eax\n    pushq %rax\n"
+    it "すべて 0 の static は .zero" $ do
+      "static T: [[i64; 3]; 2] = [[0; 3]; 2];" `shouldEmit` ":\n    .zero 48\n"
+      "struct P { a: u8, b: i32 }\nstatic T: [P; 2] = [P { a: 0, b: 0 }; 2];" `shouldEmit` ":\n    .zero 16\n"
+    it "1つの整数の繰り返しは .fill、.fill で書けなければ .rept" $ do
+      "static T: [u8; 3] = [7; 3];" `shouldEmit` ":\n    .fill 3, 1, 7\n"
+      "static T: [i32; 3] = [-7; 3];" `shouldEmit` ":\n    .fill 3, 4, -7\n"
+      "static T: [i64; 3] = [4294967295; 3];" `shouldEmit` ":\n    .fill 3, 8, 4294967295\n"
+      "static T: [i64; 3] = [4294967296; 3];" `shouldEmit` ":\n    .rept 3\n    .quad 4294967296\n    .endr\n"
+      "static T: [i64; 3] = [-1; 3];" `shouldEmit` ":\n    .rept 3\n    .quad -1\n    .endr\n"
+
+  describe "compile + codegen + gcc（配列の一括処理の結合テスト）" $ do
+    it "sample/samp075-0.sl" $
+      (readFile "sample/samp075-0.sl" >>= compileSourceAndRun) `shouldReturn` "1048583"
+    it "要素の型ごとの初期化・コピー・比較" $ do
+      let check ty v other =
+            compileSourceAndRun
+              ( "static X: i64 = 1;\nstatic Y: i64 = 1;\nfn main() -> i64 {\nlet l = 11;\nlet a: ["
+                  ++ ty
+                  ++ "; 5] = ["
+                  ++ v
+                  ++ "; 5];\nlet m = 22;\nlet b = a;\nlet r = 33;\nlet n = 0;\n"
+                  ++ "if a == b { n = n + 1; }\nfor i in 0usize..5 {\nif b[i] == "
+                  ++ v
+                  ++ " { n = n + 10; }\nb = a;\nb[i] = "
+                  ++ other
+                  ++ ";\nif a != b { n = n + 100; }\n}\n"
+                  ++ "if l == 11 && m == 22 && r == 33 { n } else { 0 - 1 }\n}"
+              )
+              `shouldReturn` "551"
+      check "u8" "255" "0"
+      check "i32" "-2" "2"
+      check "u32" "4294967295" "1"
+      check "i64" "-1" "4294967295"
+      check "usize" "7" "8"
+      check "bool" "true" "false"
+      check "char" "'あ'" "'い'"
+      check "&i64" "&X" "&Y"
+      check "[u8; 3]" "[1, 2, 3]" "[1, 2, 4]"
+    it "パディングのある構造体・&str の [e; N] とコピー" $
+      compileSourceAndRun
+        "struct P { a: u8, b: i64, s: &str, c: u8 }\nfn main() -> i64 {\nlet a = [P { a: 1, b: -5, s: \"abc\", c: 9 }; 4];\nlet b = a;\na[2].b = 100;\nlet n = 0;\nfor p in &b { n = n + p.a as i64 + p.b + p.s.len() as i64 + p.c as i64; }\nlet t = [\"xy\"; 3];\nlet u = t;\nn * 10 + u[2].len() as i64\n}"
+        `shouldReturn` "322"
+    it "自己代入・ポインタ経由・行のコピー" $
+      compileSourceAndRun
+        "fn main() -> i64 {\nlet m = [[1, 2, 3], [4, 5, 6]];\nm = m;\nm[0] = m[1];\nlet p = &m[1];\n*p = [7; 3];\n*p = *p;\nm[0][0] * 1000 + m[0][2] * 100 + m[1][0] * 10 + m[1][2]\n}"
+        `shouldReturn` "4677"
+    it "7個以上の引数の関数へ配列・構造体を渡し、配列を返す" $
+      compileSourceAndRun
+        "struct P { a: u8, b: i64 }\nfn f(a: i64, b: [i32; 3], c: u8, d: P, e: i64, g: bool, h: [u8; 5], i: i64) -> [i64; 4] {\nlet r = [a; 4];\nr[1] = b[2] as i64 + c as i64;\nr[2] = d.a as i64 + d.b + e;\nif g { r[3] = h[4] as i64 + i; }\nr\n}\nfn main() -> i64 {\nlet r = f(1, [2; 3], 3, P { a: 4, b: 5 }, 6, true, [7; 5], 8);\nr[0] * 10000 + r[1] * 1000 + r[2] * 100 + r[3]\n}"
+        `shouldReturn` "16515"
+    it "[e; N] の e は1回だけ評価する（戻り先へ直接書き込む場合も）" $
+      compileSourceAndRun
+        "static C: i64 = 0;\nfn next() -> i64 { C = C + 1; C }\nfn f() -> [[i64; 2]; 3] { [[next(); 2]; 3] }\nfn main() -> i64 { let a = f(); a[0][0] + a[1][1] + a[2][1] + C * 10 }"
+        `shouldReturn` "13"
+    it "式の途中での比較・コピー（操作スタックに値が残っている場合）" $
+      compileSourceAndRun
+        "fn id(a: [i64; 3]) -> [i64; 3] { a }\nfn main() -> i64 { let a = [3; 3]; 100 + { let b = a; b[2] } * (if id(a) == [3; 3] { 2 } else { 5 }) }"
+        `shouldReturn` "106"
+    it "static の [e; N]：入れ子・構造体・アドレスの定数・文字列" $
+      compileSourceAndRun
+        "struct P { a: u8, p: &i64, s: &str }\nstatic X: i64 = 5;\nstatic Q: [&i64; 3] = [&X; 3];\nstatic S: [P; 2] = [P { a: 1, p: &X, s: \"abc\" }; 2];\nstatic M: [[i32; 2]; 3] = [[-1, 2]; 3];\nstatic N: [i64; 2] = [-1; 2];\nstatic W: [i64; 2] = [1099511627776; 2];\nstatic Z: [[u8; 2]; 2] = [[0; 2]; 2];\nstatic E: i64 = 9;\nfn main() -> i64 {\nif W[1] != 1099511627776 || N[1] != -1 || Z[1][1] != 0 || E != 9 { return 0; }\n*Q[2] * 1000 + *S[1].p * 100 + S[1].s.len() as i64 * 10 + (M[2][0] + M[2][1]) as i64 + S[1].a as i64\n}"
+        `shouldReturn` "5532"
+    it "static の配列のコピー・比較" $
+      compileSourceAndRun
+        "static A: [i32; 1000] = [6; 1000];\nstatic B: [i32; 1000] = [0; 1000];\nfn main() -> i64 { let before = A == B; B = A; let l = B; if !before && A == B && l == A { l[999] as i64 } else { 0 } }"
+        `shouldReturn` "6"
+
   describe "&strの部分スライス（compile・codegen）" $ do
     let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { " ++ body ++ " }") >>= parse >>= compileMain)
         pops = [IPop, IPop, Push 0, Label ".Lfn_end0"]
@@ -5600,12 +5632,12 @@ main = (setUtf8Encoding >>) . hspec $ do
       compileStatics "struct M { a: u8, b: i64, c: u8, d: i32, e: bool }\nstatic S: M = M { d: -4, a: 1, e: true, b: 2, c: 3 };\nfn main() {}"
         `shouldBe` Right [(sym "S", 8, padded)]
       compileStatics "struct P { a: i32, b: u8 }\nstatic S: [P; 2] = [P { a: 1, b: 2 }; 2];\nfn main() {}"
-        `shouldBe` Right [(sym "S", 4, concat (replicate 2 [SVal W32 (SInt 1), SVal W8 (SInt 2), SPad 3]))]
+        `shouldBe` Right [(sym "S", 4, [SRepeat 2 [SVal W32 (SInt 1), SVal W8 (SInt 2), SPad 3]])]
     it "フィールドのアドレスの定数（後で定義する static・自分自身も指せる）" $
       compileStatics "struct P { a: u8, b: [i32; 2] }\nstruct N { p: &i32, next: &N }\nstatic S: N = N { p: &T[1].b[1], next: &S };\nstatic T: [P; 2] = [P { a: 0, b: [0; 2] }; 2];\nfn main() {}"
         `shouldBe` Right
           [ (sym "S", 8, [SVal W64 (SAddr (sym "T") 20), SVal W64 (SAddr (sym "S") 0)]),
-            (sym "T", 4, concat (replicate 2 [SVal W8 (SInt 0), SPad 3, SVal W32 (SInt 0), SVal W32 (SInt 0)]))
+            (sym "T", 4, [SRepeat 2 [SVal W8 (SInt 0), SPad 3, SRepeat 2 [SVal W32 (SInt 0)]]])
           ]
     it "同じ幅の値が続く間は1行にまとめ、パディングは .zero で出力する" $
       codegen [] [("S", 8, padded)] [] Nothing

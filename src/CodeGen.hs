@@ -1,6 +1,6 @@
 module CodeGen (codegen) where
 
-import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), slotCount)
+import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), slotCount, widthBytes)
 import Data.List (elemIndex, groupBy, intercalate, mapAccumL, nub, union)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -34,7 +34,7 @@ codegen public statics fns mainPart =
       ++ ["    .section .note.GNU-stack,\"\",@progbits"]
   where
     -- ファイルに現れる文字列リテラル（fn の中、static の初期値の順。同じ内容は1つにまとめる）と、そのラベル
-    strLits = nub [bytes | instrs <- map (\(_, _, is) -> is) fns ++ maybe [] (pure . snd) mainPart, PushStr bytes <- instrs] `union` nub [bytes | (_, _, items) <- statics, SVal _ (SStr bytes) <- items]
+    strLits = nub [bytes | instrs <- map (\(_, _, is) -> is) fns ++ maybe [] (pure . snd) mainPart, PushStr bytes <- instrs] `union` nub [bytes | (_, _, items) <- statics, SStr bytes <- concatMap itemValues items]
     strLabel bytes = strLitLabel (fromMaybe 0 (elemIndex bytes strLits))
     genFn (name, retTy, instrs) =
       globl public name
@@ -238,13 +238,20 @@ dataSection strLabel public statics = "    .section .data" : concatMap genStatic
     genStatic (name, align, items) =
       globl public name
         ++ ["    .balign " ++ show align, name ++ ":"]
-        ++ map genItems (groupBy sameWidth items)
+        ++ genItems items
+    genItems = concatMap genGroup . groupBy sameWidth
     -- 同じ幅の値が続く間は1行にまとめる。構造体のパディングは .zero で置く
     sameWidth (SVal w1 _) (SVal w2 _) = w1 == w2
     sameWidth _ _ = False
-    genItems items = case items of
-      (SVal w _ : _) -> "    " ++ directive w ++ " " ++ intercalate ", " [initValue v | SVal _ v <- items]
-      _ -> "    .zero " ++ show (sum [n | SPad n <- items])
+    genGroup items = case items of
+      (SVal w _ : _) -> ["    " ++ directive w ++ " " ++ intercalate ", " [initValue v | SVal _ v <- items]]
+      -- 繰り返しは .rept で置く。アセンブルの速い .zero（すべて 0）・.fill（1つの整数）で書けるならそちらを使う。
+      -- .fill の値は 4 バイトまでで、8 バイトの要素の上位は 0 になる（docs/step075.md 1.4）
+      [SRepeat n [SVal w (SInt v)]]
+        | v /= 0, w /= W64 || (v >= 0 && v < 2 ^ (32 :: Int)) -> ["    .fill " ++ intercalate ", " (map show [n, widthBytes w, v])]
+      [item@(SRepeat n body)]
+        | any (/= SInt 0) (itemValues item) -> ["    .rept " ++ show n] ++ genItems body ++ ["    .endr"]
+      _ -> ["    .zero " ++ show (sum (map itemBytes items))]
     -- アドレスの定数はシンボル（＋オフセット）として書き、リンカ・ローダに埋めさせる
     initValue (SInt v) = show v
     initValue (SStr bytes) = strLabel bytes
@@ -253,6 +260,18 @@ dataSection strLabel public statics = "    .section .data" : concatMap genStatic
     directive W64 = ".quad"
     directive W32 = ".long"
     directive W8 = ".byte"
+
+-- 静的領域に並べるものに現れる値（繰り返しは1回分）
+itemValues :: StaticItem -> [StaticInit]
+itemValues (SVal _ v) = [v]
+itemValues (SPad _) = []
+itemValues (SRepeat _ items) = concatMap itemValues items
+
+-- 静的領域に並べるものの大きさ（バイト）
+itemBytes :: StaticItem -> Int
+itemBytes (SVal w _) = widthBytes w
+itemBytes (SPad n) = n
+itemBytes (SRepeat n items) = n * sum (map itemBytes items)
 
 -- 公開するシンボルなら .globl を出す（.globl の無いラベルはファイルローカルなシンボルになる）
 globl :: [String] -> String -> [String]
@@ -395,6 +414,8 @@ stackDelta IStrBoundary = -2
 stackDelta IDecodeChar = 1
 stackDelta (LoadIndSlots n) = n - 1
 stackDelta (StoreIndSlots n) = -(n + 1)
+stackDelta (IMemCopy _) = -2
+stackDelta (IMemEq _) = -1
 stackDelta INip = -1
 stackDelta IPop = -1
 stackDelta (LoadGlobal _ _) = 1
@@ -865,6 +886,22 @@ genInstr (LoadIndSlots n) =
   "    popq  %rax" : ["    pushq " ++ slotAddr "%rax" i | i <- [0 .. n - 1]]
 genInstr (StoreIndSlots n) =
   "    popq  %rcx" : ["    popq  " ++ slotAddr "%rcx" i | i <- [n - 1, n - 2 .. 0]]
+-- rep の前提の DF = 0（前から順に進む）は、関数の入口で ABI が保証し、途中で変えることも無い
+genInstr (IMemCopy n) =
+  [ "    popq  %rdi",
+    "    popq  %rsi",
+    "    movabsq $" ++ show n ++ ", %rcx",
+    "    rep movsb"
+  ]
+genInstr (IMemEq n) =
+  [ "    popq  %rdi",
+    "    popq  %rsi",
+    "    movabsq $" ++ show n ++ ", %rcx",
+    "    repe cmpsb",
+    "    sete  %al",
+    "    movzbl %al, %eax",
+    "    pushq %rax"
+  ]
 genInstr INip =
   [ "    popq  %rax",
     "    addq  $8, %rsp",
