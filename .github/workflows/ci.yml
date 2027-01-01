@@ -71,6 +71,9 @@ jobs:
       - name: Build
         run: cabal build all --enable-tests
 
+      # String のテストは Valgrind で実行する（docs/step080.md 1.7）。版を手元と揃えるため、devShell のものを使う
+      - uses: cachix/install-nix-action@v31
+
       # 結合テストはランナーに入っている gcc でアセンブル・リンクして実行する
       - name: Test
-        run: cabal test all --test-show-details=direct
+        run: nix develop --command cabal test all --test-show-details=direct

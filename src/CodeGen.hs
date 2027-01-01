@@ -1,6 +1,6 @@
 module CodeGen (codegen) where
 
-import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), bufAppendSym, bufCloneSym, frameSize, slotCount, strPushSym, widthBytes)
+import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), bufAppendSym, bufCloneSym, bufDropSym, frameSize, slotCount, strPushSym, widthBytes)
 import Data.List (elemIndex, groupBy, intercalate, mapAccumL, nub, union)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -37,9 +37,10 @@ codegen public statics fns mainPart =
     allInstrs = map (\(_, _, is) -> is) fns ++ maybe [] (pure . snd) mainPart
     calls name = or [callee == name | instrs <- allInstrs, ICall callee _ _ <- instrs]
     -- ヒープの領域を扱う関数（strPush は bufAppend を呼ぶ）。確保の失敗の処理は共用する
-    bufRuntime = case [(bufCloneSym, bufClone) | calls bufCloneSym] ++ [(bufAppendSym, bufAppend) | calls bufAppendSym || calls strPushSym] ++ [(strPushSym, strPush) | calls strPushSym] of
-      [] -> []
-      used -> concat [(name ++ ":") : body | (name, body) <- used] ++ allocError
+    bufRuntime =
+      concat [(name ++ ":") : body | (name, body) <- allocators ++ [(bufDropSym, bufDrop) | calls bufDropSym || (fst <$> mainPart) == Just TOwnedStr]]
+        ++ (if null allocators then [] else allocError)
+    allocators = [(bufCloneSym, bufClone) | calls bufCloneSym] ++ [(bufAppendSym, bufAppend) | calls bufAppendSym || calls strPushSym] ++ [(strPushSym, strPush) | calls strPushSym]
     -- ファイルに現れる文字列リテラル（fn の中、static の初期値の順。同じ内容は1つにまとめる）と、そのラベル
     strLits = nub [bytes | instrs <- allInstrs, PushStr bytes <- instrs] `union` nub [bytes | (_, _, items) <- statics, SStr bytes <- concatMap itemValues items]
     strLabel bytes = strLitLabel (fromMaybe 0 (elemIndex bytes strLits))
@@ -100,8 +101,23 @@ epilogue TUnit =
   ]
 -- main の戻り値に配列は使えない（buildFnSigs でエラーになる。配列を返す fn は epilogueRet で戻り先のアドレスを返す）
 epilogue (TArray _ _) = error "epilogue: array type cannot be the return type of main"
--- String は、中身の &str を積んで終わる（compileReturnValue）
-epilogue TOwnedStr = epilogue TStr
+-- String は、アドレスを積んで終わる（compileReturnValue）。&str と同じ書式で表示してから解放する
+epilogue TOwnedStr =
+  [ "    popq  %rax",
+    "    andq  $-16, %rsp",
+    "    subq  $16, %rsp",
+    "    movq  %rax, (%rsp)",
+    "    movq  (%rax), %rdx",
+    "    movq  8(%rax), %rsi",
+    "    leaq  .LfmtStr(%rip), %rdi",
+    "    xorl  %eax, %eax",
+    "    call  printf",
+    "    movq  (%rsp), %rdi",
+    "    call  " ++ bufDropSym,
+    "    xorl  %eax, %eax",
+    "    leave",
+    "    ret"
+  ]
 epilogue (TStruct _) = error "epilogue: struct type cannot be the return type of main"
 -- main の戻り値にスライスは使えない（buildFnSigs でエラーになる）
 epilogue (TSlice _) = error "epilogue: slice type cannot be the return type of main"
@@ -368,6 +384,21 @@ strPush =
     "    movl  $1, %ecx",
     "    call  .Lbuf_append",
     "    addq  $24, %rsp",
+    "    ret"
+  ]
+
+-- ヒープの領域を解放する関数（対象のアドレス）。容量 0 なら領域を持たないので何もしない。解放したら容量を 0 にし、
+-- 対象のアドレスを返す（docs/step080.md 1.1）
+bufDrop :: [String]
+bufDrop =
+  [ "    pushq %rdi",
+    "    cmpq  $0, 16(%rdi)",
+    "    je    1f",
+    "    movq  $0, 16(%rdi)",
+    "    movq  (%rdi), %rdi",
+    "    call  free",
+    "1:",
+    "    popq  %rax",
     "    ret"
   ]
 

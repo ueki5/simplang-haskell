@@ -96,3 +96,4 @@
 | [step077](step077.md) | `&str`・スライスの比較（`==`・`!=`・`&str` の大小比較） |
 | [step078](step078.md) | `String` の導入（コピーで中身を複製するヒープ上の文字列） |
 | [step079](step079.md) | `String` の追記（`push_str`・`push`）と連結（`+`） |
+| [step080](step080.md) | `String` の自動解放と、Valgrind による検査 |
