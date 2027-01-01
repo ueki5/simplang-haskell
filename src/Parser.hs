@@ -34,6 +34,8 @@ data Token
     TString String
   | -- バイト文字列リテラル `b"..."`（エスケープを処理した後のバイト列）
     TByteString [Int]
+  | -- 文字リテラル `'a'`
+    TCharLit Char
   | TArrow
   | TComma
   | TColon
@@ -104,7 +106,7 @@ data Expr
   | Or Expr Expr
   | -- bool の論理否定・整数の全ビットの反転（型で区別する）
     Not Expr
-  | -- `expr as i64` / `expr as usize` など（キャスト先は整数型のみ）
+  | -- `expr as i64` / `expr as char` など（キャスト先は整数型と char のみ）
     Cast Expr Type
   | Call String [Expr]
   | AddrOf Expr
@@ -113,6 +115,8 @@ data Expr
     StrLit String
   | -- バイト文字列リテラル `b"..."`（型は &[u8; N]。空のものはパーサでエラーにする。docs/step072.md）
     ByteStrLit [Int]
+  | -- 文字リテラル `'a'`（型は char）
+    CharLit Char
   | -- 配列リテラル `[e1, e2, ...]`（letの初期化式でのみ使える）
     ArrayLit [Expr]
   | -- 繰り返し配列リテラル `[e; N]`（letの初期化式でのみ使える。N は usize の定数式で、compile 側で評価する）
@@ -231,8 +235,9 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- TSlice T はスライス `&[T]`（先頭ポインタと長さの組。`[T]` 単独の型は持たない）
 -- 配列の長さの表現 n でパラメータ化している。ソース上の型（TypeExpr）は長さを定数式のまま持ち、
 -- compile 側が const を評価した後で長さを数に解決した型（Type）にする（traverse で長さを評価する）
+-- TChar は char（Unicode のスカラー値。整数型ではないので intRepr は Nothing。docs/step073.md 1.1）
 -- TStr は &str（UTF-8 のバイト列への参照。先頭ポインタとバイト長の組で、&[u8] と同じ表現の別の型。str 単独の型は持たない）
-data TypeOf n = TyInt Signedness Width | TUsize | TBool | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TStruct String
+data TypeOf n = TyInt Signedness Width | TUsize | TBool | TChar | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TStruct String
   deriving (Show, Eq, Functor, Foldable, Traversable)
 
 -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラルで使う）
@@ -264,6 +269,10 @@ tokenize ('-' : '>' : cs) = (TArrow :) <$> tokenize cs
 tokenize ('b' : '\'' : cs) = do
   (v, rest) <- byteLiteral cs
   (TIntSuffixed (toInteger v) (TyInt Unsigned W8) :) <$> tokenize rest
+-- 文字リテラル 'a'
+tokenize ('\'' : cs) = do
+  (c, rest) <- charLiteral cs
+  (TCharLit c :) <$> tokenize rest
 -- バイト文字列リテラル b"..."
 tokenize ('b' : '"' : cs) = do
   (bytes, rest) <- byteStringLiteral cs
@@ -366,12 +375,39 @@ escapeSequence [] = Left "invalid byte literal"
 -- 文字列リテラルの開きの " より後ろ（閉じる " まで）を読み、エスケープを処理した文字列と残りを返す。
 -- \x は \x7F まで（&str は正しい UTF-8 でなければならないため）。\u{…} で Unicode のコードポイントを書ける
 stringLiteral :: String -> Either String (String, String)
-stringLiteral = quotedLiteral "string literal" Right escape
+stringLiteral = quotedLiteral "string literal" Right charEscape
+
+-- 文字列リテラルと文字リテラルのエスケープ（'\' の後ろ）を読み、文字と残りを返す
+charEscape :: String -> Either String (Char, String)
+charEscape ('u' : rest) = unicodeEscape rest
+charEscape cs = do
+  (v, rest) <- escapeSequence cs
+  if v > 0x7F then Left "out of range hex escape" else Right (toEnum v, rest)
+
+-- 文字リテラルの開きの ' より後ろ（閉じる ' まで）を読み、文字と残りを返す。書けるのはコードポイント1つかエスケープ1つ。
+-- 見た目が1文字でも、結合文字や ZWJ でつないだ絵文字は2つ以上なのでエラーになる（docs/step073.md 1.2）
+charLiteral :: String -> Either String (Char, String)
+charLiteral input = case input of
+  '\'' : '\'' : _ -> mustEscape "\\'"
+  '\'' : _ -> Left "empty character literal"
+  '\n' : _ -> mustEscape "\\n"
+  '\t' : _ -> mustEscape "\\t"
+  '\r' : _ -> mustEscape "\\r"
+  "\\" -> unterminated
+  '\\' : cs -> charEscape cs >>= uncurry close
+  c : cs -> close c cs
+  [] -> unterminated
   where
-    escape ('u' : rest) = unicodeEscape rest
-    escape cs = do
-      (v, rest) <- escapeSequence cs
-      if v > 0x7F then Left "out of range hex escape" else Right (toEnum v, rest)
+    close c ('\'' : rest) = Right (c, rest)
+    close _ rest
+      | closedOnLine rest = Left "character literal may only contain one codepoint"
+      | otherwise = unterminated
+    -- 同じ行に閉じる ' があるか
+    closedOnLine ('\\' : c : cs) | c /= '\n' = closedOnLine cs
+    closedOnLine (c : cs) = c == '\'' || (c /= '\n' && closedOnLine cs)
+    closedOnLine [] = False
+    mustEscape e = Left ("character must be escaped in character literal: " ++ e)
+    unterminated = Left "unterminated character literal"
 
 -- バイト文字列リテラルの開きの " より後ろを読み、バイト列と残りを返す。書けるのは ASCII の文字と、
 -- バイトリテラルと同じエスケープ（\x は \xFF まで。\u は不可）
@@ -783,6 +819,7 @@ parseType "u8" = Right (TyInt Unsigned W8)
 parseType "str" = Left "str type must be used behind a reference: &str"
 parseType "usize" = Right TUsize
 parseType "bool" = Right TBool
+parseType "char" = Right TChar
 -- 組み込みの型名でなければ構造体名とみなす（定義の有無は compile 側で検査する）
 parseType ty = Right (TStruct ty)
 
@@ -1097,10 +1134,10 @@ parseCast sl tokens = do
 parseCastRest :: StructLits -> Expr -> [Token] -> ParseResult Expr
 parseCastRest sl expr (TAs : rest) = do
   (tyExpr, rest') <- parseTypeAnnotation rest
-  -- キャスト先は整数型だけなので、長さ（配列）を含まない解決済みの型にできる
-  case traverse (const Nothing) tyExpr >>= \ty -> ty <$ intRepr ty of
+  -- キャスト先は整数型と char だけなので、長さ（配列）を含まない解決済みの型にできる
+  case traverse (const Nothing) tyExpr >>= \ty -> if ty == TChar then Just ty else ty <$ intRepr ty of
     Just ty -> parseCastRest sl (Cast expr ty) rest'
-    Nothing -> Left "invalid cast target: only integer types (i32/i64/u32/u64/usize) are allowed"
+    Nothing -> Left "invalid cast target: only integer types and char are allowed"
 parseCastRest _ expr rest = Right (expr, rest)
 
 -- multiplicative ::= cast (('*' | '/' | '%') cast)*
@@ -1180,6 +1217,7 @@ parsePrimary AllowStructLit (TIdent name : TLBrace : rest) = do
 parsePrimary NoStructLit (TIdent _ : TLBrace : TIdent _ : TColon : _) =
   Left "struct literal is not allowed in condition (surround it with parentheses)"
 parsePrimary _ (TIdent name : rest) = Right (Var name, rest)
+parsePrimary _ (TCharLit c : rest) = Right (CharLit c, rest)
 parsePrimary _ (TString str : rest) = Right (StrLit str, rest)
 -- 長さ0の配列型が無いので、空のバイト文字列は書けない（docs/step072.md 1.2）
 parsePrimary _ (TByteString [] : _) = Left "empty byte string literal is not supported"
