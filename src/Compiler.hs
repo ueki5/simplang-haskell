@@ -1,4 +1,4 @@
-module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, structScope, structKey, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, run) where
+module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, structScope, structKey, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, slotCount, widthBytes, run) where
 
 import Control.Monad (foldM, unless, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
@@ -96,6 +96,11 @@ data Instr
     LoadIndSlots Int
   | -- アドレス（先頭）、n 個の64bitの値（最後のスロットが上）の順にpopし、アドレスの先へ並べてストアする
     StoreIndSlots Int
+  | -- 操作スタックの [コピー元のアドレス, コピー先のアドレス]（先頭がコピー先）をpopし、n バイトを前から1バイトずつ順に写す
+    -- （配列・構造体のコピー 用。領域が重なる場合も前から写した結果になることを [e; N] の初期化で使う。docs/step075.md 1.2）
+    IMemCopy Int
+  | -- 操作スタックの2つのアドレスをpopし、その先の n バイトがすべて等しければ 1、異なれば 0 をpushする（配列の比較 用）
+    IMemEq Int
   | -- 関数呼び出し: 操作スタックに積まれた引数（左から順、1つ目のIntは引数のスロット数の合計）を
     -- 引数の位置へ割り当ててcallし、戻り値（2つ目のIntはそのスロット数）を%rax（2スロットなら続けて%rdx）からpushして戻す
     ICall String Int Int
@@ -198,7 +203,7 @@ storageWidth (TArray elemTy _) = storageWidth elemTy
 -- スライスは2スロットとも64bit（先頭ポインタと長さ）
 storageWidth (TSlice _) = W64
 storageWidth TStr = W64
--- 構造体は幅の異なる値の集まりなので、1つの格納幅を持たない（末端の値 leaves の単位で扱う）
+-- 構造体は幅の異なる値の集まりなので、1つの格納幅を持たない
 storageWidth (TStruct name) = error ("storageWidth: struct has no single width: " ++ name)
 
 -- 構造体の配置: フィールドの (名前, 先頭からのオフセット, 型)（宣言順）、全体の大きさ、アラインメント
@@ -256,20 +261,6 @@ alignOf :: Structs -> Type -> Int
 alignOf structs (TArray elemTy _) = alignOf structs elemTy
 alignOf structs (TStruct name) = maybe 1 sdAlign (Map.lookup name structs)
 alignOf _ ty = widthBytes (storageWidth ty)
-
--- 型の値を構成する末端の値の (先頭からのオフセット, 末端の型) の並び。配列・構造体のコピー・比較はこの単位で行う
--- （入れ子も平らにして扱う。構造体のパディングは含まない。docs/step052.md 1.2）
-type Leaf = (Int, Type)
-
-leaves :: Structs -> Type -> [Leaf]
-leaves structs (TArray elemTy n) =
-  [(i * stackBytes structs elemTy + off, ty) | i <- [0 .. n - 1], (off, ty) <- leaves structs elemTy]
-leaves structs (TStruct name) =
-  [(fieldOff + off, ty) | (_, fieldOff, fieldTy) <- maybe [] sdFields (Map.lookup name structs), (off, ty) <- leaves structs fieldTy]
--- スライス・&str は2つの usize（先頭ポインタと長さ）に分ける。写すだけなら組であることを知る必要が無い（docs/step058.md 1.2）
-leaves _ ty
-  | slotCount ty == 1 = [(0, ty)]
-  | otherwise = [(off, TUsize) | off <- slotOffsets ty 0]
 
 -- 操作スタックに載せず、メモリ上の場所として扱う型（配列・構造体）か
 isAggregate :: Type -> Bool
@@ -429,8 +420,9 @@ type Globals = Map String (Loc, Type)
 data StaticInit = SInt Int | SAddr String Int | SStr [Int]
   deriving (Show, Eq)
 
--- static の静的領域に並べるもの: 格納幅を持つ値、または構造体のパディング（バイト数）
-data StaticItem = SVal Width StaticInit | SPad Int
+-- static の静的領域に並べるもの: 格納幅を持つ値、構造体のパディング（バイト数）、
+-- または `[e; N]` の要素1つ分の並びの N 回の繰り返し（docs/step075.md 1.4）
+data StaticItem = SVal Width StaticInit | SPad Int | SRepeat Int [StaticItem]
   deriving (Show, Eq)
 
 -- static の静的領域上の初期値: (シンボル名, アラインメント, 先頭から隙間なく並べた値とパディングの列)
@@ -972,10 +964,9 @@ compileFnDecl decls globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
       -- （写す命令列は引数レジスタを壊しうるため）
       copyInstrs =
         concat
-          [ Load W64 slot : addOffset o ++ [LoadInd (storageWidth leafTy), Store (storageWidth leafTy) (off + o)]
+          [ [Load W64 slot, LoadAddr off, IMemCopy (stackBytes (dclStructs decls) ty)]
           | (n, off, ty) <- assigned,
-            Just slot <- [Map.lookup n aggregateSlots],
-            (o, leafTy) <- leaves (dclStructs decls) ty
+            Just slot <- [Map.lookup n aggregateSlots]
           ]
       ctx0 = Ctx decls env0 bodyCursor Nothing (Just (name, retTy, endLabel, retSlot))
   (env1, cursor1, stmtInstrs) <- compileStmtsFrom ctx0 stmts
@@ -1476,9 +1467,7 @@ aggregateAddr ctx ty base
   | isPlaceExpr base = do
       (_, instrs, cursor) <- addressOf ctx (Just ty) base
       pure (instrs, cursor)
-  | otherwise = do
-      (instrs, _, off) <- aggregateTemp ctx ty base
-      pure (instrs ++ [LoadAddr off], off)
+  | otherwise = aggregateTemp ctx ty base
 
 -- 場所の式（変数・*p・a[i]・s.x）か
 isPlaceExpr :: Expr -> Bool
@@ -1587,6 +1576,7 @@ buildGlobals modName scope structs decls = do
   where
     symbol = mangle modName
     symbolItem (SVal w (SAddr x off)) = SVal w (SAddr (symbol x) off)
+    symbolItem (SRepeat n items) = SRepeat n (map symbolItem items)
     symbolItem item = item
     -- static にはすべての型を書ける
     staticType env vis name tyExpr = do
@@ -1636,17 +1626,19 @@ evalConst constDecls staticNames visiting done name
         v <- evalConstExpr done' name ty e
         Right (Map.insert name (v, ty) done')
 
--- static の初期値を評価する（配列は要素ごと、構造体はフィールドごと。[e; N] は e を1回評価して N 個並べる）。
+-- static の初期値を評価する（配列は要素ごと、構造体はフィールドごと。[e; N] は e を1回評価し、N 回の繰り返しにする）。
 -- 末端の値を（先頭からのオフセット, 格納サイズ, 値）の並びとして求め、オフセットの隙間をパディングで埋める（docs/step055.md 1.2）。
 -- staticTypes は同じソースの static の型の表（定数式からの参照の禁止と、アドレスの定数の解決に使う）。
 -- lenEnv は `[e; N]` の長さの評価に使う Env（同じソースの const と static）
 evalStatic :: Decls -> Env -> Map String (Int, Type) -> Map String Type -> (String, Type, Expr) -> Either String StaticData
-evalStatic decls lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs ty,) . fillPadding 0 . sortOn (\(off, _, _) -> off) <$> evalInit ty e
+evalStatic decls lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs ty,) . layoutItems ty <$> evalInit ty e
   where
     structs = dclStructs decls
     -- フィールドは任意の順に書けるので、オフセットの順に並べてから隙間を埋める（末尾は全体の大きさまで）
-    fillPadding pos [] = pad (stackBytes structs ty - pos)
-    fillPadding pos ((off, size, item) : rest) = pad (off - pos) ++ item : fillPadding (off + size) rest
+    layoutItems itemTy = fillPadding 0 . sortOn (\(off, _, _) -> off)
+      where
+        fillPadding pos [] = pad (stackBytes structs itemTy - pos)
+        fillPadding pos ((off, size, item) : rest) = pad (off - pos) ++ item : fillPadding (off + size) rest
     pad n = [SPad n | n > 0]
     shift n items = [(off + n, size, item) | (off, size, item) <- items]
     evalInit (TArray elemTy len) e1 = case e1 of
@@ -1657,7 +1649,7 @@ evalStatic decls lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs
         k <- evalArrayLen lenEnv kExpr
         when (k /= len) $ lengthMismatch len k
         items <- evalInit elemTy e2
-        Right (concat [shift (i * stackBytes structs elemTy) items | i <- [0 .. len - 1]])
+        Right [(0, len * stackBytes structs elemTy, SRepeat len (layoutItems elemTy items))]
       _ -> Left "array must be initialized with an array literal"
     evalInit structTy@(TStruct _) e1 = case e1 of
       StructLit litName inits -> do
@@ -2253,52 +2245,38 @@ arrayLeafType :: Type -> Type
 arrayLeafType (TArray elemTy _) = arrayLeafType elemTy
 arrayLeafType ty = ty
 
--- 配列どうしの比較（== / !=）。左辺・右辺の準備（*e の評価・配列リテラルの格納）の後に、末端の値ごとに
--- 両辺の値を読んで ICmpNe し、IAdd で足し合わせる（異なる値の個数になる）。最後に 0 と比べる（finalCmp）。
--- 要素の読み出しに副作用は無いので、短絡しない展開でも結果は同じ（docs/step045.md 1.1）
+-- 配列どうしの比較（== / !=）。左辺・右辺のアドレスを積み、全体をまとめてバイトで比べる。最後に 1 と比べる（finalCmp）。
+-- 比較できる型の値にはパディングが無く、等しい値は同じバイト列になる（docs/step075.md 1.3）
 compileArrayCompare :: Ctx -> Type -> Expr -> Expr -> Instr -> CompileM [Instr]
 compileArrayCompare ctx arrTy l r finalCmp = do
-  (setupL, readL, cursorL) <- aggregateOperand ctx arrTy l
+  (addrL, cursorL) <- aggregateOperand ctx arrTy l
   -- 右辺は左辺の一時領域の下でコンパイルし、左辺の一時領域を壊さない
-  (setupR, readR, _) <- aggregateOperand ctx {ctxCursor = cursorL} arrTy r
-  let compareAt i leaf = readL leaf ++ readR leaf ++ [ICmpNe] ++ [IAdd W64 | i > (0 :: Int)]
-  pure (setupL ++ setupR ++ concat (zipWith compareAt [0 ..] (leaves (ctxStructs ctx) arrTy)) ++ [Push 0, finalCmp])
+  (addrR, _) <- aggregateOperand ctx {ctxCursor = cursorL} arrTy r
+  pure (addrL ++ addrR ++ [IMemEq (stackBytes (ctxStructs ctx) arrTy), Push 1, finalCmp])
 
--- 配列の比較のオペランド・コピー元の (準備の命令列, 末端の値を積む命令列, 後に使う cursor) を返す。
---   a  （配列型の変数）  → 準備なし。ローカルは値へ直接 Load、static は LoadGlobalAddr からの LoadInd
---   *e・a[i]・s.x（配列・構造体がある場所）
---                         → アドレスを1回だけ計算して一時スロットへ退避し、値ごとにそこから LoadInd
+-- 配列の比較のオペランド・コピー元の (先頭アドレスを積む命令列, 後に使う cursor) を返す。
+--   a・*e・a[i]・s.x（配列・構造体がある場所）→ その場所のアドレス（1回だけ計算する）
 --   配列・構造体のリテラル、配列・構造体を返すブロック・if、関数呼び出し
---                         → 一時領域へ書き込み（aggregateTemp）、ローカルの配列変数と同じく読む
+--                         → 一時領域へ書き込み（aggregateTemp）、そのアドレス
 -- それ以外は compileExprTyped に渡し、従来のエラーにする
-aggregateOperand :: Ctx -> Type -> Expr -> CompileM ([Instr], Leaf -> [Instr], Int)
+aggregateOperand :: Ctx -> Type -> Expr -> CompileM ([Instr], Int)
 aggregateOperand ctx ty e = case e of
   Var name
-    | Just (LLocal off, varTy) <- lookupVar name (ctxEnv ctx),
-      varTy == ty ->
-        pure ([], loadLeaf off, cursor)
-    | Just (LStatic sym, varTy) <- lookupVar name (ctxEnv ctx),
-      varTy == ty ->
-        pure ([], loadLeafInd [LoadGlobalAddr sym], cursor)
-  Deref _ -> viaAddress
-  Index _ _ -> viaAddress
-  Field _ _ -> viaAddress
+    | Just (LLocal off, varTy) <- lookupVar name (ctxEnv ctx), varTy == ty -> pure ([LoadAddr off], ctxCursor ctx)
+    | Just (LStatic sym, varTy) <- lookupVar name (ctxEnv ctx), varTy == ty -> pure ([LoadGlobalAddr sym], ctxCursor ctx)
+  -- 一時値の一部（f().a など）なら、返る cursor は読み終えるまで壊してはいけない一時領域の下
+  Deref _ -> compilePlaceAddr ctx ty e
+  Index _ _ -> compilePlaceAddr ctx ty e
+  Field _ _ -> compilePlaceAddr ctx ty e
   _ | isAggregateLiteral e || isBlockOrIf e || isCall e -> aggregateTemp ctx ty e
   _ -> compileExprTyped ctx ty e >> failC ("array cannot be used as a value: " ++ show e)
-  where
-    cursor = ctxCursor ctx
-    viaAddress = do
-      let slot = cursor - 8
-      (instrs, cursor') <- compilePlaceAddr ctx {ctxCursor = slot} ty e
-      -- 一時値の一部（f().a など）なら、cursor' は読み終えるまで壊してはいけない一時領域の下
-      pure (instrs ++ [Store W64 slot], loadLeafInd [Load W64 slot], cursor')
 
 -- 配列の式の値を cursor の下の一時領域へ書き込む。戻り値は aggregateOperand と同じ
-aggregateTemp :: Ctx -> Type -> Expr -> CompileM ([Instr], Leaf -> [Instr], Int)
+aggregateTemp :: Ctx -> Type -> Expr -> CompileM ([Instr], Int)
 aggregateTemp ctx ty e = do
   let off = ctxCursor ctx - stackBytes (ctxStructs ctx) ty
   instrs <- compileAggregateInto ctx {ctxCursor = off} ty (DestLocal off) e
-  pure (instrs, loadLeaf off, off)
+  pure (instrs ++ [LoadAddr off], off)
 
 -- 型 ty の値がある場所（*e・a[i]・s.x）の (アドレスを積む命令列, 後に使う cursor)
 compilePlaceAddr :: Ctx -> Type -> Expr -> CompileM ([Instr], Int)
@@ -2306,13 +2284,6 @@ compilePlaceAddr ctx ty place = do
   (placeTy, instrs, cursor) <- addressOf ctx (Just ty) place
   when (placeTy /= ty) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName placeTy)
   pure (instrs, cursor)
-
--- 末端の値を積む命令列（ローカルの領域 off から / 先頭アドレスを積む命令列 base が指す先から）
-loadLeaf :: Int -> Leaf -> [Instr]
-loadLeaf off (o, ty) = [Load (storageWidth ty) (off + o)]
-
-loadLeafInd :: [Instr] -> Leaf -> [Instr]
-loadLeafInd base (o, ty) = base ++ addOffset o ++ [LoadInd (storageWidth ty)]
 
 -- 実引数を左から順にコンパイルする。配列・構造体の実引数は cursor の下の一時領域に写しを作ってその先頭アドレスを積み、
 -- 後の実引数はその下を cursor にする（後の実引数の評価が写しを壊さないように。docs/step050.md 1.1）
@@ -2359,25 +2330,21 @@ compileAggregateCall ctx ty dest name args = do
   when (retTy /= ty) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName retTy)
   when (length paramTys /= length args) $
     failC ("wrong number of arguments for " ++ name ++ ": expected " ++ show (length paramTys) ++ ", found " ++ show (length args))
-  destAddr <- case dest of
-    DestLocal off -> pure [LoadAddr off]
-    DestIndirect slot off -> pure (Load W64 slot : addOffset off)
-    _ -> failC "internal error: invalid destination of aggregate call"
+  destAddr <- aggregateDest ctx ty dest
   argInstrs <- compileCallArgs ctx paramTys args
   pure (destAddr ++ argInstrs ++ [ICall sym (1 + sum (map slotCount paramTys)) 1, IPop])
 
 -- 配列リテラルを要素ごとに書き込み先へ格納する。要素が配列なら、書き込み先をずらして compileAggregateInto で書き込む。
--- [e; N] は e を1回だけ評価して要素0へ格納し、残りの要素へはそれをコピーする（副作用は1回のみ）
+-- [e; N] は e を1回だけ評価して要素0へ格納し（副作用は1回のみ）、1要素ずらした位置へ前から順に写して
+-- 残りの要素を埋める（写した要素が次のコピー元になる。docs/step075.md 1.2）
 compileArrayLit :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
 compileArrayLit ctx ty dest initExpr = do
-  (_, write) <- aggregateDest ctx ty dest
   (elemTy, len) <- case ty of
     TArray t n -> pure (t, n)
     _ -> do
       found <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) initExpr)
       failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName found)
-  let structs = ctxStructs ctx
-      size = stackBytes structs elemTy
+  let size = stackBytes (ctxStructs ctx) elemTy
   case initExpr of
     ArrayLit es
       | length es /= len -> lengthMismatch len (length es)
@@ -2386,14 +2353,11 @@ compileArrayLit ctx ty dest initExpr = do
       k <- lift (evalArrayLen (ctxEnv ctx) kExpr)
       when (k /= len) $ lengthMismatch len k
       first <- writeValue ctx dest 0 elemTy e
-      pure (first ++ concat [write (i * size + o, t) (readFirst (o, t)) | i <- [1 .. len - 1], (o, t) <- leaves structs elemTy])
+      src <- aggregateDest ctx ty dest
+      dst <- aggregateDest ctx ty (shiftDest size dest)
+      pure (first ++ if len == 1 then [] else src ++ dst ++ [IMemCopy ((len - 1) * size)])
     _ -> failC "array must be initialized with an array literal"
   where
-    -- 書き込み済みの要素0の末端の値を読む命令列
-    readFirst = case dest of
-      DestIndirect slot off -> \(o, t) -> loadLeafInd [Load W64 slot] (off + o, t)
-      DestLocal off -> loadLeaf off
-      _ -> const []
     lengthMismatch :: Int -> Int -> CompileM a
     lengthMismatch len found =
       failC ("array length mismatch: expected " ++ show len ++ ", found " ++ show found)
@@ -2434,12 +2398,10 @@ writeValue ctx dest off ty e
       found <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
       failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName found)
   | otherwise = do
-      (_, write) <- aggregateDest ctx ty dest
       instrs <- compileExprTyped ctx ty e
-      -- 最上段が最後のスロットなので、複数スロットの値は後ろのスロットから書き込む
-      pure $ case reverse (leaves (ctxStructs ctx) ty) of
-        (o, t) : rest -> write (off + o, t) instrs ++ concat [write (off + o', t') [] | (o', t') <- rest]
-        [] -> instrs
+      (instrs ++) <$> case shiftDest off dest of
+        DestLocal o -> pure (storeLocal ty o)
+        dest' -> (++ [storeInd ty]) <$> aggregateDest ctx ty dest'
 
 -- 配列・構造体のリテラルか
 isAggregateLiteral :: Expr -> Bool
@@ -2520,9 +2482,9 @@ mayHaveEffects e = case e of
   UnitLit -> False
   Var _ -> False
 
--- 配列のコピー（let の初期化・配列全体への代入）。コピー元の型を検査し、右辺（コピー元）の準備、
--- 左辺（コピー先）の準備の順に命令を並べ、末端の値ごとに読み出して書き込む命令列を展開する（docs/step046.md）。
--- コピー元の準備は aggregateOperand が担い、代入の右辺の配列リテラルは一時領域へ格納してから写す
+-- 配列のコピー（let の初期化・配列全体への代入）。コピー元の型を検査し、右辺（コピー元）、
+-- 左辺（コピー先）のアドレスの順に積んで、全体をまとめて写す（docs/step046.md・step075.md 1.1）。
+-- コピー元のアドレスは aggregateOperand が担い、代入の右辺の配列リテラルは一時領域へ格納してから写す
 compileAggregateCopy :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
 compileAggregateCopy ctx ty dest src = do
   -- 配列リテラルは格納するとき（compileArrayLit）に、ブロック・if は末尾式ごとに（compileAggregateInto）、
@@ -2535,29 +2497,20 @@ compileAggregateCopy ctx ty dest src = do
       Just t -> failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName t)
       Nothing -> failC ("type mismatch: expected " ++ typeName ty ++ ", found integer literal")
   -- コピー先のアドレスの計算に副作用がありうれば、コピー元を書き換えうるので、先に一時領域へ写し終える（docs/step052.md 1.4）
-  (setupSrc, readSrc, cursorSrc) <- case dest of
+  (srcAddr, cursorSrc) <- case dest of
     DestPlace place | mayHaveEffects place -> aggregateTemp ctx ty src
     _ -> aggregateOperand ctx ty src
-  -- コピー先の一時スロットは、コピー元の一時領域の下に取る
-  (setupDst, writeDst) <- aggregateDest ctx {ctxCursor = cursorSrc} ty dest
-  pure (setupSrc ++ setupDst ++ concat [writeDst leaf (readSrc leaf) | leaf <- leaves (ctxStructs ctx) ty])
+  -- コピー先のアドレスの計算は、コピー元の一時領域の下で行う
+  dstAddr <- aggregateDest ctx {ctxCursor = cursorSrc} ty dest
+  pure (srcAddr ++ dstAddr ++ [IMemCopy (stackBytes (ctxStructs ctx) ty)])
 
--- 配列のコピー先の (準備の命令列, 末端の値（値を積む命令列）を書き込む命令列を作る関数) を返す。
---   ローカルの配列変数 → 直接 Store
---   static の配列変数  → 値を積んでから LoadGlobalAddr からのオフセットを積み、StoreInd
---   *p・a[i]           → アドレスを1回だけ計算して一時スロットへ退避し、値を積んでからそこからのアドレスを積み、StoreInd
---   戻り先スロット     → 値を積んでから、戻り先スロットのアドレスからのオフセットを積み、StoreInd
-aggregateDest :: Ctx -> Type -> AggregateDest -> CompileM ([Instr], Leaf -> [Instr] -> [Instr])
+-- 配列・構造体のコピー先・書き込み先の先頭アドレスを積む命令列
+aggregateDest :: Ctx -> Type -> AggregateDest -> CompileM [Instr]
 aggregateDest ctx ty dest = case dest of
-  DestLocal off -> pure ([], \(o, t) v -> v ++ [Store (storageWidth t) (off + o)])
-  DestStatic sym -> pure ([], storeVia [LoadGlobalAddr sym] 0)
-  DestPlace place -> do
-    let slot = ctxCursor ctx - 8
-    (instrs, _) <- compilePlaceAddr ctx {ctxCursor = slot} ty place
-    pure (instrs ++ [Store W64 slot], storeVia [Load W64 slot] 0)
-  DestIndirect slot off -> pure ([], storeVia [Load W64 slot] off)
-  where
-    storeVia base off (o, t) v = v ++ base ++ addOffset (off + o) ++ [StoreInd (storageWidth t)]
+  DestLocal off -> pure [LoadAddr off]
+  DestStatic sym -> pure [LoadGlobalAddr sym]
+  DestPlace place -> fst <$> compilePlaceAddr ctx ty place
+  DestIndirect slot off -> pure (Load W64 slot : addOffset off)
 
 -- 添字アクセスの基底の長さ。配列（へのポインタ）は型の要素数、スライスは操作スタック上の長さのスロット
 data BaseLen = StaticLen Int | DynLen
