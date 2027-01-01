@@ -1,4 +1,4 @@
-module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, structScope, structKey, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, bufCloneSym, slotCount, widthBytes, frameSize, run) where
+module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, structScope, structKey, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, bufCloneSym, bufAppendSym, strPushSym, slotCount, widthBytes, frameSize, run) where
 
 import Control.Monad (foldM, unless, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
@@ -648,7 +648,9 @@ data Ctx = Ctx
     -- スタック上の次の空き位置（%rbp 相対、負の方向へ伸びる）
     ctxCursor :: Int,
     ctxLoop :: LoopCtx,
-    ctxReturn :: ReturnCtx
+    ctxReturn :: ReturnCtx,
+    -- 外側の for がたどっている String の変数の場所（本体での追記の検査用。docs/step079.md 1.7）
+    ctxIterating :: [Loc]
   }
 
 -- 文脈の構造体の表
@@ -863,7 +865,8 @@ compileFor ctx name iter body = do
         ctx
           { ctxEnv = Map.singleton name (LLocal (fsVar steps), fsVarType steps) : ctxEnv ctx,
             ctxCursor = fsCursor steps,
-            ctxLoop = Just (startLabel, endLabel)
+            ctxLoop = Just (startLabel, endLabel),
+            ctxIterating = maybeToList iterated ++ ctxIterating ctx
           }
   bodyInstrs <- compileUnitBlock bodyCtx body
   pure
@@ -875,6 +878,19 @@ compileFor ctx name iter body = do
         ++ bodyInstrs
         ++ [Jmp startLabel, Label endLabel]
     )
+  where
+    iterated = case iter of
+      ForEach e -> fst <$> (viewedVar e >>= \x -> lookupVar x (ctxEnv ctx))
+      _ -> Nothing
+
+-- 文字列の中身を指す式（s.chars()・s.as_bytes()・&s.as_bytes()[1..] など）の元の変数
+viewedVar :: Expr -> Maybe String
+viewedVar e = case e of
+  Var name -> Just name
+  Deref p -> viewedVar p
+  MethodCall recv name _ | name `elem` ["chars", "as_bytes", "as_str"] -> viewedVar recv
+  AddrOf (SliceRange base _ _) -> viewedVar base
+  _ -> Nothing
 
 -- for の取り出し方（取り出すものの種類によって違う部分）
 data ForSteps = ForSteps
@@ -1023,7 +1039,7 @@ compileFnDecl decls globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
           | (n, off, ty) <- assigned,
             Just slot <- [Map.lookup n aggregateSlots]
           ]
-      ctx0 = Ctx decls env0 bodyCursor Nothing (Just (name, retTy, endLabel, retSlot))
+      ctx0 = Ctx decls env0 bodyCursor Nothing (Just (name, retTy, endLabel, retSlot)) []
   (env1, cursor1, stmtInstrs) <- compileStmtsFrom ctx0 stmts
   lift (checkNoLocalRef decls name env1 tailExpr)
   tailInstrs <- compileReturnValue ctx0 {ctxEnv = env1, ctxCursor = cursor1} retTy retSlot tailExpr
@@ -1258,7 +1274,10 @@ inferTyOf decls env expr = go expr
         _ -> Left ("cannot apply ! to a value of type " ++ typeName (defaultInferTy t))
     go (And _ _) = Right (ITKnown TBool)
     go (Or _ _) = Right (ITKnown TBool)
-    go (Add a b) = combine a b
+    go (Add a b) = do
+      ta <- go a
+      tb <- go b
+      if isStrOperand ta || isStrOperand tb then addStrTy ta tb else unifyInferTy ta tb
     go (Sub a b) = combine a b
     go (Mul a b) = combine a b
     go (Div a b) = combine a b
@@ -1374,6 +1393,25 @@ inferTyOf decls env expr = go expr
         Left ("cannot apply " ++ op ++ " to a value of type bool" ++ " (use " ++ (if op == "^" then "!=" else op ++ op) ++ ")")
       Right t
 
+-- 連結の被演算子になる文字列の型か（docs/step079.md 1.3）
+isStrOperand :: InferTy -> Bool
+isStrOperand t = t `elem` map ITKnown [TOwnedStr, TPtr TOwnedStr, TStr]
+
+-- 少なくとも一方が文字列である + の型。両辺とも文字列でなければならない
+addStrTy :: InferTy -> InferTy -> Either String InferTy
+addStrTy ta tb
+  | not (isStrOperand tb) = Left ("cannot add " ++ typeName (defaultInferTy tb) ++ " to String" ++ (if tb == ITKnown TChar then " (use push)" else ""))
+  | not (isStrOperand ta) = Left ("cannot add String to " ++ typeName (defaultInferTy ta))
+  | otherwise = Right (ITKnown TOwnedStr)
+
+-- l + r が文字列の連結か。文字列とそれ以外の + はエラーにする（型を推論できなければ False とし、従来の検査に任せる）
+isStrConcat :: Ctx -> Expr -> Expr -> Either String Bool
+isStrConcat ctx l r = case (,) <$> infer l <*> infer r of
+  Right (tl, tr) | isStrOperand tl || isStrOperand tr -> True <$ addStrTy tl tr
+  _ -> Right False
+  where
+    infer = inferTyOf (ctxDecls ctx) (ctxEnv ctx)
+
 -- 基底の型から部分スライスの型を決める。作れるのは配列・スライス・&str と、それらへのポインタ
 slicedType :: InferTy -> Either String Type
 slicedType t = case t of
@@ -1429,6 +1467,9 @@ methodRecvType (Just ty@(TPtr inner)) name args
 -- String・&String は、&str のメソッドを &str として受ける。as_str() は String だけ、to_string() は &str だけ（docs/step078.md 1.4）
 methodRecvType (Just ty) "as_str" args
   | isStringRecv ty = if null args then Right TStr else Left (wrongArity "as_str" 0 args)
+-- push_str()・push() は String・&String だけ（docs/step079.md）
+methodRecvType (Just ty) name args
+  | isStringRecv ty, isAppendMethod name = if length args == 1 then Right ty else Left (wrongArity name 1 args)
 methodRecvType (Just ty) name args
   | isStringRecv ty, name == "len" || isJust (strMethodArity name), name /= "to_string" = methodRecvType (Just TStr) name args
 methodRecvType (Just ty) "len" []
@@ -1450,6 +1491,10 @@ wrongArity name arity args = "wrong number of arguments for " ++ name ++ ": expe
 -- String・&String か（メソッドの受け手・部分文字列の基底として、中身を &str として読む）
 isStringRecv :: Type -> Bool
 isStringRecv ty = ty == TOwnedStr || ty == TPtr TOwnedStr
+
+-- String の末尾に追記するメソッドか
+isAppendMethod :: String -> Bool
+isAppendMethod name = name `elem` ["push_str", "push"]
 
 -- 型に属する関数の戻り値の型（名前と実引数の個数を検査する）
 pathCallType :: String -> String -> [Expr] -> Either String Type
@@ -1483,6 +1528,7 @@ methodResultType "as_bytes" _ = TSlice (TyInt Unsigned W8)
 methodResultType "is_char_boundary" _ = TBool
 methodResultType "as_str" _ = TStr
 methodResultType "to_string" _ = TOwnedStr
+methodResultType name _ | isAppendMethod name = TUnit
 methodResultType _ _ = TUsize
 
 -- len() を持つ型
@@ -1963,7 +2009,7 @@ exprVars _ = []
 -- ブロックは checkConstExpr で拒否済みなので、cursor・ループ・関数の文脈は使われない（ラベルは && と || だけが使う）
 evalConstExpr :: Map String (Int, Type) -> String -> Type -> Expr -> Either String Int
 evalConstExpr consts name ty e = do
-  let ctx = Ctx (Decls Map.empty Map.empty Map.empty) [Map.map (\(v, t) -> (LConst v, t)) consts] 0 Nothing Nothing
+  let ctx = Ctx (Decls Map.empty Map.empty Map.empty) [Map.map (\(v, t) -> (LConst v, t)) consts] 0 Nothing Nothing []
   instrs <- evalStateT (compileExprTyped ctx ty e) 0
   case run instrs of
     Left err | err `elem` ["division by zero", "shift amount out of range"] -> Left (err ++ " in constant expression: " ++ name)
@@ -2090,7 +2136,12 @@ compileExprTyped ctx expected (Var name) =
           -- const は評価済み（型の正規形へ揃え済み）の値をそのまま積む
           LConst v -> [Push v]
 -- [let ]xxx = expr + expr; / - / *（加減乗は符号の有無で下位ビットが変わらないため命令を共用し、u32のみ正規化し直す）
-compileExprTyped ctx expected (Add l r) = compileArith ctx expected l r (\sg w -> IAdd (opWidth w) : arithFixup sg w)
+compileExprTyped ctx expected (Add l r) = do
+  -- 文字列の連結は String の書き込み（compileAggregateInto）でのみ使える
+  concats <- if isIntType expected then pure False else lift (isStrConcat ctx l r)
+  when concats $
+    failC (if expected == TOwnedStr then "String cannot be used as a value: +" else "type mismatch: expected " ++ typeName expected ++ ", found String")
+  compileArith ctx expected l r (\sg w -> IAdd (opWidth w) : arithFixup sg w)
 compileExprTyped ctx expected (Sub l r) = compileArith ctx expected l r (\sg w -> ISub (opWidth w) : arithFixup sg w)
 compileExprTyped ctx expected (Mul l r) = compileArith ctx expected l r (\sg w -> IMul (opWidth w) : arithFixup sg w)
 -- [let ]xxx = expr / expr;
@@ -2287,6 +2338,7 @@ compileExprTyped ctx expected (MethodCall recvExpr name args) = do
     failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName resultTy)
   let strValue = compileStrValue ctx recvExpr
   case (recv, recvTy) of
+    _ | isAppendMethod name -> compileAppend ctx recvExpr name args
     -- e.to_string() は String の書き込み（compileAggregateInto）でのみ使える
     _ | resultTy == TOwnedStr -> failC ("String cannot be used as a value: " ++ name)
     -- s.as_str()（String の先頭の2つの値が、中身を指す &str になる）
@@ -2457,6 +2509,27 @@ compileCompare ctx expected l r allowBool cmp
       ri <- compileStrValue ctx r
       pure (li ++ ri ++ instrs)
 
+-- s.push_str(t)・s.push(c)。受け手の String のアドレス → 引数の順に評価し、ランタイムの関数を呼ぶ。関数の返す 0 を () とする
+compileAppend :: Ctx -> Expr -> String -> [Expr] -> CompileM [Instr]
+compileAppend ctx recv name args = do
+  recvTy <- lift (inferType decls env recv)
+  when (recvTy == TOwnedStr && (not (isPlaceExpr recv) || isTemporaryPart decls env recv)) $
+    failC "cannot modify a temporary value"
+  case viewedVar recv >>= \x -> (,) x <$> lookupVar x env of
+    Just (x, (loc, _)) | loc `elem` ctxIterating ctx -> failC ("cannot modify " ++ x ++ " while iterating over it")
+    _ -> pure ()
+  (recvInstrs, cursor) <-
+    if recvTy == TOwnedStr
+      then aggregateAddr ctx TOwnedStr recv
+      else (,ctxCursor ctx) <$> compileExprTyped ctx recvTy recv
+  let compileArg ty = concat <$> mapM (compileExprTyped ctx {ctxCursor = cursor} ty) args
+  if name == "push"
+    then (\arg -> recvInstrs ++ arg ++ [ICall strPushSym 2 1]) <$> compileArg TChar
+    else (\arg -> recvInstrs ++ arg ++ appendBytes) <$> compileArg TStr
+  where
+    decls = ctxDecls ctx
+    env = ctxEnv ctx
+
 -- &str・String・&String・&&str の式の中身を、&str の2スロットとして積む（比較・メソッドの受け手・部分文字列の基底 用）。
 -- 一時値の String は一時領域へ作る。積んだ先頭アドレスはヒープを指すので、一時領域は後の式が上書きしてよい
 compileStrValue :: Ctx -> Expr -> CompileM [Instr]
@@ -2507,6 +2580,7 @@ aggregateOperand ctx ty e = case e of
   Deref _ -> compilePlaceAddr ctx ty e
   Index _ _ -> compilePlaceAddr ctx ty e
   Field _ _ -> compilePlaceAddr ctx ty e
+  Add _ _ | ty == TOwnedStr -> aggregateTemp ctx ty e
   _ | isAggregateLiteral e || isBlockOrIf e || isCall e -> aggregateTemp ctx ty e
   _ -> compileExprTyped ctx ty e >> failC ("array cannot be used as a value: " ++ show e)
 
@@ -2548,6 +2622,7 @@ compileCallArgs ctx paramTys args = snd <$> foldM compileArg (ctxCursor ctx, [])
 --   構造体リテラル       → フィールドごとに書き込み先へ格納（compileStructLit）
 --   配列・構造体を返す fn の呼び出し → 書き込み先を戻り先として渡して呼ぶ（compileAggregateCall）
 --   String::new()・String::from(e)・e.to_string() → 書き込み先に String を作る（compileNewString）
+--   文字列の連結 a + b   → 書き込み先に a の String を作り、b を追記する（compileConcat）
 --   それ以外             → コピー（compileAggregateCopy）で書き込み先へ写す
 compileAggregateInto :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
 compileAggregateInto ctx ty dest e = case e of
@@ -2565,6 +2640,9 @@ compileAggregateInto ctx ty dest e = case e of
     recvTy <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) recv)
     _ <- lift (methodRecvType recvTy "to_string" args)
     compileNewString ctx ty dest (Just (if recvTy == Just (TPtr TStr) then Deref recv else recv))
+  Add l r | ty == TOwnedStr -> do
+    concats <- lift (isStrConcat ctx l r)
+    if concats then compileConcat ctx dest l r else compileAggregateCopy ctx ty dest e
   _ | isArrayLiteral e -> compileArrayLit ctx ty dest e
   _ -> compileAggregateCopy ctx ty dest e
 
@@ -2576,6 +2654,23 @@ compileNewString ctx ty dest e = do
   destAddr <- aggregateDest ctx ty dest
   pure (strInstrs ++ destAddr ++ cloneBytes)
 
+-- 文字列の連結 l + r（両辺は String・&String・&str）。書き込み先に l の String を作り、r を追記する。
+-- l が一時値（連結・関数の戻り値など）なら、書き込み先に直接作るので複製しない（docs/step079.md 1.5）
+compileConcat :: Ctx -> AggregateDest -> Expr -> Expr -> CompileM [Instr]
+compileConcat ctx dest l r = do
+  leftTy <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) l)
+  leftInstrs <-
+    if leftTy == TOwnedStr
+      then compileAggregateInto ctx TOwnedStr dest l
+      else compileNewString ctx TOwnedStr dest (Just l)
+  destAddr <- aggregateDest ctx TOwnedStr dest
+  rightInstrs <- compileStrValue ctx r
+  pure (leftInstrs ++ destAddr ++ rightInstrs ++ appendBytes ++ [IPop])
+
+-- 操作スタックの [String のアドレス, 先頭アドレス, 長さ] を取り、String の末尾に追記して 0 を積む命令列
+appendBytes :: [Instr]
+appendBytes = [Push 1, ICall bufAppendSym 4 1]
+
 -- 操作スタックの [先頭アドレス, 長さ, 書き込み先のアドレス] を取り、中身を複製した String を書き込み先に作る命令列
 cloneBytes :: [Instr]
 cloneBytes = [Push 1, ICall bufCloneSym 4 1, IPop]
@@ -2584,6 +2679,12 @@ cloneBytes = [Push 1, ICall bufCloneSym 4 1, IPop]
 -- 引数は 元の先頭アドレス・要素数・書き込み先・要素の大きさ で、書き込み先のアドレスを返す（docs/step078.md 1.3）
 bufCloneSym :: String
 bufCloneSym = ".Lbuf_clone"
+
+-- 追記するランタイムの関数（CodeGen の bufAppend・strPush）の名前。どちらも 0 を返す（docs/step079.md 1.6）。
+-- 引数は、対象のアドレス・追記元の先頭アドレス・要素数・要素の大きさ と、対象のアドレス・文字
+bufAppendSym, strPushSym :: String
+bufAppendSym = ".Lbuf_append"
+strPushSym = ".Lstr_push"
 
 -- 配列・構造体を返す fn の呼び出し。書き込み先のアドレスを隠し引数（第1引数）として積み、通常の実引数を続けて呼ぶ。
 -- 戻ってきた戻り先のアドレス（%rax）は使わずに捨てる（docs/step051.md 1.1）
@@ -2740,7 +2841,7 @@ mayHaveEffects e = case e of
   Ge a b -> any mayHaveEffects [a, b]
   ArrayLit es -> any mayHaveEffects es
   ArrayRepeat a _ -> mayHaveEffects a
-  MethodCall recv _ args -> any mayHaveEffects (recv : args)
+  MethodCall recv name args -> isAppendMethod name || any mayHaveEffects (recv : args)
   PathCall _ _ args -> any mayHaveEffects args
   Lit _ -> False
   LitTyped _ _ -> False

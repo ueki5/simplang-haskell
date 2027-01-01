@@ -76,7 +76,7 @@ type StructNames  = Map String String       -- ソースに書かれた構造体
 data StructScope  = StructScope { scNames :: StructNames, scPrivate :: [String] }  -- あるソースから見える構造体と、その中の自分の非公開の構造体
 data Decls   = Decls { dclSigs :: FnSigs, dclStructs :: Structs, dclStructNames :: StructNames }  -- 型推論・コンパイルで参照する宣言の表
 data Imports = Imports { impSigs :: FnSigs, impGlobals :: Globals, impStructNames :: StructNames, impStructFields :: StructFields }  -- ほかのソースから取り込む定義
-data Ctx     = Ctx { ctxDecls :: Decls, ctxEnv :: Env, ctxCursor :: Int, ctxLoop :: LoopCtx, ctxReturn :: ReturnCtx }  -- 文・式のコンパイルの文脈
+data Ctx     = Ctx { ctxDecls :: Decls, ctxEnv :: Env, ctxCursor :: Int, ctxLoop :: LoopCtx, ctxReturn :: ReturnCtx, ctxIterating :: [Loc] }  -- 文・式のコンパイルの文脈（ctxIterating は、外側の for がたどっている変数の場所）
 data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fsExtern :: Bool }  -- 仮引数の型, 戻り値型, 呼び出すシンボル名, extern "C" の宣言か
 type FnSigs  = Map String FnSig             -- fn 名 → シグネチャ
 type Globals = Map String (Loc, Type)       -- const/static 名 → (LConst 値 / LStatic 名, 型)
@@ -221,6 +221,10 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - 作成（`compileNewString`。`String::new()`・`String::from(e)` の `PathCall` と `e.to_string()`）は、文字列の2スロット・書き込み先のアドレス・要素の大きさ 1 を積んで、ランタイムの関数 `.Lbuf_clone`（`bufCloneSym`）を `ICall` で呼ぶ（`cloneBytes`）
   - コピー（`compileAggregateCopy`）は、コピー元が場所の式なら中身を `.Lbuf_clone` で複製し、一時値なら 24 バイトを `IMemCopy` で写す。値渡しの呼ばれる側も、呼び出し側が作った写しを `IMemCopy` で受け取る
   - 中身を `&str` として読む箇所（比較・メソッドの受け手・部分文字列の基底・`chars()`）は `compileStrValue` が、`String`・`&String`・`&&str`・`&str` のどれでも2スロットにする。期待型が `&str` の箇所での `&String` からの変換は、`compileExprTyped` の入口で行う
+  - 追記（`compileAppend`）は、受け手のアドレス・引数を積んで `.Lbuf_append`（`bufAppendSym`。要素の大きさも渡す）か `.Lstr_push`（`strPushSym`。UTF-8 にして `.Lbuf_append` を呼ぶ）を `ICall` で呼び、返る 0 を `()` の値とする。容量が足りなければ2倍（足りなければ必要な長さ）を確保し、写し終えてから元の領域を解放する。長さ 0 の追記は何も書き込まない（static の初期値は読み取り専用の領域を指すため）
+  - 連結 `a + b`（`compileConcat`）は、書き込み先に a の `String` を作ってから b を追記する。a が一時値なら書き込み先に直接作るので、`a + b + c` の途中の結果は複製しない。両辺の型は `inferTyOf` の `Add` と `isStrConcat` が調べる（docs/step079.md）
+  - `compileFor` は、たどっている文字列の元の変数（`viewedVar`）の場所を `ctxIterating` に加え、`compileAppend` がその変数への追記をエラーにする
+  - ランタイムの関数は、使うファイルにだけ出力する（`codegen` の `bufRuntime`）。確保の失敗の処理（`allocError`）は共用する
   - 容量 0 は、ヒープに領域を持たないことを表す。空文字列と static の初期値（`evalStatic`。リテラルを直接指す）が当たる
   - main の戻り値は、一時領域に作ってから `&str` の2スロットを積み、`&str` と同じエピローグで表示する
   - 配列・スライスの要素は `checkNoStringElems`（型注釈）と `inferTyOf`（リテラル）、フィールドは `resolveStructFields` でエラーにする

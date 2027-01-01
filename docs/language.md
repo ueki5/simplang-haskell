@@ -105,7 +105,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 | 6 | `^` | 同じ整数型どうし | 同じ整数型 |
 | 7 | `&` | 同じ整数型どうし | 同じ整数型 |
 | 8 | `<<` `>>` | 整数（右辺のシフト量は、左辺と違う整数型でもよい） | 左辺の整数型 |
-| 9 | `+` `-` | 同じ整数型どうし | 同じ整数型 |
+| 9 | `+` `-` | 同じ整数型どうし。`+` は文字列（`String`・`&String`・`&str`）どうしの連結にも使う（→ 6.2） | 同じ整数型（連結は `String`） |
 | 10 | `*` `/` `%` | 同じ整数型どうし | 同じ整数型 |
 | 11 | `as` 型（後置） | 整数型・char | キャスト先の型（→ 4.5） |
 | 12 | `-` `!` `&` `*`（前置の単項演算子） | → 4.4 | |
@@ -162,7 +162,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 
 - 関数呼び出し `f(a, b)`：実引数は仮引数の型と厳密に一致しなければならない
 - 配列リテラル `[e1, e2, ...]` / `[e; N]`：`let` の初期化式でのみ使える（→ 6）
-- 長さ `e.len()`：配列・配列へのポインタは要素数 `N`、スライスは長さ、`&str` はバイト数。型は `usize`。メソッド呼び出しの構文で使えるのは `len` と、`&str` の `as_ptr`・`as_bytes`・`is_char_boundary`・`chars`・`to_string`、`String` の `as_str`（→ 6.2）だけ
+- 長さ `e.len()`：配列・配列へのポインタは要素数 `N`、スライスは長さ、`&str` はバイト数。型は `usize`。メソッド呼び出しの構文で使えるのは `len` と、`&str` の `as_ptr`・`as_bytes`・`is_char_boundary`・`chars`・`to_string`、`String` の `as_str`・`push_str`・`push`（→ 6.2）だけ
 - 型に属する関数の呼び出し `型名::名前(a, b)`：使えるのは `String::new()` と `String::from(s)`（→ 6.2）だけ（`no associated function: Foo::new`）
 - `()`：ユニット値
 - `(e)`：括弧
@@ -416,11 +416,19 @@ s.len()                    // 15（UTF-8 のバイト数）
   - **`&String` から `&str` への変換**：期待型が `&str` の箇所（型注釈のある `let`、代入、実引数、戻り値など）と `&str` との比較では、`&s` が自動的に `&str` へ変換される。それ以外では `s.as_str()` と書く（`let t = &s;` の t は `&String`）
   - `as_str()` と、`&str` のメソッド（`to_string` を除く）・部分文字列 `&s[1..3]`（型は `&str`）・`for c in s.chars()` を、`String`・`&String` に直接使える。添字 `s[i]` は書けない
   - **比較**：`String` どうし・`String` と `&str`・`&String` と `&str` は、`&str` どうしと同じく中身を比べる。`&String` どうしはアドレスの比較。`String` と `&String` は型エラー
+  - **追記**：`s.push_str(t)` は文字列 t（`&str`）を、`s.push(c)` は文字 c（`char`）を、s の末尾に加える。値は `()`。s は `String` のある場所（変数・static・`*p`）か `&String` で、一時値には使えない（`cannot modify a temporary value`）。`s.push_str(&s)` のように自分自身も追記できる
+  - **連結**：`a + b` は、a と b をつないだ新しい `String`。両辺は `String`・`&String`・`&str` のどの組み合わせでもよく（`"a" + "b"` も書ける）、変わらない。文字はつなげない（`cannot add char to String (use push)`）。結果は一時値なので、`&str` の仮引数には `f((a + b).as_str())` と書く。`s = s + "x";` は毎回 s 全体を複製するので、末尾に足していくときは `push_str` を使う
+    ```
+    let s = "「" + name + "」";
+    s.push_str("様");
+    s.push('！');
+    ```
+  - **追記すると、それより前に作った中身を指す値（`&str`・`&[u8]`・`&u8`）は使えなくなることがある**（領域が足りなければ移し、元の領域を解放するため）。`let t = s.as_str(); s.push('a');` の後の t や、f の中で s に追記する `s == f(&s)` の左辺が当たり、検出しない。ただし、`for c in s.chars()`・`for b in s.as_bytes()` の本体に直接書いた s への追記はエラーにする（`cannot modify s while iterating over it`。直後に `break` する場合も）
   - 長さは `len()` で決まる（途中に `\0` を含んでもよい）。加えて、中身の後に必ず NUL が1バイト置かれるので、`puts(s.as_ptr())` のように C の関数へ渡せる
   - 置けるのは、ローカル変数・仮引数・戻り値・static（→ 7）。配列・スライスの要素（`String cannot be used as an array element`）、構造体のフィールド（`String cannot be used as a struct field: name`）、const、extern の仮引数・戻り値には使えない。`&String` はどこにでも置ける
   - `String` の中身を指す値（`&s`・`&s[1..]`・`s.as_str()`・`s.as_bytes()`・`s.as_ptr()`）は、元の `String` がある間だけ使える。ローカルの `String` を指すものを返す・static に入れるとエラー（`cannot return reference to local variable: s`。main が `&str` を返す場合も）。一時値を指すものを変数に入れる・返すのもエラー（`let t = f().as_str();` は `cannot keep reference to a temporary value`）。`f().len()`・`g(f().as_str())` のように式の途中で使い切るのはよい。中間変数や関数を経由した場合は検出しない
   - `s.as_bytes()[0] = b'X';` は、文字列リテラルと違って実際に書き換わる（UTF-8 として正しいかは検査しない）
-  - 現在の実装では、確保した領域はプログラムの終了まで解放しない。確保できなければ `memory allocation failed` を出力して終了コード 1 で終わる
+  - 現在の実装では、追記で移した元の領域のほかは、確保した領域をプログラムの終了まで解放しない。確保できなければ `memory allocation failed` を出力して終了コード 1 で終わる
 - **バイト文字列** `b"..."` は、文字とは限らない任意のバイト列を表す。型は `&[u8; N]`（N はバイト数）で、`&str` とは相互に変換できない
   ```
   let sjis = b"\x82\xa0";          // &[u8; 2]
