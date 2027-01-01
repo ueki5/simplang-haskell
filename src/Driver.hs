@@ -246,7 +246,7 @@ importedDecls m = do
     structs <- inFile (modPath m) (layoutStructs (viewOwner v) (Map.unions (map snd resolved)))
     -- シグネチャの配列の長さは import 先自身の const で解決するので、グローバルを先に作る
     (globals, _) <- inFile (modPath im) (buildGlobals modName (viewScope v) structs (progGlobals (modProgram im)))
-    sigs <- inFile (modPath im) (buildFnSigs modName (viewScope v) globals (progFns (modProgram im)) (progExterns (modProgram im)))
+    sigs <- inFile (modPath im) (buildFnSigs modName (viewScope v) structs globals (progFns (modProgram im)) (progExterns (modProgram im)))
     let pubNames = Map.fromList [(name, ()) | name <- publicNames (modProgram im)]
     pure (modPath im, Map.delete "main" (Map.intersection sigs pubNames), Map.intersection globals pubNames)
   -- fn・const・static は同じ名前空間を共有するため、まとめて衝突を検査する

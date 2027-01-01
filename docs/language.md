@@ -262,6 +262,9 @@ p[2] = 9;                    // 配列へのポインタは添字で自動的に
 - 範囲外の添字は実行時エラー（`index out of bounds` を出力して終了コード 1）。リテラルの添字はコンパイル時にも検査する
 - 配列リテラルの要素数は宣言した型の `N` と一致しなければならない。空の配列リテラル `[]` は書けない
 - 長さ `N`（型の `[T; N]` と `[e; N]` の両方）は usize 型の定数式（→ 7）で、コンパイル時に評価する。`[i64; N]`、`[0; N + 1]`、`[bool; 2 * N - 1]` のように const を使える。値は1以上でなければならない（`array length must be at least 1`）
+- **大きさの上限**：配列・構造体の型の大きさと配列の長さは、9223372036854775807（2^63 - 1。Rust の `isize::MAX` と同じ）以下でなければならない（`array length too large: 18446744073709551615 (maximum is 9223372036854775807)`、`type too large: [i64; 1152921504606846976] is 9223372036854775808 bytes (maximum is 9223372036854775807)`）。ポインタ・スライスの指す先の型も検査する（rustc は検査しない）
+  - 現在の実装では、さらに、1つの fn のローカル変数・仮引数・一時領域の合計は 2147483632 バイト以下（`stack frame too large: main needs 3000000000 bytes (maximum is 2147483632)`）、1つの static は 2147483647 バイト以下（`static too large: T is 3000000000 bytes (maximum is 2147483647)`）でなければならない
+  - 実行時に使えるスタックの大きさ（既定では 8MiB ほど）に収まるかは検査しない。超えると異常終了する
   - usize 以外の const は型エラー（`type mismatch: expected usize, found i64`）。ローカル変数・仮引数・static・関数呼び出しは書けない（`array length must be a constant expression`）
   - 参照できる const は書く場所で決まる。fn 本体（let の型注釈・`[e; N]`）では fn 本体の式と同じく import した pub const も使える。fn の仮引数・戻り値、extern 宣言、static の型と初期値では、定数式と同じく同じソースの const だけ（→ 8）
   - 長さは評価した値で比べる。`const N: usize = 4;` なら `[i64; N]` と `[i64; 4]` は同じ型

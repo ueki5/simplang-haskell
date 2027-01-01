@@ -5538,6 +5538,63 @@ main = (setUtf8Encoding >>) . hspec $ do
         "static A: [i32; 1000] = [6; 1000];\nstatic B: [i32; 1000] = [0; 1000];\nfn main() -> i64 { let before = A == B; B = A; let l = B; if !before && A == B && l == A { l[999] as i64 } else { 0 } }"
         `shouldReturn` "6"
 
+  describe "配列の長さ・型の大きさの上限（意味論エラー）" $ do
+    let check src = fmap (const ()) (tokenize src >>= parse >>= compile testModule noImports)
+        tooLong n = Left ("array length too large: " ++ n ++ " (maximum is 9223372036854775807)")
+        tooLarge ty size = Left ("type too large: " ++ ty ++ " is " ++ size ++ " bytes (maximum is 9223372036854775807)")
+        frameOver name size = Left ("stack frame too large: " ++ name ++ " needs " ++ size ++ " bytes (maximum is 2147483632)")
+    it "長さは書く場所によらず検査する" $ do
+      let wrapped = tooLong "18446744073709551615"
+      check "fn main() { let a = [0; 0 - 1]; }" `shouldBe` wrapped
+      check "fn main() { let a: [i64; 0 - 1] = [0; 3]; }" `shouldBe` wrapped
+      check "static A: [u8; 0 - 1] = [0; 0 - 1];" `shouldBe` wrapped
+      check "fn f(a: &[i64; 0 - 1]) {}" `shouldBe` wrapped
+      check "fn f() -> [i64; 0 - 1] { [0; 3] }" `shouldBe` wrapped
+      check "extern \"C\" { fn f(a: &[i64; 0 - 1]); }" `shouldBe` wrapped
+      check "struct P { a: [u8; 0 - 1] }" `shouldBe` wrapped
+      check "const N: usize = 2;\nfn f(a: &[u8; N - 3]) {}" `shouldBe` wrapped
+    it "長さの境界" $ do
+      check "fn f(a: &[u8; 9223372036854775807]) {}" `shouldBe` Right ()
+      check "fn f(a: &[u8; 9223372036854775808]) {}" `shouldBe` tooLong "9223372036854775808"
+    it "配列の大きさ（ポインタ・スライスの先、入れ子を含む）" $ do
+      check "fn f(a: &[i64; 1152921504606846975]) {}" `shouldBe` Right ()
+      check "fn f(a: &[i64; 1152921504606846976]) {}" `shouldBe` tooLarge "[i64; 1152921504606846976]" "9223372036854775808"
+      check "fn f(a: &[[i64; 4294967296]; 4294967296]) {}" `shouldBe` tooLarge "[[i64; 4294967296]; 4294967296]" "147573952589676412928"
+      check "fn f(a: &[[u8; 9223372036854775807]]) {}" `shouldBe` Right ()
+      check "fn f(a: &[[i64; 2305843009213693952]]) {}" `shouldBe` tooLarge "[i64; 2305843009213693952]" "18446744073709551616"
+      check "fn main() { let p: &&[i64; 2305843009213693952] = 1; }" `shouldBe` tooLarge "[i64; 2305843009213693952]" "18446744073709551616"
+      check "static P: &[i64; 2305843009213693952] = &P;" `shouldBe` tooLarge "[i64; 2305843009213693952]" "18446744073709551616"
+      check "extern \"C\" { fn f() -> &[i64; 2305843009213693952]; }" `shouldBe` tooLarge "[i64; 2305843009213693952]" "18446744073709551616"
+    it "型注釈の無い配列リテラル" $ do
+      let huge = tooLarge "[[i64; 4294967296]; 4294967296]" "147573952589676412928"
+      check "fn main() { let a = [[0; 4294967296]; 4294967296]; }" `shouldBe` huge
+      check "fn main() -> usize { [[0; 4294967296]; 4294967296].len() }" `shouldBe` huge
+    it "構造体" $ do
+      check "struct P { a: [u8; 9223372036854775800], b: u8 }" `shouldBe` Right ()
+      check "struct P { a: [u8; 9223372036854775800], b: i64 }" `shouldBe` tooLarge "P" "9223372036854775808"
+      check "struct P { a: [i64; 2305843009213693952], b: i64 }" `shouldBe` tooLarge "[i64; 2305843009213693952]" "18446744073709551616"
+      check "struct P { a: i64, b: i64 }\nfn f(a: &[P; 576460752303423488]) {}" `shouldBe` tooLarge "[P; 576460752303423488]" "9223372036854775808"
+      check "struct P { v: i64, next: &[P; 1152921504606846976] }" `shouldBe` tooLarge "[P; 1152921504606846976]" "18446744073709551616"
+    it "スタックフレーム" $ do
+      check "fn main() { let a = [0u8; 2147483632]; }" `shouldBe` Right ()
+      check "fn main() { let a = [0u8; 2147483633]; }" `shouldBe` frameOver "main" "2147483633"
+      check "fn main() { let a = [0u8; 1500000000]; let b = a; }" `shouldBe` frameOver "main" "3000000000"
+      check "fn main() { { let a = [0u8; 1500000000]; }; { let b = [0u8; 1500000000]; }; }" `shouldBe` Right ()
+      check "fn f(a: [u8; 3000000000]) {}" `shouldBe` frameOver "f" "3000000008"
+      check "fn f(a: &[u8; 1200000000]) -> bool { ({ *a }) == { *a } }" `shouldBe` frameOver "f" "2400000008"
+      check "fn g(a: [u8; 1000000000]) {}\nfn f(p: &[u8; 1000000000]) { let a = *p; let b = a; g(b); }" `shouldBe` frameOver "f" "3000000008"
+    it "合計が64bitを超えるローカルも検出する" $
+      check "fn main() { let a = [0u8; 9223372036854775807]; let b = a; let c = b; }" `shouldBe` frameOver "main" "9223372036854775807"
+    it "static の大きさ" $ do
+      check "static T: [u8; 2147483647] = [0; 2147483647];" `shouldBe` Right ()
+      check "static T: [u8; 2147483648] = [0; 2147483648];" `shouldBe` Left "static too large: T is 2147483648 bytes (maximum is 2147483647)"
+
+  describe "compile + codegen + gcc（配列の長さ・型の大きさの上限の結合テスト）" $ do
+    it "2^31 を超えるオフセットのフィールド・要素のアドレス（値は作らず、ポインタだけを使う）" $
+      compileSourceAndRun
+        "struct P { h: i64, a: [u8; 3000000000], b: i64 }\nextern \"C\" { fn malloc(n: usize) -> &P; fn labs(p: &i64) -> i64; }\nfn main() -> i64 {\nlet p = malloc(3000000016);\np.h = 1;\np.a[2999999999] = 2;\np.b = 3;\nlet q = &p.a;\nlabs(&p.b) - labs(&p.h) + p.h * 100 + q[2999999999] as i64 * 10 + p.b\n}"
+        `shouldReturn` "3000000131"
+
   describe "&strの部分スライス（compile・codegen）" $ do
     let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { " ++ body ++ " }") >>= parse >>= compileMain)
         pops = [IPop, IPop, Push 0, Label ".Lfn_end0"]
