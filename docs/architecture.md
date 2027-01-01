@@ -361,7 +361,7 @@ GitHub Actions（`.github/workflows/ci.yml`）が、`main` への push・PR・�
 ## 11. 開発環境と整形
 
 GHC・cabal・HLS は ghcup で管理する（GHC の版は `cabal.project` の `with-compiler`）。
-コードの整形は ormolu で行い、その版は `flake.nix` の devShell（`ormolu` と、テストで使う `valgrind`）と `flake.lock` で固定する。
+コードの整形は ormolu で行い、その版は `flake.nix` の devShell（`ormolu` と、テストで使う `valgrind`）と `flake.lock` で固定する。`valgrind` の実行には、OS 側に glibc のシンボル情報（Ubuntu では `libc6-dbg`）も要る。
 
 Haskell の言語の版は GHC2024 で、`.cabal` の共通の stanza（`common-options`）に1か所だけ書く。GHC2024 は GHC 9.10 以降が必要なため、`base` の下限は 4.20 とする。
 

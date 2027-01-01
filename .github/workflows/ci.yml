@@ -74,6 +74,10 @@ jobs:
       # String のテストは Valgrind で実行する（docs/step080.md 1.7）。版を手元と揃えるため、devShell のものを使う
       - uses: cachix/install-nix-action@v31
 
+      # Valgrind は動的リンカ（ld.so）の関数を置き換えるので、glibc のシンボル情報が無いと起動できない
+      - name: Install glibc debug symbols
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libc6-dbg
+
       # 結合テストはランナーに入っている gcc でアセンブル・リンクして実行する
       - name: Test
         run: nix develop --command cabal test all --test-show-details=direct

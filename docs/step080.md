@@ -126,6 +126,7 @@ let s = a + { if x { break; } "b" };           // break では、途中まで作
 
 - `flake.nix`：devShell に `valgrind` を加える（使えない macOS では加えない）。版は `flake.lock` で固定される
 - `.github/workflows/ci.yml`：`build-and-test` に Nix の準備を加え、`nix develop --command cabal test ...` で実行する
+- Valgrind は動的リンカの関数を置き換えるので、glibc のシンボル情報（Ubuntu では `libc6-dbg`）が無いと起動できない。CI ではこれも入れる。手元では OS のパッケージとして入れておく
 - `test/Spec.hs`：プログラムを Valgrind で実行し、誤りと解放漏れが 0 件で、出力が正しいことを確かめる補助関数を加える。static が持つ領域は終了時にも指されているので、漏れに数えない
 - Valgrind が無い環境では、そのテストを保留（pending）にする。ただし CI（環境変数 `CI` がある）では失敗にし、検査されないまま成功するのを防ぐ
 - 実行が遅いので、`String` に関わるテストだけを対象にし、確かめる式はできるだけ1つのプログラムにまとめる。CI の時間がどれだけ延びるかを測って、PR に書く

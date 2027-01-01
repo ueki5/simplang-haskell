@@ -7026,11 +7026,15 @@ runValgrind src = do
   valgrind <- findExecutable "valgrind"
   ci <- lookupEnv "CI"
   case (valgrind, ci) of
-    (Just path, _) -> buildAndRun (\binPath -> (\(code, out, _) -> (code, out)) <$> readProcessWithExitCode path (opts ++ [binPath]) "") src
+    (Just path, _) -> buildAndRun (\binPath -> readProcessWithExitCode path (opts ++ [binPath]) "" >>= checkStarted) src
     (Nothing, Just _) -> expectationFailure "valgrind not found" >> pure (ExitFailure 1, "")
     (Nothing, Nothing) -> pendingWith "valgrind not found (use the devShell)" >> pure (ExitFailure 1, "")
   where
     opts = ["-q", "--leak-check=full", "--errors-for-leak-kinds=definite,indirect,possible", "--error-exitcode=99"]
+    -- glibc のシンボル情報（Ubuntu では libc6-dbg）が無いなど、Valgrind 自体が起動できないときは、その説明を表示する
+    checkStarted (code, out, err) = do
+      when ("valgrind: " `isInfixOf` err) $ expectationFailure err
+      pure (code, out)
 
 -- 非ゼロ終了するプログラム用: readProcess は非ゼロ終了時に例外を投げるため使えない。
 compileSourceAndRunExit :: String -> IO (ExitCode, String)
