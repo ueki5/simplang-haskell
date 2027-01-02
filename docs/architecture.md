@@ -46,9 +46,9 @@ type Body       = ([Stmt], Expr)                                        -- 文�
 -- 型注釈は TypeExpr（SLet String TypeExpr Expr など）。繰り返し配列リテラルは ArrayRepeat Expr Expr（長さが定数式）
 -- キャストの型（Cast Expr Type）は整数型だけなので、解決済みの Type で持つ
 data StructDecl = StructDecl Visibility String [(Visibility, String, TypeExpr)]  -- 構造体の定義：公開範囲, 名前, フィールド（公開範囲, 名前, 型）
-data EnumDecl   = EnumDecl Visibility String [String]                   -- enum の定義：公開範囲, 名前, 列挙子（宣言順。位置がタグ）
-data Pattern    = PVariant String String | PWild                        -- match のパターン。match 式は Match Expr [([Pattern], Body)]、enum の値 Color::Red は PathVar String String
--- String::from(e) は PathCall String String [Expr]（型名, 関数名, 実引数）
+data EnumDecl   = EnumDecl Visibility String [(String, [TypeExpr])]     -- enum の定義：公開範囲, 名前, 列挙子（名前, 持つ値の型。宣言順。位置がタグ）
+data Pattern    = PVariant String String [Maybe String] | PWild         -- match のパターン（enum 名, 列挙子名, 取り出す変数。_ は Nothing）。match 式は Match Expr [([Pattern], Body)]、enum の値 Color::Red は PathVar String String
+-- String::from(e) と、値を持つ列挙子 Shape::Rect(3, 4) は PathCall String String [Expr]（型名, 関数・列挙子の名前, 実引数）
 -- 構造体リテラルは StructLit String [(String, Expr)]、フィールドの参照は Field Expr String
 data GlobalDecl = GlobalDecl Visibility GlobalKind String TypeExpr Expr -- 公開範囲, const/static, 名前, 型, 初期値
 data GlobalKind = GConst | GStatic
@@ -66,16 +66,18 @@ data TypeOf n = TyInt Signedness Width      -- i32 / i64 / u8 / u32 / u64
           | TOwnedStr                       -- String（ヒープ上の文字列。メモリ上で扱う型）
           | TStruct String                  -- 構造体（名前だけを持ち、配置は Structs で引く。未知の型名もパース時はこれになる）
           | TEnum String [String]           -- enum（名前と、宣言順の列挙子。パース時は TStruct で、型の解決のときにこれになる）
+          | TDataEnum String [String]       -- 値を持つ列挙子のある enum（中身は TEnum と同じ。メモリ上で扱い、配置は Structs で引く）
 type Type     = TypeOf Int                  -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラル）
 type TypeExpr = TypeOf Expr                 -- ソース上の型（長さが定数式。AST の型注釈）
 
 -- コンパイラ（src/Compiler.hs）
 data Loc     = LLocal Int | LStatic String | LConst Int   -- %rbp 相対オフセット / static のシンボル名 / const の値
 type Env     = [Map String (Loc, Type)]     -- 変数名 → (場所, 型)。スコープのスタック（先頭が最内側、末尾がグローバル）
-data StructDef = StructDef { sdFields :: [(String, Int, Type)], sdSize :: Int, sdAlign :: Int, sdPrivate :: [String] }  -- 構造体の配置：フィールドの (名前, オフセット, 型), 大きさ, アラインメント, 使えない（ほかのソースの非公開の）フィールド
-type Structs = Map String StructDef         -- 構造体の名前（structKey）→ 配置
-type StructFields = Map String [(Visibility, String, Type)]  -- 配置を決める前の、型を解決済みのフィールド
-type TypeNames    = Map String Type         -- ソースに書かれた構造体・enum の名前 → 解決済みの型（TStruct か TEnum。名前は structKey）
+data StructDef = StructDef { sdFields :: [(String, Int, Type)], sdSize :: Int, sdAlign :: Int, sdPrivate :: [String], sdOwnsHeap :: Bool, sdVariants :: [(String, [(Int, Type)])] }  -- 構造体・値を持つ enum の配置：フィールドの (名前, オフセット, 型), 大きさ, アラインメント, 使えない（ほかのソースの非公開の）フィールド, String を含むか, 列挙子ごとの値の (オフセット, 型)（構造体では空）
+type Structs = Map String StructDef         -- 構造体・値を持つ enum の名前（structKey）→ 配置
+type StructFields = Map String TypeFields   -- 配置を決める前の、型を解決済みの中身
+data TypeFields   = FieldsOfStruct [(Visibility, String, Type)] | FieldsOfEnum [(String, [Type])]  -- 構造体のフィールド / enum の列挙子と値の型
+type TypeNames    = Map String Type         -- ソースに書かれた構造体・enum の名前 → 解決済みの型（TStruct・TEnum・TDataEnum。名前は structKey）
 data StructScope  = StructScope { scNames :: TypeNames, scPrivate :: [String] }  -- あるソースから見える構造体・enum と、その中の自分の非公開のもの
 data Decls   = Decls { dclSigs :: FnSigs, dclStructs :: Structs, dclTypeNames :: TypeNames }  -- 型推論・コンパイルで参照する宣言の表
 data Imports = Imports { impSigs :: FnSigs, impGlobals :: Globals, impTypeNames :: TypeNames, impStructFields :: StructFields }  -- ほかのソースから取り込む定義
@@ -119,7 +121,7 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 
 0. 構造体の表を作る。構造体の配置は const に（フィールドの配列の長さ）、static は構造体の配置に依存するので、const → 構造体 → static の順に評価する
    - `structScope`：ソースに書かれた構造体名から、解決済みの型で使う名前（`structKey`）への対応表を作る。コンパイル中のソースの構造体は `Point`、ほかのソースの構造体は `geom::Point` とし、別々のソースの同名の構造体を区別する。型の解決（`resolveKnownType`）と構造体リテラル（`structLitKey`）で引き、それより後は名前の一致で型を比べる
-   - `resolveStructFields`：1ソース分のフィールドの型を解決する。ほかのソースの配置は要らないので、import が循環していても1ソースずつ行える
+   - `resolveStructFields`：1ソース分の構造体のフィールドと、値を持つ enum の列挙子の値の型を解決する。ほかのソースの配置は要らないので、import が循環していても1ソースずつ行える
    - `layoutStructs owner`：すべてのソースの構造体をまとめて配置を決める。owner（表を使うソース）以外の構造体の非公開のフィールドを `sdPrivate` に入れ、`fieldOfType`・`structLitPlaces` が使用をエラーにする
 1. `buildGlobals modName scope structs`：全 const/static の宣言から、`Globals` と static の初期値を作る（→ 5.9）。const は `evalConsts` が評価する（0 でも使う）。初期値は元の名前で評価し、static の場所（`LStatic`）・初期値（`StaticData`）・アドレスの定数（`SAddr`）の名前を最後にシンボル名へ置き換える
    `layoutStructs` は、値として含む構造体を先に配置する深さ優先でオフセットを決める（配置中の構造体に戻ってきたら `recursive struct has infinite size`）
@@ -165,7 +167,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - 文字（`charSteps`。`for c in s.chars()`）：`compileFor` が `ForEach (MethodCall s "chars" _)` を見分ける。「次の文字のアドレス」と「終わりのアドレス」を置き、両者が等しくなるまで `IDecodeChar` で1文字ずつ復号する。`&str` は必ず正しい UTF-8 なので、検査はしない（docs/step074.md 1.4）。for 以外の場所の `chars()` は `methodValueRecvType` がエラーにする
 - `return` と末尾式はどちらも fn 末尾ラベルへ合流する
 - `compileIf` は本体をコンパイルする関数を引数に取り、値を返す if（`compileBlock`）と値を使わない if（`compileUnitBlock`）で共用する
-- match（`lowerMatch`）：対象を写した隠し変数 `$match` と if に置き換えた式を作り、型推論・コンパイル・参照の検査は、どれもその式に対して行う。if の仕組み（期待型の伝播・書き込み先・解放）がそのまま働く。腕の網羅性と到達しないパターンもここで検査し、最後の腕は比べずに else とする。型を見ない `mayExit`・`mustExit` などは `Match` のまま扱う（docs/step083.md 1.5）
+- match（`lowerMatch`）：対象を写した隠し変数 `$match` と if に置き換えた式を作り、型推論・コンパイル・参照の検査は、どれもその式に対して行う。if の仕組み（期待型の伝播・書き込み先・解放）がそのまま働く。腕の網羅性と到達しないパターンもここで検査し、最後の腕は比べずに else とする。値を持つ enum では、対象が場所ならそのアドレスを `$match` に入れ（取り出さない値を複製しないため）、取り出す値は腕の先頭の `let` にする（→ 5.6 の「値を持つ enum」）。型を見ない `mayExit`・`mustExit` などは `Match` のまま扱う（docs/step083.md 1.5）
 - break/continue は `JmpDrop`、return と if/while/for の内部のジャンプは `Jmp` を出す。式の途中のブロックから抜けると操作スタックに値が残っているため、break/continue はそれを飛び先の深さまで捨てる（→ 6 アライメント）。return は値を積んだまま飛び、その下に残った値はエピローグの `leave` が捨てる
 
 ### 5.5 場所式とポインタ
@@ -200,6 +202,10 @@ main の有無は `compile` では検査しない（main の無いソースも�
 **構造体**は、配列と同じく「メモリ上で扱う型」（`isAggregate`）として、上の仕組みを共用する。
 
 - 構造体のコピー（`compileAggregateCopy`）は配列と同じで、パディングごとまとめて写す
+- **値を持つ enum**（`TDataEnum`。docs/step084.md）も `isAggregate` で、配置・コピー・値渡し・値返しは構造体と共用する
+  - `layoutStructs` は、列挙子ごとに「タグ、値1、値2…」を先頭から並べ、大きさを最も大きいものに合わせる。`sdFields` には、タグを `$tag`、値を `Rect.0`（`valueField`）という、ソースには書けない名前のフィールドとして入れる。`lowerMatch` は `$match.$tag`・`$match.Rect.0` という `Field` の式に置き換えるだけで、読み出しは構造体のフィールドと同じ経路を通る。対象がポインタなら `&$match.Rect.0` を変数に入れる
+  - 値は `compileVariant` が、タグ、値の順に書き込む。値の途中で抜けたとき、解放の関数が正しいタグを見るように、タグを先に書く
+  - 列挙子は `lookupVariantDef` が引く（`TDataEnum` は `Structs`、`TEnum` は Env から）。値の個数は `variantValue` が検査する
 - 構造体リテラルは `compileStructLit` が、フィールドを書いた順に「書き込み先 + オフセット」へ書き込む。要素・フィールドの書き込みは `writeValue` で配列リテラルと共用する
 - フィールドの (オフセット, 型) は `fieldOfType` が引く。値の読み出し（`compileExprTyped` の `Field`）は、アドレスが `LoadAddr off` だけならローカル変数と同じ `Load`、それ以外は `LoadInd`
 - 値渡し・値返しも配列と同じ仕組み（→ 5.7）で、構造体は大きさによらず先頭アドレスの1スロットで渡し、sret で返す。16 バイト以下の構造体をレジスタで受け渡す SysV ABI とは異なるので、extern の宣言ではエラーにする（docs/step054.md 1.1）
@@ -239,8 +245,8 @@ main の有無は `compile` では検査しない（main の無いソースも�
     - 代入（`compileOwnedAssign`）は、右辺を一時領域に作り終えてから、代入先を解放して写す
     - 返した直後に無くなる変数（`compileAggregateMoving` の `movable`）は、複製せずに写して容量を 0 にする（`moveLocal`）
     - 後に評価する式が `return` などで抜けうる（`mayExit`）ときだけ、作りかけの実引数・連結・代入の右辺も一時値の領域に作り、抜けるときに解放できるようにする
-  - **ヒープを持つ型**（`ownsHeap`。`String` と、`String` を値として含む配列・構造体。構造体は `layoutStructs` が `sdOwnsHeap` に求めておく）は、コピー・代入・引数・一時値・解放のすべてで `String` と同じ経路を通る（docs/step081.md）
-    - 複製は `cloneValue`、解放は `dropValue` が命令列を作る。`String` ならランタイムの関数、それ以外なら型ごとに生成する関数 `.Lclone_tyN`・`.Ldrop_tyN` を呼ぶ。`useGlue` が使った型を状態 `csGlue` に記録し、`compileGlue` が最後に本体（`glueBody`）を普通の fn と同じ中間命令で作って `cmFns` に加える。名前は `.L` で始まるので、ファイルの外からは見えない
+  - **ヒープを持つ型**（`ownsHeap`。`String` と、`String` を値として含む配列・構造体・enum。構造体と enum は `layoutStructs` が `sdOwnsHeap` に求めておく）は、コピー・代入・引数・一時値・解放のすべてで `String` と同じ経路を通る（docs/step081.md）
+    - 複製は `cloneValue`、解放は `dropValue` が命令列を作る。`String` ならランタイムの関数、それ以外なら型ごとに生成する関数 `.Lclone_tyN`・`.Ldrop_tyN` を呼ぶ。`useGlue` が使った型を状態 `csGlue` に記録し、`compileGlue` が最後に本体（`glueBody`）を普通の fn と同じ中間命令で作って `cmFns` に加える。値を持つ enum の本体は、タグの示す列挙子の値だけを処理する（0 で埋めた領域はタグ 0 で容量がすべて 0 の値と読めるので、解放してよい）。名前は `.L` で始まるので、ファイルの外からは見えない
     - 配列の複製の関数は、前から1要素ずつ複製する。`[e; N]` は、要素0を作ってから、コピー先を1要素ずらして `[T; N - 1]` の複製の関数を呼び、残りを埋める
     - 一時値の領域は型の大きさで割り当てる。内側の文などが使った場所には、同じ文の一時値を後から置かない（`csReached`）。始めに 0 にした容量の位置に、別の型の値の残りが重なるのを防ぐため
     - 値を順に作るもの（連結・配列リテラル・構造体リテラル）で、2つ目以降が抜けうるときは、`viaTempIfExits` が一時値の領域で作ってから写す
@@ -264,10 +270,10 @@ main の有無は `compile` では検査しない（main の無いソースも�
 
 - `buildGlobals` が型（const はスカラー、static はスカラー・ポインタ・構造体とその配列。非公開の構造体を含む型の pub static はエラー）と名前の重複を検査し、初期値を評価する
 - 定数式は `checkConstExpr` が AST で検査する（リテラル・変数参照・enum の値・単項/二項演算・キャストのみ。static の参照は不可）
-- enum の列挙子は、`Color::Red` という名前（`variantKey`）の、値がタグの const として、`evalConsts` が見えている enum の分だけ表に加える。fn 本体でも定数式でも、`PathVar` は `lookupVariant` がこの名前で Env を引く（`:` は識別子に使えないので、ほかの名前と重ならない）
+- enum の列挙子は、`Color::Red` という名前（`variantKey`）の、値がタグの const として、`evalConsts` が見えている enum の分だけ表に加える（値を持つ enum は定数式に使えないが、型の誤りとして伝えるために加える）。fn 本体でも定数式でも、`PathVar` は `lookupVariant` がこの名前で Env を引く（`:` は識別子に使えないので、ほかの名前と重ならない）
 - const は `evalConst` が依存する const を深さ優先で先に評価する（評価中の const に戻ってきたら循環エラー）。参照できるのは同じソースの const だけ
 - 評価は、評価済みの const だけを含む Env で `compileExprTyped` にかけて命令列にし、VM（`run`、→ 8）で実行する。型検査・ラップアラウンドは通常の式と同じになる。結果は型の正規形（i32 は符号拡張、u8・u32 はゼロ拡張）に揃える
-- static の配列は要素ごとに評価する（`[e; N]` は e を1回評価し、要素1つ分の並びを N 回繰り返す `SRepeat` にする。要素を並べて書いた配列は末端の値の並びへ平らにする）。構造体はフィールドごとに評価する。リテラルの検査（`structLitPlaces`）は fn の中の `compileStructLit` と共用する
+- static の配列は要素ごとに評価する（`[e; N]` は e を1回評価し、要素1つ分の並びを N 回繰り返す `SRepeat` にする。要素を並べて書いた配列は末端の値の並びへ平らにする）。構造体はフィールドごとに評価する。リテラルの検査（`structLitPlaces`）は fn の中の `compileStructLit` と共用する。値を持つ enum は、タグと、その列挙子の値を並べる
 - `evalStatic` は末端の値を（先頭からのオフセット, 格納サイズ, 値）の並びとして求め、オフセットの順に並べて、隙間と末尾をパディング（`SPad`）で埋める。codegen は構造体の配置を知らなくてよい
 - スライス・`&str` は、先頭アドレスと長さの2つの `SVal W64` にする。`&str` の先頭アドレスは `SStr バイト列` で、codegen が `PushStr` と同じ文字列リテラルの表からラベルを引く（同じ内容の文字列は fn の中のものとも共有する）。スライスは `evalSliceConst` が static の配列のアドレスの定数として評価し、長さは型から得る。バイト文字列リテラルの先頭アドレスは、ポインタ・スライスのどちらの static でも `SStr バイト列` にする（`evalStaticAddr`）
 - スライス・`&str` の static の読み書きは、`LoadGlobalAddr S` と `LoadIndSlots`・`StoreIndSlots`（`LoadGlobal`・`StoreGlobal` は1スロットの値だけ）

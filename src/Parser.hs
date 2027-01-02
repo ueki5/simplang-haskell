@@ -1,4 +1,4 @@
-module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), StructDecl (..), EnumDecl (..), Pattern (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), RangeEnd (..), ForIter (..), Body, intRepr, tokenize, parse) where
+module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), StructDecl (..), EnumDecl (..), Pattern (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), RangeEnd (..), ForIter (..), Body, intRepr, emptyParens, tokenize, parse) where
 
 import Control.Monad (when)
 import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toUpper)
@@ -189,8 +189,8 @@ data Stmt
     SExpr Expr
   deriving (Show, Eq)
 
--- match のパターン: 列挙子 `Color::Red`（enum 名, 列挙子名）と、残りすべてに一致する `_`
-data Pattern = PVariant String String | PWild
+-- match のパターン: 列挙子 `Shape::Rect(w, _)`（enum 名, 列挙子名, 取り出す値を入れる変数の列。`_` は Nothing）と、残りすべてに一致する `_`
+data Pattern = PVariant String String [Maybe String] | PWild
   deriving (Show, Eq)
 
 -- 文の列 + 末尾式（関数本体の形。省略された末尾式は UnitLit へ脱糖済み）
@@ -223,8 +223,8 @@ data GlobalDecl = GlobalDecl Visibility GlobalKind String TypeExpr Expr
 data StructDecl = StructDecl Visibility String [(Visibility, String, TypeExpr)]
   deriving (Show, Eq)
 
--- enum の定義: 公開範囲, 名前, 列挙子の名前の列（宣言順。位置がタグになる。docs/step083.md 1.1）
-data EnumDecl = EnumDecl Visibility String [String]
+-- enum の定義: 公開範囲, 名前, 列挙子(名前, 持つ値の型の列)の列（宣言順。位置がタグになる。docs/step083.md 1.1・step084.md）
+data EnumDecl = EnumDecl Visibility String [(String, [TypeExpr])]
   deriving (Show, Eq)
 
 -- 1ソースファイル分のプログラム: 先頭の import の列（importを書いたソースからの相対パス）と、
@@ -258,7 +258,8 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- パース時にはすべて TStruct とし、定義の有無は compile 側で検査する（docs/step053.md 1.1）。
 -- compile 側で解決した型では、ほかのソースの構造体の名前は「モジュール名::名前」になる（docs/step056.md 1.1）
 -- TEnum は enum（名前と、宣言順の列挙子の名前）。値は列挙子のタグ（0 からの番号）で、bool と同じく32bitスロットに置く。
--- パース時には構造体と区別できないので TStruct とし、compile 側で型を解決するときに TEnum にする（docs/step083.md）
+-- TDataEnum は、値を持つ列挙子のある enum。中身は TEnum と同じで、構造体と同じくメモリ上で扱い、配置は Structs で引く（docs/step084.md 1.2）。
+-- パース時には構造体と区別できないので TStruct とし、compile 側で型を解決するときに TEnum・TDataEnum にする（docs/step083.md）
 -- TUnit はユニット型 `()`（値は `()` のみ。実行時は bool と同じく32bitスロットに常に0を格納する）
 -- TSlice T はスライス `&[T]`（先頭ポインタと長さの組。`[T]` 単独の型は持たない）
 -- 配列の長さの表現 n でパラメータ化している。ソース上の型（TypeExpr）は長さを定数式のまま持ち、
@@ -266,7 +267,7 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- TChar は char（Unicode のスカラー値。整数型ではないので intRepr は Nothing。docs/step073.md 1.1）
 -- TStr は &str（UTF-8 のバイト列への参照。先頭ポインタとバイト長の組で、&[u8] と同じ表現の別の型。str 単独の型は持たない）
 -- TOwnedStr は String（ヒープ上の文字列。先頭ポインタ・長さ・容量の 24 バイトで、配列・構造体と同じくメモリ上で扱う。docs/step078.md）
-data TypeOf n = TyInt Signedness Width | TUsize | TBool | TChar | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TOwnedStr | TStruct String | TEnum String [String]
+data TypeOf n = TyInt Signedness Width | TUsize | TBool | TChar | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TOwnedStr | TStruct String | TEnum String [String] | TDataEnum String [String]
   deriving (Show, Eq, Functor, Foldable, Traversable)
 
 -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラルで使う）
@@ -647,28 +648,50 @@ checkTypeName name = case parseType name :: Either String Type of
   Right (TStruct _) -> Right ()
   _ -> Left ("cannot redefine built-in type: " ++ name)
 
--- enum-decl ::= 'enum' IDENT '{' IDENT (',' IDENT)* ','? '}'（先頭の 'enum' は呼び出し側で消費済み）
+-- enum-decl ::= 'enum' IDENT '{' variant (',' variant)* ','? '}'（先頭の 'enum' は呼び出し側で消費済み）
+-- variant   ::= IDENT ('(' type (',' type)* ','? ')')?
 parseEnumDecl :: Visibility -> [Token] -> ParseResult EnumDecl
 parseEnumDecl vis tokens = do
   (name, rest) <- expectIdent tokens
   checkTypeName name
   rest' <- expectToken TLBrace rest
-  (variants, rest'') <- parseBraceList expectIdent rest'
+  (variants, rest'') <- parseBraceList variant rest'
   when (null variants) $ Left ("empty enum is not supported: " ++ name)
   Right (EnumDecl vis name variants, rest'')
+  where
+    variant ts = do
+      (name, rest) <- expectIdent ts
+      (tys, rest') <- parseVariantParens name parseTypeAnnotation rest
+      Right ((name, tys), rest')
+
+-- 列挙子 name の後の ('(' item (',' item)* ','? ')')?（定義の値の型と、パターンの変数で共用する。空の () は書けない）
+parseVariantParens :: String -> ([Token] -> ParseResult a) -> [Token] -> ParseResult [a]
+parseVariantParens name _ (TLParen : TRParen : _) = Left (emptyParens name)
+parseVariantParens _ item (TLParen : rest) = parseListTo (TRParen, ")") item rest
+parseVariantParens _ _ tokens = Right ([], tokens)
+
+-- 値を持たない列挙子に空の () を付けたときのエラー（値を作る式では compile 側が使う）
+emptyParens :: String -> String
+emptyParens name = "empty parentheses after variant: " ++ name
 
 -- (item (',' item)* ','?)? '}'（'{' は呼び出し側で消費済み。構造体・enum の定義と構造体リテラルで共用する）
 parseBraceList :: ([Token] -> ParseResult a) -> [Token] -> ParseResult [a]
-parseBraceList _ (TRBrace : rest) = Right ([], rest)
-parseBraceList item tokens = do
-  (x, rest) <- item tokens
-  case rest of
-    (TComma : rest') -> do
-      (xs, rest'') <- parseBraceList item rest'
-      Right (x : xs, rest'')
-    (TRBrace : rest') -> Right ([x], rest')
-    (t : _) -> Left ("expected ',' or '}', got: " ++ show t)
-    [] -> Left "expected ',' or '}', got end of input"
+parseBraceList = parseListTo (TRBrace, "}")
+
+-- (item (',' item)* ','?)? close（close は閉じ括弧のトークンと、エラーメッセージ用の表記）
+parseListTo :: (Token, String) -> ([Token] -> ParseResult a) -> [Token] -> ParseResult [a]
+parseListTo (close, shown) item = go
+  where
+    go (t : rest) | t == close = Right ([], rest)
+    go tokens = do
+      (x, rest) <- item tokens
+      case rest of
+        (TComma : rest') -> do
+          (xs, rest'') <- go rest'
+          Right (x : xs, rest'')
+        (t : rest') | t == close -> Right ([x], rest')
+        (t : _) -> Left ("expected ',' or '" ++ shown ++ "', got: " ++ show t)
+        [] -> Left ("expected ',' or '" ++ shown ++ "', got end of input")
 
 -- extern-block ::= 'extern' STRING '{' extern-fn* '}'（先頭の 'extern' は呼び出し側で消費済み）。
 -- 呼び出し規約は C だけに対応する（Rust と異なり、ABI の文字列は省略できない）
@@ -1014,9 +1037,19 @@ parseMatchExpr tokens = do
           (e, rest) <- parseExpr ts
           Right (([], e), True, rest)
 
--- pattern ::= IDENT '::' IDENT | '_'（裸の名前は、Rust では何にでも一致する変数になり間違いのもとなので、書き方を示す）
+-- pattern ::= IDENT '::' IDENT ('(' binding (',' binding)* ','? ')')? | '_'
+-- binding ::= IDENT | '_'（入れ子のパターンは書けない。docs/step084.md 1.7）
+-- （裸の名前は、Rust では何にでも一致する変数になり間違いのもとなので、書き方を示す）
 parsePattern :: [Token] -> ParseResult Pattern
-parsePattern (TIdent enumName : TPathSep : TIdent variant : rest) = Right (PVariant enumName variant, rest)
+parsePattern (TIdent enumName : TPathSep : TIdent variant : rest) = do
+  (bindings, rest') <- parseVariantParens (enumName ++ "::" ++ variant) binding rest
+  Right (PVariant enumName variant bindings, rest')
+  where
+    binding (TIdent _ : TPathSep : _) = Left "nested patterns are not supported"
+    binding (TIdent name : ts) = Right (Just name, ts)
+    binding (TUnderscore : ts) = Right (Nothing, ts)
+    binding (t : _) = Left ("expected variable or _ in pattern, got: " ++ show t)
+    binding [] = Left "expected variable or _ in pattern, got end of input"
 parsePattern (TUnderscore : rest) = Right (PWild, rest)
 parsePattern tokens = Left ("expected pattern (Enum::Variant or _), got" ++ found)
   where
