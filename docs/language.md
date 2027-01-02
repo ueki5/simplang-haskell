@@ -679,13 +679,14 @@ v[0] = 1;
 
   - `push`・`pop` の受け手は、`Vec` のある場所（変数・フィールド・要素・static など）か `&Vec<T>` で、一時値には使えない（`cannot modify a temporary value`）。`v.push(v[0])` のように自分の要素も加えられる
 - **要素の読み書き**は配列と同じ：`v[i]`・`v[i] = x`・`&v[i]`・`&v[a..b]`・`for x in &v`。範囲外は実行時エラー（`index out of bounds`・`slice range out of bounds`）。`for x in v` は `cannot iterate over Vec<i64> by value (use & to iterate over references)`
-  - 添字・範囲の中で v に追記したとき（`v[add(&v)]`）は、追記した後の v を読む
+  - 1つの式の途中で v に追記しても、移った後の領域を正しく読み書きする。添字・範囲・`get` の引数の中での追記（`v[add(&v)]`・`v[0][add(&v)]`）と、比較の右辺での追記（`v[0] == { add(&v); [1, 2] }`）では、追記した後の v を使う。`String` も同じ（`s == grow(&s)`・`s.find(grow(&s))`）
+  - 式の中で自分で作ったポインタ・スライス（`f(&v[0], add(&v))`・`v.as_slice()[add(&v)]`）は対象外（下の「中身を指す値」）
 - **`&Vec<T>` から `&[T]` への変換**：期待型が `&[T]` の箇所では、`&v` が自動的に `&[T]` へ変換される（`sum(&v)`）。それ以外では `v.as_slice()` と書く
 - **比較**：`Vec<T>` どうしの `==`・`!=` は、長さと中身を比べる。T の条件はスライスの比較と同じ（→ 6.1）。大小比較は `Vec can only be compared with == and !=`。スライス・配列とは直接比べられず、`v.as_slice() == &a` か `v == Vec::from(a)` と書く
 - **置ける場所**：変数・仮引数・戻り値・フィールド・配列の要素・enum と `Option` の値・static。const・extern の仮引数と戻り値・main の戻り値には使えない
 - **中身を指す値**（`&v[i]`・`&v[a..b]`・`v.as_slice()`・`v.get(i)`）は、`String` の中身を指す値と同じ検査をする（→ 6.2）
   - ローカルの v を指すものを返す・ブロックの外へ出す、一時値を指すものを変数に入れるのはエラー
-  - `for x in &v { ... }` の本体で v を `push`・`pop` するか、v に代入するとエラー（`cannot modify v while iterating over it`）。要素への代入 `v[0] = 1;` は書ける
+  - `for x in &v { ... }` の本体で v を `push`・`pop` するか、v に代入するとエラー（`cannot modify v while iterating over it`）。要素の中の配列をたどる `for x in &v[0]` も同じ。要素への代入 `v[0] = 1;` は書ける
   - `push` すると要素の置き場所が移ることがあり、**それより前に作ったポインタ・スライスは使えなくなる**（`let p = &v[0]; v.push(1); *p`）。これは検出しない。長く使うなら、ポインタでなく添字を持つ
 
 ## 7. 定数（const）とグローバル変数（static）
