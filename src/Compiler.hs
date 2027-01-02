@@ -368,12 +368,8 @@ checkTypeSize structs ty = case ty of
   TOption t -> checkTypeSize structs t >> checkSize ty (typeSize structs ty)
   TPtr t -> checkTypeSize structs t
   TSlice t -> checkTypeSize structs t
-  TVec t -> checkTypeSize structs t >> checkVecElem structs t
+  TVec t -> checkTypeSize structs t
   _ -> Right ()
-
--- Vec の要素にはヒープを持つ型を置けない（複製・解放を領域ごとまとめて行うため。docs/step087.md 1.1）
-checkVecElem :: Structs -> Type -> Either String ()
-checkVecElem structs t = when (ownsHeap structs t) $ Left ("Vec of heap-owning type is not supported: " ++ typeName (TVec t))
 
 checkSize :: Type -> Integer -> Either String ()
 checkSize ty size =
@@ -817,19 +813,19 @@ placeTemps instrs = map place instrs
 
 -- ヒープを持つ型の一時値を解放する単位（文・条件・末尾式）をコンパイルする。(結果, 始めに置く命令列, 終わりに置く命令列) を返す。
 -- 始めに容量を 0 にしておくので、評価されなかった一時値も終わりで一律に解放してよい（docs/step080.md 1.2・1.3）
-openTemps :: CompileM a -> CompileM (a, [Instr], [Instr])
-openTemps act = do
+openTemps :: Ctx -> CompileM a -> CompileM (a, [Instr], [Instr])
+openTemps ctx act = do
   before <- gets csTemps
   reached <- gets csReached
   modify (\s -> s {csReached = case before of (off, _, _) : _ -> off; [] -> tempBase})
   result <- act
   temps <- gets (\s -> take (length (csTemps s) - length before) (csTemps s))
   modify (\s -> s {csTemps = before, csReached = min reached (csReached s)})
-  drops <- dropTemps temps
+  drops <- dropTemps ctx temps
   pure (result, concatMap clearTemp (reverse temps), drops)
 
-withTemps :: CompileM [Instr] -> CompileM [Instr]
-withTemps act = (\(instrs, clears, drops) -> clears ++ instrs ++ drops) <$> openTemps act
+withTemps :: Ctx -> CompileM [Instr] -> CompileM [Instr]
+withTemps ctx act = (\(instrs, clears, drops) -> clears ++ instrs ++ drops) <$> openTemps ctx act
 
 -- 一時値・変数を、解放するものの無い状態（含まれる String の容量がすべて 0）にする。
 -- String のほかは、先頭の8バイトを 0 にし、8バイトずらした位置へ重ねて写して、全体を 0 で埋める
@@ -841,23 +837,23 @@ clearTemp (off, _, size) = [Push 0, Store W64 off, LoadAddr off, LoadAddr (off +
 clearLocal :: Ctx -> Type -> Int -> [Instr]
 clearLocal ctx ty off = clearTemp (off, ty, stackBytes (ctxStructs ctx) ty)
 
-dropTemps :: [Temp] -> CompileM [Instr]
-dropTemps temps = dropLocals [(off, ty) | (off, ty, _) <- temps]
+dropTemps :: Ctx -> [Temp] -> CompileM [Instr]
+dropTemps ctx temps = dropLocals ctx [(off, ty) | (off, ty, _) <- temps]
 
 -- ローカルの領域にある、ヒープを持つ型の値を順に解放する
-dropLocals :: [(Int, Type)] -> CompileM [Instr]
-dropLocals vars = concat <$> mapM (\(off, ty) -> (\drop' -> LoadAddr off : drop' ++ [IPop]) <$> dropValue ty) vars
+dropLocals :: Ctx -> [(Int, Type)] -> CompileM [Instr]
+dropLocals ctx vars = concat <$> mapM (\(off, ty) -> (\drop' -> LoadAddr off : drop' ++ [IPop]) <$> dropValue (ctxStructs ctx) ty) vars
 
 -- 操作スタック先頭のアドレスにある、型 ty の値を解放する（アドレスは残す）
-dropValue :: Type -> CompileM [Instr]
-dropValue TOwnedStr = pure [ICall bufDropSym 1 1]
-dropValue (TVec _) = pure [ICall bufDropSym 1 1]
-dropValue ty = (\sym -> [ICall sym 1 1]) <$> useGlue GlueDrop ty
+dropValue :: Structs -> Type -> CompileM [Instr]
+dropValue _ TOwnedStr = pure [ICall bufDropSym 1 1]
+dropValue structs (TVec t) | not (ownsHeap structs t) = pure [ICall bufDropSym 1 1]
+dropValue _ ty = (\sym -> [ICall sym 1 1]) <$> useGlue GlueDrop ty
 
 -- srcAddr にある型 ty の値を複製し、dstAddr に作る（どちらもアドレスを積む命令列）
 cloneValue :: Structs -> Type -> [Instr] -> [Instr] -> CompileM [Instr]
 cloneValue _ TOwnedStr srcAddr dstAddr = pure (loadHeapView srcAddr ++ dstAddr ++ cloneElems 1)
-cloneValue structs (TVec t) srcAddr dstAddr = pure (loadHeapView srcAddr ++ dstAddr ++ cloneElems (stackBytes structs t))
+cloneValue structs (TVec t) srcAddr dstAddr | not (ownsHeap structs t) = pure (loadHeapView srcAddr ++ dstAddr ++ cloneElems (stackBytes structs t))
 cloneValue _ ty srcAddr dstAddr = (\sym -> srcAddr ++ dstAddr ++ [ICall sym 2 1, IPop]) <$> useGlue GlueClone ty
 
 -- 型 ty の複製・解放の関数を使うことを記録し、その名前を返す
@@ -891,16 +887,17 @@ compileGlue structs = go 0
 glueBody :: Structs -> GlueKind -> Type -> CompileM [Instr]
 glueBody structs kind ty =
   (\body -> spill ++ body ++ result) <$> case ty of
-    TArray elemTy len -> do
-      startLabel <- freshLabel "elem_start"
-      endLabel <- freshLabel "elem_end"
-      one <- each elemTy 0
-      let advance slot = Load W64 slot : addOffset (stackBytes structs elemTy) ++ [Store W64 slot]
-      pure $
-        [Push len, Store W64 remaining, Label startLabel, Load W64 remaining, JmpIfZero endLabel]
-          ++ one
-          ++ concatMap advance cursors
-          ++ [Load W64 remaining, Push 1, ISub W64, Store W64 remaining, Jmp startLabel, Label endLabel]
+    TArray elemTy len -> ([Push len, Store W64 remaining] ++) <$> eachElem elemTy
+    -- 要素がヒープを持つ Vec。複製では、領域をまとめて写してから、要素を1つずつ複製で置き換える。
+    -- 解放では、容量が 0 なら（長さに意味が無いので）何もせず、そうでなければ要素・領域の順に解放する（docs/step088.md 1.2）
+    TVec elemTy -> do
+      elems <- eachElem elemTy
+      let enter = [Load W64 src] ++ addOffset 8 ++ [LoadInd W64, Store W64 remaining] ++ concat [[Load W64 slot, LoadInd W64, Store W64 slot] | slot <- cursors]
+      case kind of
+        GlueClone -> pure (loadHeapView [Load W64 src] ++ [Load W64 dst] ++ cloneElems (stackBytes structs elemTy) ++ enter ++ elems)
+        GlueDrop -> do
+          emptyLabel <- freshLabel "vec_empty"
+          pure ([Load W64 self] ++ addOffset 16 ++ [LoadInd W64, JmpIfZero emptyLabel] ++ enter ++ elems ++ [Load W64 self, ICall bufDropSym 1 1, IPop, Label emptyLabel])
     TStruct name -> do
       let fields = maybe [] sdFields (Map.lookup name structs)
           whole = if kind == GlueClone then [Load W64 src, Load W64 dst, IMemCopy (stackBytes structs ty)] else []
@@ -923,9 +920,20 @@ glueBody structs kind ty =
     (spill, cursors, result) = case kind of
       GlueClone -> ([StoreArg 0 W64 src, StoreArg 1 W64 dst], [src, dst], [Push 0])
       GlueDrop -> ([StoreArg 0 W64 self, Load W64 self, Store W64 src], [src], [Load W64 self])
+    -- src（複製なら dst も）から並ぶ remaining 個の要素を、前から順に処理する
+    eachElem elemTy = do
+      startLabel <- freshLabel "elem_start"
+      endLabel <- freshLabel "elem_end"
+      one <- each elemTy 0
+      let advance slot = Load W64 slot : addOffset (stackBytes structs elemTy) ++ [Store W64 slot]
+      pure $
+        [Label startLabel, Load W64 remaining, JmpIfZero endLabel]
+          ++ one
+          ++ concatMap advance cursors
+          ++ [Load W64 remaining, Push 1, ISub W64, Store W64 remaining, Jmp startLabel, Label endLabel]
     each partTy off = case kind of
       GlueClone -> cloneValue structs partTy (Load W64 src : addOffset off) (Load W64 dst : addOffset off)
-      GlueDrop -> (\drop' -> (Load W64 src : addOffset off) ++ drop' ++ [IPop]) <$> dropValue partTy
+      GlueDrop -> (\drop' -> (Load W64 src : addOffset off) ++ drop' ++ [IPop]) <$> dropValue structs partTy
 
 -- スコープで宣言した、ヒープを持つ型の変数の (オフセット, 型)（後に宣言したものから）
 ownedVars :: Ctx -> Map String (Loc, Type) -> [(Int, Type)]
@@ -935,7 +943,7 @@ ownedVars ctx scope = sortOn fst [(off, ty) | (LLocal off, ty) <- Map.elems scop
 dropOnExit :: Ctx -> Int -> Env -> CompileM [Instr]
 dropOnExit ctx keep scopes = do
   temps <- gets (\s -> take (length (csTemps s) - keep) (csTemps s))
-  (++) <$> dropTemps temps <*> dropLocals (concatMap (ownedVars ctx) scopes)
+  (++) <$> dropTemps ctx temps <*> dropLocals ctx (concatMap (ownedVars ctx) scopes)
 
 -- 直近の外側ループの continue・break のラベルと、本体の外側の範囲（抜けるときに解放しない、スコープの数と一時値の数）。ループの外側では Nothing であり、
 -- break/continueの使用はコンパイルエラーとなる。
@@ -985,7 +993,7 @@ compileStmtsFrom ctx0 stmts = foldM stmt (ctxEnv ctx0, ctxCursor ctx0, []) stmts
     -- 隠し変数（match の対象・メソッドの受け手）の初期化式の一時値は、それを含む元の文の終わりまで残す（docs/step086.md 3）
     stmt (env, cursor, acc) s@(SLetInferred ('$' : _) _) = (\(env', cursor', instrs) -> (env', cursor', acc ++ instrs)) <$> step (env, cursor, []) s
     stmt (env, cursor, acc) s = do
-      ((env', cursor', instrs), clears, drops) <- openTemps (step (env, cursor, []) s)
+      ((env', cursor', instrs), clears, drops) <- openTemps ctx0 (step (env, cursor, []) s)
       pure (env', cursor', acc ++ clears ++ instrs ++ case s of SReturn _ -> []; _ -> drops)
     decls = ctxDecls ctx0
     structs = dclStructs decls
@@ -1115,7 +1123,7 @@ compileBlock ctx expected body@(stmts, _)
 compileBlock ctx expected (stmts, tailExpr) = do
   (env', cursor', instrs) <- compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
   when (isRefType expected) $ lift (checkNoBlockRef (ctxDecls ctx) env' tailExpr)
-  tailInstrs <- withTemps (compileExprTyped ctx {ctxEnv = env', ctxCursor = cursor'} expected tailExpr)
+  tailInstrs <- withTemps ctx (compileExprTyped ctx {ctxEnv = env', ctxCursor = cursor'} expected tailExpr)
   (\drops -> instrs ++ tailInstrs ++ drops) <$> dropScope ctx env'
   where
     isRefType ty = case ty of
@@ -1130,13 +1138,13 @@ compileNeverBody ctx stmts = (\(_, _, instrs) -> instrs) <$> compileStmtsFrom ct
 
 -- ブロックの終わりで、そのブロックで宣言した、ヒープを持つ型の変数を解放する（env はブロックの文の列の後の Env）
 dropScope :: Ctx -> Env -> CompileM [Instr]
-dropScope ctx env = dropLocals (concatMap (ownedVars ctx) (take 1 env))
+dropScope ctx env = dropLocals ctx (concatMap (ownedVars ctx) (take 1 env))
 
 -- 値を使わないブロック（if/whileの本体など）。末尾式は () でなければならず、compileUnitExpr で値を積まずにコンパイルする
 compileUnitBlock :: Ctx -> Body -> CompileM [Instr]
 compileUnitBlock ctx (stmts, tailExpr) = do
   (env', cursor', instrs) <- compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
-  tailInstrs <- withTemps (compileUnitExpr ctx {ctxEnv = env', ctxCursor = cursor'} tailExpr)
+  tailInstrs <- withTemps ctx (compileUnitExpr ctx {ctxEnv = env', ctxCursor = cursor'} tailExpr)
   (\drops -> instrs ++ tailInstrs ++ drops) <$> dropScope ctx env'
 
 -- 値が () の式を、値を積まずにコンパイルする（文の位置の with-block 式・値を使わないブロックの末尾式）。
@@ -1175,7 +1183,7 @@ compileIf ctx compileBody branches maybeElse = do
     go _ [] = compileBody (maybe ([], UnitLit) id maybeElse)
     go endLabel ((cond, body) : rest) = do
       -- 条件式は期待型とは独立にbool型を要求する
-      condInstrs <- withTemps (compileExprTyped ctx TBool cond)
+      condInstrs <- withTemps ctx (compileExprTyped ctx TBool cond)
       nextLabel <- freshLabel "if_next"
       bodyInstrs <- compileBody body
       restInstrs <- go endLabel rest
@@ -1197,7 +1205,7 @@ compileWhile ctx cond body = do
   startLabel <- freshLabel "while_start"
   endLabel <- freshLabel "while_end"
   -- 条件式はifと同様、expectedとは独立にbool型を要求する
-  condInstrs <- withTemps (compileExprTyped ctx TBool cond)
+  condInstrs <- withTemps ctx (compileExprTyped ctx TBool cond)
   loop <- newLoop ctx startLabel endLabel
   bodyInstrs <- compileUnitBlock ctx {ctxLoop = Just loop} body
   pure
@@ -1451,7 +1459,7 @@ compileFnDecl decls globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
     if retTy /= TUnit && isNeverBody (stmts, tailExpr)
       then pure []
       else do
-        value <- withTemps (compileReturnValue ctx0 {ctxEnv = env1, ctxCursor = cursor1} (concatMap (ownedVars ctx0) (take 1 env1)) retTy retDest tailExpr)
+        value <- withTemps ctx0 (compileReturnValue ctx0 {ctxEnv = env1, ctxCursor = cursor1} (concatMap (ownedVars ctx0) (take 1 env1)) retTy retDest tailExpr)
         (value ++) <$> dropScope ctx0 env1
   lowest <- gets csLowest
   let instrs = (if lowest < tempBase then placeTemps else id) (spillInstrs ++ copyInstrs ++ stmtInstrs ++ tailInstrs ++ [Label endLabel])
@@ -2058,10 +2066,12 @@ sliceElemType (TSlice t) = Just t
 sliceElemType (TVec t) = Just t
 sliceElemType _ = Nothing
 
--- Vec のメソッドの引数の個数（docs/step087.md 1.4）。$shrink（長さを1減らす）・$end（末尾の要素の次を指すポインタ）は、
--- pop() の置き換え（lowerMethod）が使う内部のメソッド
+-- Vec のメソッドの引数の個数（docs/step087.md 1.4）。$shrink（長さを1減らす）・$end（末尾の要素の次を指すポインタ）・
+
+-- $take（末尾の要素の次にある、もう Vec のものでない値。複製せずに取り出す）は、-- pop() の置き換え（lowerMethod）が使う内部のメソッド
+
 vecMethodArity :: String -> Maybe Int
-vecMethodArity name = lookup name [("len", 0), ("as_slice", 0), ("push", 1), ("pop", 0), ("get", 1), ("$shrink", 0), ("$end", 0)]
+vecMethodArity name = lookup name [("len", 0), ("as_slice", 0), ("push", 1), ("pop", 0), ("get", 1), ("$shrink", 0), ("$end", 0), ("$take", 0)]
 
 -- String の末尾を書き換えるメソッドの引数の個数。$pop は pop() の置き換え（lowerMethod）が使う内部のメソッドで、
 -- 取り除いた文字を返す（空なら文字にならない値 0xffffffff）
@@ -2130,6 +2140,7 @@ methodResultType name (TVec t) = case name of
   "as_slice" -> TSlice t
   "pop" -> TOption t
   "$end" -> TPtr t
+  "$take" -> t
   "len" -> TUsize
   _ -> TUnit
 methodResultType "as_ptr" _ = TPtr (TyInt Unsigned W8)
@@ -3338,26 +3349,43 @@ compileModify :: Ctx -> Expr -> String -> [Expr] -> CompileM [Instr]
 compileModify ctx recv name args = do
   recvTy <- lift (inferType decls env recv)
   checkModifiable ctx recvTy recv
-  (recvInstrs, cursor) <-
-    if isHeapBuf recvTy
-      then aggregateAddr ctx recvTy recv
-      else (,ctxCursor ctx) <$> compileExprTyped ctx recvTy recv
-  let compileArg ty = concat <$> mapM (compileExprTyped ctx {ctxCursor = cursor} ty) args
-  case name of
-    -- v.push(x) は、x を一時領域に作り、1要素の並びとして追記する（docs/step087.md 3）
-    _
-      | isVecRecv recvTy,
-        Just elemTy <- sliceElemType recvTy -> do
-          let size = stackBytes (ctxStructs ctx) elemTy
-              off = cursor - size
-          arg <- concat <$> mapM (writeValue ctx {ctxCursor = off} (DestLocal off) 0 elemTy) args
-          pure (recvInstrs ++ arg ++ [LoadAddr off, Push 1, Push size, ICall bufAppendSym 4 1])
-    "$pop" -> pure (recvInstrs ++ [ICall strPopSym 1 1])
-    "push" -> (\arg -> recvInstrs ++ arg ++ [ICall strPushSym 2 1]) <$> compileArg TChar
-    _ -> (\arg -> recvInstrs ++ arg ++ appendBytes) <$> compileArg TStr
+  if isHeapBuf recvTy && any mayHaveEffects args && inHeapBuf decls env recv
+    then do
+      -- 受け手が Vec の領域の中にあれば、実引数の中での追記に備えて、アドレスは実引数の後で求める（docs/step088.md 1.5）
+      (pinInstrs, ctx', recv') <- pinPlace ctx recv
+      (pinInstrs ++) <$> modifyLast ctx' recvTy recv'
+    else modifyFirst recvTy
   where
     decls = ctxDecls ctx
     env = ctxEnv ctx
+    pushSize = stackBytes (ctxStructs ctx)
+    pushArg ctx' off elemTy = concat <$> mapM (writeValue ctx' {ctxCursor = off} (DestLocal off) 0 elemTy) args
+    appendOne off elemTy = [LoadAddr off, Push 1, Push (pushSize elemTy), ICall bufAppendSym 4 1]
+    vecElem recvTy = if isVecRecv recvTy then sliceElemType recvTy else Nothing
+    modifyFirst recvTy = do
+      (recvInstrs, cursor) <-
+        if isHeapBuf recvTy
+          then aggregateAddr ctx recvTy recv
+          else (,ctxCursor ctx) <$> compileExprTyped ctx recvTy recv
+      let compileArg ty = concat <$> mapM (compileExprTyped ctx {ctxCursor = cursor} ty) args
+      case name of
+        -- v.push(x) は、x を一時領域に作り、1要素の並びとして追記する。x はビットのまま移る（docs/step088.md 1.3）
+        _ | Just elemTy <- vecElem recvTy -> do
+          let off = cursor - pushSize elemTy
+          arg <- pushArg ctx off elemTy
+          pure (recvInstrs ++ arg ++ appendOne off elemTy)
+        "$pop" -> pure (recvInstrs ++ [ICall strPopSym 1 1])
+        "push" -> (\arg -> recvInstrs ++ arg ++ [ICall strPushSym 2 1]) <$> compileArg TChar
+        _ -> (\arg -> recvInstrs ++ arg ++ appendBytes) <$> compileArg TStr
+    modifyLast ctx' recvTy recv' = case vecElem recvTy of
+      Just elemTy -> do
+        let off = ctxCursor ctx' - pushSize elemTy
+        arg <- pushArg ctx' off elemTy
+        recvInstrs <- fst <$> aggregateAddr ctx' {ctxCursor = off} recvTy recv'
+        pure (arg ++ recvInstrs ++ appendOne off elemTy)
+      Nothing -> do
+        (argInstrs, ctx'') <- foldM bindPin ([], ctx') [("$arg", if name == "push" then TChar else TStr, arg) | arg <- args]
+        (argInstrs ++) <$> compileModify ctx'' recv' name [Var "$arg"]
 
 -- String・Vec を書き換えるメソッドの受け手 recv（型 recvTy）が、一時値でも、for でたどっているものでもないことを検査する
 checkModifiable :: Ctx -> Type -> Expr -> CompileM ()
@@ -3468,6 +3496,7 @@ aggregateOperand ctx ty e = case e of
   Add _ _ | ty == TOwnedStr -> aggregateTemp ctx ty e
   _ | isAggregateLiteral e || isBlockOrIf e || isCall e -> aggregateTemp ctx ty e
   PathVar _ _ -> aggregateTemp ctx ty e
+  MethodCall recv "$take" [] -> (,ctxCursor ctx) <$> compileVecMethod ctx recv ty "$end"
   _ -> compileExprTyped ctx ty e >> failC ("array cannot be used as a value: " ++ show e)
 
 -- 配列の式の値を cursor の下の一時領域へ書き込む。戻り値は aggregateOperand と同じ。
@@ -3541,7 +3570,7 @@ compileAggregateMoving movable ctx ty dest e = case e of
     case ty of
       TOption _ -> lift (checkNoBlockRef (ctxDecls ctx) env' tailExpr)
       _ -> pure ()
-    tailInstrs <- withTemps (compileAggregateMoving (movable ++ concatMap (ownedVars ctx) (take 1 env')) ctx {ctxEnv = env', ctxCursor = cursor'} ty dest tailExpr)
+    tailInstrs <- withTemps ctx (compileAggregateMoving (movable ++ concatMap (ownedVars ctx) (take 1 env')) ctx {ctxEnv = env', ctxCursor = cursor'} ty dest tailExpr)
     (\drops -> instrs ++ tailInstrs ++ drops) <$> dropScope ctx env'
   If branches maybeElse -> compileIf ctx (compileAggregateMoving movable ctx ty dest . Block) branches maybeElse
   Match scrutinee arms -> lift (lowerMatch (ctxDecls ctx) (ctxEnv ctx) scrutinee arms) >>= compileAggregateMoving movable ctx ty dest
@@ -3591,18 +3620,34 @@ compileNewVec ctx ty dest name args = do
     TVec t | fitsType ty found -> pure t
     _ -> failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName (defaultInferTy found))
   lift (checkTypeSize (dclStructs decls) ty)
+  argTy <- mapM (fmap defaultInferTy . lift . inferTyOf decls (ctxEnv ctx)) (listToMaybe args)
+  let elemSize = stackBytes structs elemTy
+      heapElem = ownsHeap structs elemTy
   srcInstrs <- case args of
     [] -> pure [PushStr [], Push 0]
     (arg : _) -> do
-      argTy <- lift (inferTyOf decls (ctxEnv ctx) arg)
-      case defaultInferTy argTy of
+      case fromMaybe TUnit argTy of
+        -- ヒープを持つ要素は、一時領域に作った配列（変数なら複製）から、ビットのまま移す（docs/step088.md 1.3）
+        TArray _ n | heapElem -> do
+          let off = ctxCursor ctx - elemSize * n
+          instrs <- compileAggregateInto ctx {ctxCursor = off} (TArray elemTy n) (DestLocal off) arg
+          pure (instrs ++ [LoadAddr off, Push n])
         TArray _ n -> (++ [Push n]) . fst <$> aggregateOperand ctx (TArray elemTy n) arg
         TPtr (TSlice _) -> compileExprTyped ctx (TSlice elemTy) (Deref arg)
         _ -> compileExprTyped ctx (TSlice elemTy) arg
   destAddr <- aggregateDest ctx ty dest
-  pure (srcInstrs ++ destAddr ++ cloneElems (stackBytes (dclStructs decls) elemTy))
+  case argTy of
+    -- スライスの要素は1つずつ複製する。スライスの2つの値は、Vec の先頭の2つと同じ表現
+    Just t
+      | heapElem,
+        not (isArray t) -> do
+          let off = ctxCursor ctx - 16
+          (\clone -> srcInstrs ++ storeLocal (TSlice elemTy) off ++ clone) <$> cloneValue structs ty [LoadAddr off] destAddr
+    _ -> pure (srcInstrs ++ destAddr ++ cloneElems elemSize)
   where
     decls = ctxDecls ctx
+    structs = dclStructs decls
+    isArray t = case t of TArray _ _ -> True; _ -> False
 
 -- 文字列の連結 l + r（両辺は String・&String・&str）。書き込み先に l の String を作り、r を追記する。
 -- l が一時値（連結・関数の戻り値など）なら、書き込み先に直接作るので複製しない（docs/step079.md 1.5）
@@ -3643,7 +3688,7 @@ compileOwnedAssign ctx ty dest e = do
   let ctx' = if destExits then ctx else ctx {ctxCursor = off}
   instrs <- compileAggregateInto ctx' ty (DestLocal off) e
   destAddr <- aggregateDest ctx' ty dest
-  dropOld <- dropValue ty
+  dropOld <- dropValue (ctxStructs ctx) ty
   pure (instrs ++ [LoadAddr off] ++ destAddr ++ dropOld ++ [IMemCopy size] ++ (if destExits then clearLocal ctx ty off else []))
 
 -- オフセット off の、ヒープを持つ型の値を、複製せずに書き込み先へ移す。元の変数・一時値は、解放するものの無い状態にする
@@ -3890,7 +3935,7 @@ lowerMethod decls env ty recvTy recv name args = case (name, args) of
     | otherwise -> do
         let value = case recvTy of TPtr _ -> Deref recv; _ -> recv
         Right (Block ([SLetInferred recvVar value, SLetInferred elseVar (Typed v ty)], orElse ([], Var elseVar)))
-  ("pop", _) | isVecRecv recvTy -> Right (Block ([SLetInferred vecVar vecRef], If [(Eq (call vecVar "len") (LitTyped 0 TUsize), ([], none))] (Just ([SExpr (call vecVar "$shrink")], some (Deref (call vecVar "$end"))))))
+  ("pop", _) | isVecRecv recvTy -> Right (Block ([SLetInferred vecVar vecRef], If [(Eq (call vecVar "len") (LitTyped 0 TUsize), ([], none))] (Just ([SExpr (call vecVar "$shrink")], some (if ownsHeap (dclStructs decls) elemTy then call vecVar "$take" else Deref (call vecVar "$end"))))))
   ("pop", _) -> Right (found "$pop" (\c -> Eq (Cast c tagType) (LitTyped 0xffffffff tagType)))
   ("get", [idx]) -> do
     let indexLet = SLetInferred "$index" (Typed idx TUsize)
@@ -3898,14 +3943,13 @@ lowerMethod decls env ty recvTy recv name args = case (name, args) of
         pick = If [(Lt (Var "$index") (call "$slice" "len"), ([], some (AddrOf (Index (Var "$slice") (Var "$index")))))] (Just ([], none))
     lets <- case recvTy of
       -- 添字の中で追記して領域が移ってもよいように、中身は添字の後で読む
+      _ | recvTy == TVec elemTy, mayHaveEffects idx, inHeapBuf decls env recv -> pinned (\recv' -> [SLetInferred vecVar (AddrOf recv'), sliceLet (call vecVar "as_slice")]) indexLet
       _ | isVecRecv recvTy, isPlace || recvTy /= TVec elemTy -> Right [SLetInferred vecVar vecRef, indexLet, sliceLet (call vecVar "as_slice")]
       TVec _ -> Right [sliceLet (MethodCall recv "as_slice" []), indexLet]
       TArray _ _ | not isPlace -> Left "cannot take address of a temporary value"
       -- 受け手が Vec の領域の中にあれば、添字の中での追記に備えて、アドレスは添字の後で求める
       TArray _ _
-        | mayHaveEffects idx && inHeapBuf decls env recv ->
-            let (binds, recv') = pinnedPlace decls env recv
-             in Right ([SLetInferred pin (Typed e t) | (pin, t, e) <- binds] ++ [indexLet, sliceLet (Typed (AddrOf recv') (TSlice elemTy))])
+        | mayHaveEffects idx && inHeapBuf decls env recv -> pinned (\recv' -> [sliceLet (Typed (AddrOf recv') (TSlice elemTy))]) indexLet
       TArray _ _ -> Right [sliceLet (Typed (AddrOf recv) (TSlice elemTy)), indexLet]
       TPtr (TSlice _) -> Right [sliceLet (Deref recv), indexLet]
       _ -> Right [sliceLet (Typed recv (TSlice elemTy)), indexLet]
@@ -3916,6 +3960,10 @@ lowerMethod decls env ty recvTy recv name args = case (name, args) of
     elseVar = "$else"
     vecVar = "$vec"
     call var method = MethodCall (Var var) method []
+    -- 受け手の中の添字を取っておき、get の引数を評価してから、受け手の場所を使う
+    pinned use indexLet =
+      let (binds, recv') = pinnedPlace decls env recv
+       in Right ([SLetInferred pin (Typed e t) | (pin, t, e) <- binds] ++ [indexLet] ++ use recv')
     none = PathVar "Option" "None"
     some e = PathCall "Option" "Some" [e]
     isPlace = isPlaceExpr recv && not (isTemporaryPart decls env recv)

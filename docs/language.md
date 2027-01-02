@@ -505,7 +505,7 @@ rs[1].min = rs[0].max;
 
 - **定義**：トップレベルに書く。フィールドは1つ以上で、末尾の `,` を書ける。構造体名は型の名前空間に置き、fn・変数と同名でもよい。組み込みの型名は使えない（`cannot redefine built-in type: i64`）
   - フィールドの型は、整数・bool・char・`()`・enum・ポインタ・配列・構造体・スライス・`&str`・`String`・`Vec<T>`（コピーと解放の規則は → 6.2）。配列の長さには同じソースの const を使える
-  - 自分自身を値として含む型はエラー（`recursive struct has infinite size: A`）。`struct Node { v: i64, next: &Node }` のようにポインタを経由すれば書ける。ただし `&Node` は必ず何かを指すので、終端のある並びは `next: Option<&Node>` とする（→ 6.6）
+  - 自分自身を値として含む型はエラー（`recursive struct has infinite size: A`）。`struct Node { v: i64, next: &Node }` のようにポインタを経由すれば書ける。ただし `&Node` は必ず何かを指すので、終端のある並びは `next: Option<&Node>` とする（→ 6.6）。木のように子を値として持つには、`Vec` を経由する（`struct Tree { kids: Vec<Tree> }`。→ 6.7）
 - **リテラル** `Point { x: 1, y: 2 }`：すべてのフィールドを1回ずつ書く。順序は自由で、書いた順に評価する。`Point { x, y }` は `Point { x: x, y: y }` と同じ
   - if・while の条件式と for の範囲の端では、括弧 `( )`・`[ ]`・実引数・ブロックの外に書けない（`struct literal is not allowed in condition (surround it with parentheses)`。Rust と同じ）
 - **フィールドの参照** `s.x`：s は構造体がある場所（変数・`*p`・`a[i]`・`s.f`）か、`&Point` 型の任意の式（自動で1段だけ参照外しする。`&&Point` は `(*pp).x` と書く）。リテラル・ブロック・if・関数呼び出しの値へも直接書ける（`Point { x: 1, y: 2 }.x`・`f().x`。→ 6.4）
@@ -663,10 +663,14 @@ v[0] = 1;
 ```
 
 - **`Vec<T>`** は、実行時に長さを変えられる配列を表す組み込みの型。要素はヒープ上に並ぶ。`Vec` は構造体・enum の名前に使えない
-  - T に使えるのは、ヒープを持たない型（整数・bool・char・`()`・ポインタ・スライス・`&str` と、それらからなる配列・構造体・enum・`Option`）。`String`・`Vec` と、それらを含む型は `Vec of heap-owning type is not supported: Vec<String>`
+  - T には、構造体のフィールドに書ける型をすべて書ける（`Vec<String>`・`Vec<Vec<i64>>`・`Vec<Option<String>>` など）
+  - `Vec` を経由すれば、構造体・enum は自分自身を含められ、木を表せる（`struct Dir { name: String, subs: Vec<Dir> }`・`enum Expr { Num(i64), Add(Vec<Expr>) }`）。深さが数万段の木では、複製・解放の関数呼び出しが重なってスタックがあふれることがある
 - **作り方**：`Vec::new()` は空、`Vec::from(e)` は配列・配列へのポインタ・スライス e の要素を写したもの（`Vec::from([1, 2, 3])`・`Vec::from([0; 8])`・`Vec::from(&a[1..])`）。`vec![...]` は無い
   - 要素の型は、`None` と同じく（→ 6.6）期待型か、if・match のほかの分岐から決まる。`let v = Vec::new();` は `cannot infer element type of Vec (add a type annotation)`。後の `push` からは決めない
 - **コピー・解放**：`String` と同じ（→ 6.2）。代入・値渡しなどのコピーで中身を複製し、使い終わると自動で解放する。複製を避けるには `&Vec<T>` か `&[T]` で渡す
+  - 要素が `String`・`Vec` などを含むときは、要素の中身もすべて複製・解放する
+  - `let s = v[0];` も、ほかのコピーと同じく要素の中身を複製する（Rust では `cannot move out of index` のエラー）。複製を避けるには、要素を指すポインタ `&v[0]`・`v.get(0)`・`for s in &v` を使う
+  - `v.push(f())` の一時値と、`v.pop()` が取り除いた要素は、複製せずに移す
 - **メソッド**：受け手は `Vec<T>` か `&Vec<T>`
 
   | メソッド | 値 |
@@ -677,9 +681,9 @@ v[0] = 1;
   | `v.get(i)`・`v.get(a..b)` | 要素へのポインタ（`Option<&T>`）・部分スライス（`Option<&[T]>`）。範囲外なら `None`（配列・スライスと同じ。→ 6.1） |
   | `v.as_slice()` | 全体を指すスライス（`&[T]`） |
 
-  - `push`・`pop` の受け手は、`Vec` のある場所（変数・フィールド・要素・static など）か `&Vec<T>` で、一時値には使えない（`cannot modify a temporary value`）。`v.push(v[0])` のように自分の要素も加えられる
-- **要素の読み書き**は配列と同じ：`v[i]`・`v[i] = x`・`&v[i]`・`&v[a..b]`・`for x in &v`。範囲外は実行時エラー（`index out of bounds`・`slice range out of bounds`）。`for x in v` は `cannot iterate over Vec<i64> by value (use & to iterate over references)`
-  - 1つの式の途中で v に追記しても、移った後の領域を正しく読み書きする。添字・範囲・`get` の引数の中での追記（`v[add(&v)]`・`v[0][add(&v)]`）と、比較の右辺での追記（`v[0] == { add(&v); [1, 2] }`）では、追記した後の v を使う。`String` も同じ（`s == grow(&s)`・`s.find(grow(&s))`）
+  - `push`・`pop` の受け手は、`Vec` のある場所（変数・フィールド・要素・static など）か `&Vec<T>` で、一時値には使えない（`cannot modify a temporary value`）。`v.push(v[0])` のように自分の要素も加えられる（値の写しになる）
+- **要素の読み書き**は配列と同じ：`v[i]`・`v[i] = x`・`&v[i]`・`&v[a..b]`・`for x in &v`。要素をその場で書き換える `v[0].push_str("x")`・`vv[0].push(1)`・`t.kids[0].name = s` も書ける。範囲外は実行時エラー（`index out of bounds`・`slice range out of bounds`）。`for x in v` は `cannot iterate over Vec<i64> by value (use & to iterate over references)`
+  - 1つの式の途中で v に追記しても、移った後の領域を正しく読み書きする。添字・範囲・`get` の引数の中での追記（`v[add(&v)]`・`v[0][add(&v)]`）と、比較の右辺での追記（`v[0] == { add(&v); [1, 2] }`）と、要素を書き換えるメソッドの引数の中での追記（`v[0].push_str(add(&v))`）では、追記した後の v を使う。`String` も同じ（`s == grow(&s)`・`s.find(grow(&s))`）
   - 式の中で自分で作ったポインタ・スライス（`f(&v[0], add(&v))`・`v.as_slice()[add(&v)]`）は対象外（下の「中身を指す値」）
 - **`&Vec<T>` から `&[T]` への変換**：期待型が `&[T]` の箇所では、`&v` が自動的に `&[T]` へ変換される（`sum(&v)`）。それ以外では `v.as_slice()` と書く
 - **比較**：`Vec<T>` どうしの `==`・`!=` は、長さと中身を比べる。T の条件はスライスの比較と同じ（→ 6.1）。大小比較は `Vec can only be compared with == and !=`。スライス・配列とは直接比べられず、`v.as_slice() == &a` か `v == Vec::from(a)` と書く
@@ -687,6 +691,7 @@ v[0] = 1;
 - **中身を指す値**（`&v[i]`・`&v[a..b]`・`v.as_slice()`・`v.get(i)`）は、`String` の中身を指す値と同じ検査をする（→ 6.2）
   - ローカルの v を指すものを返す・ブロックの外へ出す、一時値を指すものを変数に入れるのはエラー
   - `for x in &v { ... }` の本体で v を `push`・`pop` するか、v に代入するとエラー（`cannot modify v while iterating over it`）。要素の中の配列をたどる `for x in &v[0]` も同じ。要素への代入 `v[0] = 1;` は書ける
+    - 要素が `String`・`Vec` などを含むときは、要素への代入 `v[0] = s;` と、添字でたどった要素の変更（`v[0].push('a')`・`t.kids` をたどる間の `t.kids[0].kids.push(...)`）もエラー（`cannot modify v[_] while iterating over v`）。取り出したポインタを通した変更 `for s in &v { s.push('a'); }` は書ける
   - `push` すると要素の置き場所が移ることがあり、**それより前に作ったポインタ・スライスは使えなくなる**（`let p = &v[0]; v.push(1); *p`）。これは検出しない。長く使うなら、ポインタでなく添字を持つ
 
 ## 7. 定数（const）とグローバル変数（static）

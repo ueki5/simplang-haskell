@@ -7857,12 +7857,6 @@ main = (setUtf8Encoding >>) . hspec $ do
         decls = "struct P { s: String }\nstruct Q { v: Vec<i64> }\nfn mk() -> Vec<i64> { Vec::from([1, 2]) }\n"
         body `failsWith` msg = compileSource (decls ++ "fn f(v: Vec<i64>, p: &Vec<i64>, q: Q) {\n" ++ body ++ "\n}\nfn main() {}") `shouldBe` Left msg
         item `declFails` msg = compileSource (decls ++ item ++ "\nfn main() {}") `shouldBe` Left msg
-    it "ヒープを持つ要素" $ do
-      "let x: Vec<String> = Vec::new();" `failsWith` "Vec of heap-owning type is not supported: Vec<String>"
-      "let x: Vec<Vec<i64>> = Vec::new();" `failsWith` "Vec of heap-owning type is not supported: Vec<Vec<i64>>"
-      "Vec::from([String::new()]);" `failsWith` "Vec of heap-owning type is not supported: Vec<String>"
-      "fn g(x: &Vec<P>) {}" `declFails` "Vec of heap-owning type is not supported: Vec<P>"
-      "struct Tree { kids: Vec<Tree> }" `declFails` "Vec of heap-owning type is not supported: Vec<Tree>"
     it "要素の型が決まらない" $ do
       "let x = Vec::new();" `failsWith` "cannot infer element type of Vec (add a type annotation)"
       "let x = Vec::new(); x.push(1);" `failsWith` "cannot infer element type of Vec (add a type annotation)"
@@ -8099,6 +8093,110 @@ main = (setUtf8Encoding >>) . hspec $ do
       fails "v.pop(); v[0] = 1;" `shouldReturn` (ExitFailure 1, "index out of bounds\n")
       fails "&v[0..n];" `shouldReturn` (ExitFailure 1, "slice range out of bounds\n")
       fails "v.pop(); v.pop().unwrap();" `shouldReturn` (ExitFailure 1, "called unwrap() on a None value\n")
+
+  describe "ヒープを持つ要素の Vec（compile）" $ do
+    let fnsOf body = (\(fns, _, _) -> [(n, [f | ICall f _ _ <- is, f `elem` [".Lbuf_clone", ".Lbuf_drop", ".Lclone_ty0", ".Ldrop_ty0"]]) | (n, _, is) <- fns, take 2 n == ".L"]) <$> (tokenize ("struct T { kids: Vec<T> }\nfn main() { " ++ body ++ " }") >>= parse >>= compileMain)
+    it "ヒープを持たない要素なら、型ごとの関数を作らない" $
+      fnsOf "let v = Vec::from([1]); let w = v;" `shouldBe` Right []
+    it "要素を順に解放してから、領域を解放する" $
+      fnsOf "let v: Vec<String> = Vec::new();" `shouldBe` Right [(".Ldrop_ty0", [".Lbuf_drop", ".Lbuf_drop"])]
+    it "自分自身を含む型でも、関数は型ごとに1つ" $
+      (map fst <$> fnsOf "let t = T { kids: Vec::new() }; let u = t;") `shouldSatisfy` either (const False) ((== 4) . length)
+
+  describe "ヒープを持つ要素の Vec（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+        decls = "struct Tree { name: String, kids: Vec<Tree> }\nfn mk() -> Vec<String> { Vec::new() }\nfn leaf() -> Tree { Tree { name: String::new(), kids: Vec::new() } }\n"
+        source body = decls ++ "fn f(v: Vec<String>, vv: Vec<Vec<i64>>, t: Tree) {\n" ++ body ++ "\n}\nfn main() {}"
+        body `failsWith` msg = compileSource (source body) `shouldBe` Left msg
+        item `declFails` msg = compileSource (decls ++ item ++ "\nfn main() {}") `shouldBe` Left msg
+    it "大きさの決まらない型" $ do
+      "struct A { x: Option<A> }" `declFails` "recursive struct has infinite size: A"
+      "struct A { x: [A; 2], v: Vec<A> }" `declFails` "recursive struct has infinite size: A"
+      compileSource (decls ++ "enum E { N(i64), L(Vec<E>) }\nstruct A { b: Vec<B> }\nstruct B { a: Option<A> }\nstatic T: Vec<Tree> = Vec::new();\nfn main() {}") `shouldBe` Right ()
+    it "比較と型" $ do
+      "v == v;" `failsWith` "cannot compare Vec<String> (elements of type String cannot be compared)"
+      "vv == vv;" `failsWith` "cannot compare Vec<Vec<i64>> (elements of type Vec<i64> cannot be compared)"
+      "t.kids == t.kids;" `failsWith` "cannot compare structs"
+      "v.push(\"a\");" `failsWith` "type mismatch: expected String, found &str"
+      "let x = Vec::from([Vec::new()]);" `failsWith` "cannot infer element type of Vec (add a type annotation)"
+    it "先に無くなる値を指すもの" $ do
+      "fn g() -> &str { let w = mk(); w[0].as_str() }" `declFails` "cannot return reference to local variable: w"
+      "fn g() -> &String { let w = mk(); &w[0] }" `declFails` "cannot return reference to local variable: w"
+      "fn g() -> &str { let u = leaf(); u.kids[0].name.as_str() }" `declFails` "cannot return reference to local variable: u"
+      "let x = mk()[0].as_str();" `failsWith` "cannot keep reference to a temporary value"
+      "mk()[0].push('a');" `failsWith` "cannot modify a temporary value"
+      "let x = { let w = mk(); w[0].as_str() };" `failsWith` "cannot keep reference to local variable outside its block: w"
+    it "for でたどっている間の変更" $ do
+      "for s in &v { v.push(*s); }" `failsWith` "cannot modify v while iterating over it"
+      "for x in &vv[0] { vv[1].push(1); }" `failsWith` "cannot modify vv[_] while iterating over it"
+      "for c in &t.kids { t.kids[0].kids.push(*c); }" `failsWith` "cannot modify t.kids[_].kids while iterating over t.kids"
+      "for c in v[0].chars() { v.push(String::new()); }" `failsWith` "cannot modify v while iterating over v[_]"
+      compileSource (source "for s in &v { s.push('!'); } for c in &t.kids { t.name.push('a'); c.kids.push(leaf()); }") `shouldBe` Right ()
+
+  describe "compile + codegen + gcc（ヒープを持つ要素の Vec の結合テスト）" $ do
+    it "sample/samp088-0.sl" $
+      (readFile "sample/samp088-0.sl" >>= compileSourceAndRun) `shouldReturn` "42"
+    it "いろいろな要素・木・途中で抜ける形に、誤りも解放漏れも無い" $
+      runValgrind
+        ( "struct Tree { name: String, kids: Vec<Tree> }\n"
+            ++ "struct P { s: String, n: i64, t: [String; 2] }\n"
+            ++ "enum Expr { Num(i64), Add(Vec<Expr>), Neg(Vec<Expr>), Var(String) }\n"
+            ++ "struct A { bs: Vec<B>, n: i64 }\n"
+            ++ "struct B { a: Option<A2>, s: String }\n"
+            ++ "struct A2 { bs: Vec<B> }\n"
+            ++ "static S: Vec<String> = Vec::new();\n"
+            ++ "static T: Tree = Tree { name: String::new(), kids: Vec::new() };\n"
+            ++ "fn st(s: &str) -> String { s.to_string() }\n"
+            ++ "fn leaf(s: &str) -> Tree { Tree { name: st(s), kids: Vec::new() } }\n"
+            ++ "fn words(n: i64) -> Vec<String> { let v: Vec<String> = Vec::new(); for i in 0..n { v.push(st(\"w\")); v[v.len() - 1].push_str(\"xy\"); } v }\n"
+            ++ "fn count(t: &Tree) -> i64 { let n = 1; for k in &t.kids { n = n + count(k); } n }\n"
+            ++ "fn eval(e: &Expr) -> i64 { match e { Expr::Num(n) => *n, Expr::Add(es) => { let s = 0; for x in es { s = s + eval(x); } s }, Expr::Neg(es) => 0 - eval(&(*es)[0]), Expr::Var(s) => s.len() as i64 } }\n"
+            ++ "fn take(v: Vec<String>) -> usize { v.push(st(\"z\")); v.len() }\n"
+            ++ "fn early(c: i64) -> i64 { let v = words(2); v.push({ let q = words(3); if c == 1 { return 1; } q[0] }); let w = Vec::from([st(\"a\"), if c == 2 { return 2; } else { st(\"b\") }]); for s in &v { let u = words(2); if c == 3 { return 3; } if c == 4 { break; } } v.len() as i64 + w.len() as i64 }\n"
+            ++ "fn main() -> bool {\n"
+            ++ "  let v = words(5); let w = v; w[0] = st(\"new\"); w.push(v[1]); w.push(w[0]); v[2].push('!'); let p0 = w.pop().unwrap(); w.pop();\n"
+            ++ "  let r1 = v[0] == \"wxy\" && w[0] == \"new\" && p0 == \"new\" && v[2] == \"wxy!\" && w[2] == \"wxy\" && w.len() == 5 && take(v) == 6 && v.len() == 5;\n"
+            ++ "  let t = leaf(\"root\"); t.kids.push(leaf(\"a\")); t.kids.push(leaf(\"b\")); t.kids[1].kids.push(leaf(\"c\")); t.kids.push(t); let u = t; u.kids[0].name = st(\"zz\"); u.kids[1].kids[0].name.push_str(\"c2\"); let n1 = count(&t);\n"
+            ++ "  let r2 = n1 == 8 && t.kids[0].name == \"a\" && u.kids[1].kids[0].name == \"cc2\" && t.kids[2].kids.len() == 2; t = t.kids[1]; let r3 = t.name == \"b\" && count(&t) == 2; t.kids = u.kids; t.kids.pop(); T = t; T.kids.push(leaf(\"g\")); T = T.kids[0];\n"
+            ++ "  let e = Expr::Add(Vec::from([Expr::Num(3), Expr::Neg(Vec::from([Expr::Num(1)])), Expr::Var(st(\"abcd\"))])); let e2 = e; match &e2 { Expr::Add(es) => { es.push(Expr::Num(10)); } _ => { } }\n"
+            ++ "  let r4 = eval(&e) == 6 && eval(&e2) == 16 && T.name == \"zz\";\n"
+            ++ "  let vv: Vec<Vec<i64>> = Vec::new(); for i in 0..6 { vv.push(Vec::new()); for j in 0..i { vv[i as usize].push(j); } } let vw = vv; vw[3][0] = 9; vw[5] = vw[3]; vw[5].push(1);\n"
+            ++ "  let r5 = vv[3][0] == 0 && vw[5].len() == 4 && vw[5][0] == 9 && vw[3].len() == 3 && vv[5].len() == 5 && vw.get(2).unwrap().len() == 2 && vv.get(6).is_none() && vv[4].get(1..3).unwrap()[1] == 2;\n"
+            ++ "  let o: Vec<Option<String>> = Vec::from([Some(st(\"a\")), None]); o.push(Some(st(\"b\"))); let o2 = o; o2[1] = Some(st(\"c\")); let x = o2.pop().unwrap().unwrap(); let ps = Vec::from([P { s: st(\"s\"), n: 1, t: [st(\"1\"), st(\"2\")] }]); ps.push(ps[0]); ps[1].t[1].push('3'); let ar = [words(1), words(2)]; let va = Vec::from(ar); let sl = Vec::from(&ar[1..]); let sa = Vec::from(&ar); let arr: Vec<[String; 2]> = Vec::from([[st(\"p\"), st(\"q\")]]); arr.push(arr[0]);\n"
+            ++ "  let r6 = x == \"b\" && o[1].is_none() && o2[1].is_some() && o2[1].unwrap() == \"c\" && ps[0].t[1] == \"2\" && ps[1].t[1] == \"23\" && va[1].len() == 2 && ar[1].len() == 2 && sl[0][1] == \"wxy\" && sa.len() == 2 && arr[1][1] == \"q\" && words(3)[1] == \"wxy\" && words(3)[2].len() == 3 && words(2).get(1).unwrap().len() == 3 && Vec::from(v.as_slice()).len() == 5;\n"
+            ++ "  S.push(st(\"k\")); S.push(S[0]); let s2 = S; S = Vec::new(); let oo = Some(words(2)); let o3 = oo; let b = B { a: Some(A2 { bs: Vec::from([B { a: None, s: st(\"in\") }]) }), s: st(\"o\") }; let b2 = b; let aa = A { bs: Vec::from([b]), n: 1 }; let a3 = aa; a3.bs.pop(); words(2);\n"
+            ++ "  r1 && r2 && r3 && r4 && r5 && r6 && s2.len() == 2 && s2[1] == \"k\" && S.len() == 0 && o3.unwrap().len() == 2 && aa.bs.len() == 1 && a3.bs.len() == 0 && early(1) == 1 && early(2) == 2 && early(3) == 3 && early(4) == 5 && early(0) == 5 }"
+        )
+        `shouldReturn` (ExitSuccess, "true\n")
+    it "要素の中をたどる式の途中で追記しても、移った後の領域を読み書きする" $
+      runValgrind
+        ( "struct Tree { name: String, kids: Vec<Tree> }\n"
+            ++ "fn st(s: &str) -> String { s.to_string() }\n"
+            ++ "fn leaf(s: &str) -> Tree { Tree { name: st(s), kids: Vec::new() } }\n"
+            ++ "fn add(v: &Vec<String>) -> &str { for i in 0..20 { v.push(st(\"n\")); } \"zz\" }\n"
+            ++ "fn addi(v: &Vec<Vec<usize>>) -> usize { for i in 0..20 { v.push(Vec::from([7usize])); } 1 }\n"
+            ++ "fn grow(t: &Tree) -> Tree { for i in 0..20 { t.kids.push(leaf(\"g\")); } leaf(\"x\") }\n"
+            ++ "fn main() -> bool {\n"
+            ++ "  let v = Vec::from([st(\"a\"), st(\"b\")]); v[0].push_str(add(&v)); v[1].push({ add(&v); 'c' }); v[{ v.push(st(\"q\")); 1 }].push_str(add(&v));\n"
+            ++ "  let r1 = v[0] == \"azz\" && v[1] == \"bczz\" && v.len() == 63;\n"
+            ++ "  let w = Vec::from([Vec::from([1usize, 2])]); w[0].push(addi(&w)); let r2 = w[0].len() == 3 && w[0][addi(&w)] == 2 && *w[0].get(addi(&w)).unwrap() == 2 && w[0].get(addi(&w)..).unwrap().len() == 2 && w[0] == { addi(&w); Vec::from([1usize, 2, 1]) };\n"
+            ++ "  w[0][addi(&w)] = 5; let t = leaf(\"r\"); t.kids.push(leaf(\"k\")); t.kids[0].kids.push(grow(&t)); t.kids[0].name.push_str({ grow(&t); \"!\" });\n"
+            ++ "  let r3 = w[0][1] == 5 && t.kids.len() == 41 && t.kids[0].kids[0].name == \"x\" && t.kids[0].name == \"k!\";\n"
+            ++ "  let r4 = v[0].find(add(&v)).unwrap() == 1 && v[0] == { add(&v); \"azz\" } && &v[1][..{ add(&v); 2 }] == \"bc\" && v[1].get({ add(&v); 1 }..).unwrap() == \"czz\" && v[0].is_char_boundary({ add(&v); 3 });\n"
+            ++ "  w[0].push({ w.push(Vec::new()); w[0].push(8); 9 }); v[0] = { add(&v); v[1] }; r1 && r2 && r3 && r4 && w[0].len() == 5 && w[0][4] == 9 && v[0] == \"bczz\" }"
+        )
+        `shouldReturn` (ExitSuccess, "true\n")
+    it "別のソースの木を使う" $
+      withSources
+        [ ("lib.sl", "pub struct T { pub n: i64, pub kids: Vec<T> }\npub static ALL: Vec<T> = Vec::new();\npub fn leaf(n: i64) -> T { T { n: n, kids: Vec::new() } }\npub fn sum(t: &T) -> i64 { let s = t.n; for k in &t.kids { s = s + sum(k); } s }"),
+          ("main.sl", "import \"lib.sl\";\nfn main() -> i64 { let t = leaf(1); t.kids.push(leaf(2)); t.kids[0].kids.push(T { n: 30, kids: Vec::from([leaf(4)]) }); ALL.push(t); ALL[0].n = 3; t = ALL.pop().unwrap(); sum(&t) + sum(&t.kids[0].kids[0].kids[0]) - 1 }")
+        ]
+        ( \dir -> do
+            r <- build (BuildOpts [dir </> "main.sl", dir </> "lib.sl"] (dir </> "prog") Link Nothing)
+            r `shouldBe` Right ()
+            readProcess (dir </> "prog") [] ""
+        )
+        `shouldReturn` "42\n"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
