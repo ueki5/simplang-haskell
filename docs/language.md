@@ -86,6 +86,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 | `String` | ヒープ上の文字列。コピーすると中身を複製する（→ 6.2） | 24 バイト |
 | 構造体名 | `struct` で定義した構造体（→ 6.3） | フィールドの並びで決まる |
 | enum 名 | `enum` で定義した、決まった選択肢のどれか1つを表す型。選択肢ごとに値を持てる（→ 6.5） | 4 バイト（値を持つものは、値の並びで決まる） |
+| `Option<T>` | T の値があるか、無いかを表す型（→ 6.6） | T の大きさ＋タグ（T のアラインメントに揃える） |
 
 - **暗黙の型変換は行わない**。整数型どうしでも符号・幅が違えば型エラーで、変換は `as` で明示する（→ 4.5）。唯一の例外は、期待型が `&[T]` の箇所と、`&[T]` との比較での `&[T; N]` から `&[T]` への変換（Rust と同じ。→ 6.1）と、同じく `&str` の箇所・`&str` との比較での `&String` から `&str` への変換（→ 6.2）
 - 配列・スライスの要素型はスカラー型（整数・bool・char・()・enum）、ポインタ型（配列へのポインタを含む）、配列型（→ 6 の「配列の配列」）、構造体（→ 6.3）、スライス・`&str`（`[&str; N]`・`&[&[T]]`）
@@ -102,7 +103,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 |---|---|---|---|
 | 1（最弱） | `\|\|` | bool どうし | bool |
 | 2 | `&&` | bool どうし | bool |
-| 3 | `==` `!=` | 同じ型どうし（整数・bool・char・()・enum・ポインタ・配列（→ 6）・スライス（→ 6.1。`&[T; N]` とも比べられる）・`&str`・`String`（→ 6.2。互いに比べられる）。構造体と、値を持つ enum は不可） | bool |
+| 3 | `==` `!=` | 同じ型どうし（整数・bool・char・()・enum・ポインタ・配列（→ 6）・スライス（→ 6.1。`&[T; N]` とも比べられる）・`&str`・`String`（→ 6.2。互いに比べられる）。構造体と、値を持つ enum・`Option` は不可） | bool |
 | 4 | `<` `<=` `>` `>=` | 同じ型どうし（整数・char（コードポイントの大小）・ポインタ・`&str`・`String`（→ 6.2）。bool・()・enum・配列・スライスは不可） | bool |
 | 5 | `\|` | 同じ整数型どうし | 同じ整数型 |
 | 6 | `^` | 同じ整数型どうし | 同じ整数型 |
@@ -490,7 +491,7 @@ rs[1].min = rs[0].max;
 
 - **定義**：トップレベルに書く。フィールドは1つ以上で、末尾の `,` を書ける。構造体名は型の名前空間に置き、fn・変数と同名でもよい。組み込みの型名は使えない（`cannot redefine built-in type: i64`）
   - フィールドの型は、整数・bool・char・`()`・enum・ポインタ・配列・構造体・スライス・`&str`・`String`（コピーと解放の規則は → 6.2）。配列の長さには同じソースの const を使える
-  - 自分自身を値として含む型はエラー（`recursive struct has infinite size: A`）。`struct Node { v: i64, next: &Node }` のようにポインタを経由すれば書ける。ただし「何も指さない」ポインタの値は無いので、終端は自分自身を指す static（→ 7）などで表す
+  - 自分自身を値として含む型はエラー（`recursive struct has infinite size: A`）。`struct Node { v: i64, next: &Node }` のようにポインタを経由すれば書ける。ただし `&Node` は必ず何かを指すので、終端のある並びは `next: Option<&Node>` とする（→ 6.6）
 - **リテラル** `Point { x: 1, y: 2 }`：すべてのフィールドを1回ずつ書く。順序は自由で、書いた順に評価する。`Point { x, y }` は `Point { x: x, y: y }` と同じ
   - if・while の条件式と for の範囲の端では、括弧 `( )`・`[ ]`・実引数・ブロックの外に書けない（`struct literal is not allowed in condition (surround it with parentheses)`。Rust と同じ）
 - **フィールドの参照** `s.x`：s は構造体がある場所（変数・`*p`・`a[i]`・`s.f`）か、`&Point` 型の任意の式（自動で1段だけ参照外しする。`&&Point` は `(*pp).x` と書く）。リテラル・ブロック・if・関数呼び出しの値へも直接書ける（`Point { x: 1, y: 2 }.x`・`f().x`。→ 6.4）
@@ -592,6 +593,33 @@ match &a { Shape::Rect(w, _) => { *w = 5; } _ => { } }  // a の中を書き換�
   - 値を取り出すパターンは `|` で並べられない（`cannot bind values in a pattern with |: x`。`Shape::Circle(_) | Shape::Empty` は書ける）。値の位置に別のパターンは書けない（`nested patterns are not supported`）
 - **メモリの配置**：列挙子ごとに、4 バイトのタグ、値1、値2… をフィールドとする構造体とみなして並べ、最も大きいものに合わせる（Rust の `#[repr(u32)]` と同じ）。`Shape` は 32 バイト
 
+### 6.6 Option
+
+```
+struct Node { value: i64, next: Option<&Node> }
+
+fn find(head: &Node, v: i64) -> Option<&Node> {
+    let cur = head;
+    while true {
+        if cur.value == v { return Some(cur); }
+        cur = match cur.next { Some(n) => n, None => { return None; } };
+    }
+    None
+}
+```
+
+- **`Option<T>`** は、値がある `Some(値)` か、無い `None` のどちらかを表す組み込みの型。`enum Option { None, Some(T) }` に当たり、ここに書いたことのほかは、値を持つ enum（→ 6.5）と同じ規則に従う
+  - T には、構造体のフィールドに書ける型をすべて書ける。`Option<Option<i64>>` のように入れ子にもできる
+  - `Option<&T>` は、どこかの値を指すか、何も指さないかを表す。ポインタ `&T` は必ず何かを指すので、リストの終わりなどはこの型で表す。`struct A { x: Option<A> }` は、大きさが決まらないのでエラー（`recursive struct has infinite size: A`）
+- **値とパターン**：`Some(e)`・`None`・`Some(x)`・`Some(_)` と、enum 名を省いて書ける。`Option::Some(e)`・`Option::None` と書いても同じ
+  - `Some`・`None` は fn・変数・const・static の名前に使えず（`cannot redefine built-in name: None`）、`Option` は構造体・enum の名前に使えない。自作の enum の列挙子の名前には使える（`Level::None`）
+- **型の決まり方**：型注釈・実引数・戻り値・フィールドなどの期待型か、if・match のほかの分岐から決まる（`let x: Option<u8> = Some(1);`・`if c { Some(1u8) } else { None }`）。`let x = Some(1);` は `Option<i64>`
+  - `let x = None;` のように T が決まらなければエラー（`cannot infer type of None (add a type annotation)`）。後の代入からは決めない
+  - 中の値にも期待型が伝わる。`Option<&str>` の箇所に `Some(&s)`（s は `String`）、`Option<&[i64]>` の箇所に `Some(&a)`（a は配列）と書ける
+- 比較はできない（`x == None` は `cannot compare Option<i64>`）。`match` で調べる。`unwrap()` などのメソッドは無い
+- `Some(&x)` を返す・static に入れるときは、`&x` と同じ検査をする（`cannot return reference to local variable: x`。→ 5）
+- タグは `None` が 0、`Some` が 1。`Option<i64>`・`Option<&T>` は 16 バイト、`Option<String>` は 32 バイト
+
 ## 7. 定数（const）とグローバル変数（static）
 
 ```
@@ -607,12 +635,12 @@ fn bump() { COUNT = COUNT + 1; }
 | | const | static |
 |---|---|---|
 | 実体 | メモリを持たず、使う箇所に値を埋め込む | 静的領域（`.data`）に置く |
-| 型 | 整数・bool・char・`()`・値を持たない enum | すべての型（スライス・`&str`・配列・構造体・値を持つ enum を含む） |
+| 型 | 整数・bool・char・`()`・値を持たない enum | すべての型（スライス・`&str`・配列・構造体・値を持つ enum・`Option` を含む） |
 | 代入 | 不可 | 可（常に書き換え可能。`static mut` は無い） |
 | `&` | 不可 | 可（`&COUNT`、`&TABLE`。関数から返してもよい） |
 
 - 型注釈は必須。ポインタ型・`&str` の const は書けない
-- 初期値は**定数式**で、コンパイル時に評価する。定数式に書けるのは、リテラル（`true`/`false`/`()` を含む）、同じソースで定義した const、enum の値（`Color::Red`。import したものも可）、単項 `-`/`!`、`+ - * / %`、`& | ^ << >>`、比較、`&&`・`||`（短絡評価をし、評価しない側のゼロ除算はエラーにならない）、`as`、括弧。static の配列は `[c1, c2, ...]` / `[c; N]`（各要素が定数式。配列の配列では各要素が同じ形の配列リテラル）、構造体は構造体リテラル `Point { x: c1, y: c2 }`（各フィールドは、その型の static の初期値に書けるもの。別の static は書けない）、値を持つ enum は `Shape::Rect(c1, c2)`（値はフィールドと同じ）
+- 初期値は**定数式**で、コンパイル時に評価する。定数式に書けるのは、リテラル（`true`/`false`/`()` を含む）、同じソースで定義した const、enum の値（`Color::Red`。import したものも可）、単項 `-`/`!`、`+ - * / %`、`& | ^ << >>`、比較、`&&`・`||`（短絡評価をし、評価しない側のゼロ除算はエラーにならない）、`as`、括弧。static の配列は `[c1, c2, ...]` / `[c; N]`（各要素が定数式。配列の配列では各要素が同じ形の配列リテラル）、構造体は構造体リテラル `Point { x: c1, y: c2 }`（各フィールドは、その型の static の初期値に書けるもの。別の static は書けない）、値を持つ enum は `Shape::Rect(c1, c2)`、`Option` は `Some(c1)`・`None`（値はフィールドと同じ）
   - static の参照・関数呼び出し・`&`/`*`・添字は書けない
   - const 同士の循環参照、定数式のゼロ除算・範囲外のシフト量はコンパイルエラー
   - 型の規則（暗黙の型変換をしない）・ラップアラウンドは通常の式と同じ

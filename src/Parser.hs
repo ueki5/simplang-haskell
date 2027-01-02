@@ -1,4 +1,4 @@
-module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), StructDecl (..), EnumDecl (..), Pattern (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), RangeEnd (..), ForIter (..), Body, intRepr, emptyParens, tokenize, parse) where
+module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), StructDecl (..), EnumDecl (..), Pattern (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), RangeEnd (..), ForIter (..), Body, intRepr, emptyParens, variantLabel, tokenize, parse) where
 
 import Control.Monad (when)
 import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toUpper)
@@ -260,6 +260,7 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- TEnum は enum（名前と、宣言順の列挙子の名前）。値は列挙子のタグ（0 からの番号）で、bool と同じく32bitスロットに置く。
 -- TDataEnum は、値を持つ列挙子のある enum。中身は TEnum と同じで、構造体と同じくメモリ上で扱い、配置は Structs で引く（docs/step084.md 1.2）。
 -- パース時には構造体と区別できないので TStruct とし、compile 側で型を解決するときに TEnum・TDataEnum にする（docs/step083.md）
+-- TOption T は組み込みの Option<T>。列挙子 None・Some(T) を持つ enum として、TDataEnum と同じくメモリ上で扱う（docs/step085.md）
 -- TUnit はユニット型 `()`（値は `()` のみ。実行時は bool と同じく32bitスロットに常に0を格納する）
 -- TSlice T はスライス `&[T]`（先頭ポインタと長さの組。`[T]` 単独の型は持たない）
 -- 配列の長さの表現 n でパラメータ化している。ソース上の型（TypeExpr）は長さを定数式のまま持ち、
@@ -267,7 +268,7 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- TChar は char（Unicode のスカラー値。整数型ではないので intRepr は Nothing。docs/step073.md 1.1）
 -- TStr は &str（UTF-8 のバイト列への参照。先頭ポインタとバイト長の組で、&[u8] と同じ表現の別の型。str 単独の型は持たない）
 -- TOwnedStr は String（ヒープ上の文字列。先頭ポインタ・長さ・容量の 24 バイトで、配列・構造体と同じくメモリ上で扱う。docs/step078.md）
-data TypeOf n = TyInt Signedness Width | TUsize | TBool | TChar | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TOwnedStr | TStruct String | TEnum String [String] | TDataEnum String [String]
+data TypeOf n = TyInt Signedness Width | TUsize | TBool | TChar | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TOwnedStr | TStruct String | TEnum String [String] | TDataEnum String [String] | TOption (TypeOf n)
   deriving (Show, Eq, Functor, Foldable, Traversable)
 
 -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラルで使う）
@@ -723,7 +724,7 @@ parseExternFn vis tokens = do
 -- 型注釈は必須（fnのシグネチャと同じく、宣言だけで型を確定させる）
 parseGlobalDecl :: Visibility -> GlobalKind -> String -> [Token] -> ParseResult GlobalDecl
 parseGlobalDecl vis kind keyword tokens = do
-  (name, rest) <- expectIdent tokens
+  (name, rest) <- expectNewName tokens
   case rest of
     (TColon : rest') -> do
       (ty, rest'') <- parseTypeAnnotation rest'
@@ -744,7 +745,7 @@ parseFnDecl vis tokens = do
 -- fn のシグネチャ: IDENT '(' params ')' ('->' type)?（fn 定義と extern の宣言で共用する）
 parseFnSignature :: [Token] -> Either String (String, [(String, TypeExpr)], TypeExpr, [Token])
 parseFnSignature tokens = do
-  (name, rest) <- expectIdent tokens
+  (name, rest) <- expectNewName tokens
   rest' <- expectToken TLParen rest
   (params, rest'') <- parseParamList rest'
   -- 戻り値型の省略（'->' が無い）は () とする（Rustと同じ）
@@ -777,7 +778,7 @@ parseParamList tokens = do
 -- IDENT ':' type（型注釈は必須。シグネチャを宣言だけで確定させ、関数本体や呼び出し箇所を見ずに済むようにする）
 parseParam :: [Token] -> ParseResult (String, TypeExpr)
 parseParam tokens = do
-  (name, rest) <- expectIdent tokens
+  (name, rest) <- expectNewName tokens
   case rest of
     (TColon : rest') -> do
       (ty, rest'') <- parseTypeAnnotation rest'
@@ -860,7 +861,7 @@ parseExprWithBlock [] = Left "unexpected end of input"
 -- let-stmt    ::= 'let' IDENT ':' type '=' expr ';' | 'let' IDENT '=' expr ';'
 parseLetStmt :: [Token] -> ParseResult Stmt
 parseLetStmt tokens = do
-  (name, rest) <- expectIdent tokens
+  (name, rest) <- expectNewName tokens
   case rest of
     (TColon : rest') -> do
       (ty, rest'') <- parseTypeAnnotation rest'
@@ -887,10 +888,16 @@ parseType "usize" = Right TUsize
 parseType "bool" = Right TBool
 parseType "char" = Right TChar
 parseType "String" = Right TOwnedStr
+parseType name | Just _ <- genericType name :: Maybe (TypeOf () -> TypeOf ()) = Left ("missing type argument: " ++ name ++ "<T>")
 -- 組み込みの型名でなければ構造体名とみなす（定義の有無は compile 側で検査する）
 parseType ty = Right (TStruct ty)
 
--- type ::= '&' 'str' | '&' '[' type ']' | '&' type | '[' type ';' expr ']' | '(' ')' | IDENT（IDENTは parseType でベース型に変換する）
+-- 型引数を1つ取る組み込みの型（引数の型から型を作る関数）
+genericType :: String -> Maybe (TypeOf n -> TypeOf n)
+genericType "Option" = Just TOption
+genericType _ = Nothing
+
+-- type ::= 'Option' '<' type '>' | '&' 'str' | '&' '[' type ']' | '&' type | '[' type ';' expr ']' | '(' ')' | IDENT（IDENTは parseType でベース型に変換する）
 parseTypeAnnotation :: [Token] -> ParseResult TypeExpr
 parseTypeAnnotation (TLParen : TRParen : rest) = Right (TUnit, rest)
 -- &str（str は予約語にせず、& の直後にあるときだけ型名とみなす）
@@ -912,10 +919,21 @@ parseTypeAnnotation (TLBracket : rest) = do
   case rest' of
     (TRBracket : _) -> Left "slice type must be used behind a reference: &[T]"
     _ -> parseArrayTypeRest elemTy rest'
+parseTypeAnnotation (TIdent name : TLt : rest)
+  | Just generic <- genericType name = do
+      (argTy, rest') <- parseTypeAnnotation rest
+      (generic argTy,) <$> closeTypeArg rest'
 parseTypeAnnotation tokens = do
   (tyName, rest) <- expectIdent tokens
   ty <- parseType tyName
   Right (ty, rest)
+
+-- 型引数を閉じる '>' を1つ読む。`>>`（Option<Option<T>>）と `>=`（`let x: Option<T>= e;`）は1つの字句なので、
+-- 残りの記号を戻す（docs/step085.md 2）
+closeTypeArg :: [Token] -> Either String [Token]
+closeTypeArg (TShr : rest) = Right (TGt : rest)
+closeTypeArg (TGe : rest) = Right (TAssign : rest)
+closeTypeArg tokens = expectToken TGt tokens
 
 -- 配列型の要素型より後ろ（';' expr ']'）を読む。長さは定数式のまま持ち、compile 側で評価する
 parseArrayTypeRest :: TypeExpr -> [Token] -> ParseResult TypeExpr
@@ -1040,13 +1058,17 @@ parseMatchExpr tokens = do
 -- pattern ::= IDENT '::' IDENT ('(' binding (',' binding)* ','? ')')? | '_'
 -- binding ::= IDENT | '_'（入れ子のパターンは書けない。docs/step084.md 1.7）
 -- （裸の名前は、Rust では何にでも一致する変数になり間違いのもとなので、書き方を示す）
+-- 組み込みの Option の列挙子は、enum 名を省いて Some(x)・None と書ける
 parsePattern :: [Token] -> ParseResult Pattern
+parsePattern tokens | Just qualified <- qualifyOption tokens = parsePattern qualified
 parsePattern (TIdent enumName : TPathSep : TIdent variant : rest) = do
-  (bindings, rest') <- parseVariantParens (enumName ++ "::" ++ variant) binding rest
+  (bindings, rest') <- parseVariantParens (variantLabel enumName variant) binding rest
   Right (PVariant enumName variant bindings, rest')
   where
     binding (TIdent _ : TPathSep : _) = Left "nested patterns are not supported"
-    binding (TIdent name : ts) = Right (Just name, ts)
+    binding (TIdent name : ts)
+      | isOptionVariant name = Left "nested patterns are not supported"
+      | otherwise = Right (Just name, ts)
     binding (TUnderscore : ts) = Right (Nothing, ts)
     binding (t : _) = Left ("expected variable or _ in pattern, got: " ++ show t)
     binding [] = Left "expected variable or _ in pattern, got end of input"
@@ -1071,7 +1093,7 @@ parseWhileExpr tokens = do
 -- 範囲の端・要素を取り出す式は if・while の条件式と同じ式（後に '{' が続くので、括弧の外に構造体リテラルは書けない。docs/step060.md 1.6）
 parseForExpr :: [Token] -> ParseResult Expr
 parseForExpr tokens = do
-  (name, rest) <- expectIdent tokens
+  (name, rest) <- expectNewName tokens
   (e, rest1) <- expectToken TIn rest >>= parseCond
   (iter, rest2) <- case rest1 of
     (TDotDot : rest') -> range e ExclusiveEnd rest'
@@ -1110,6 +1132,28 @@ expectIdent :: [Token] -> ParseResult String
 expectIdent (TIdent name : rest) = Right (name, rest)
 expectIdent (t : _) = Left ("expected identifier, got: " ++ show t)
 expectIdent [] = Left "expected identifier,  got end of input"
+
+-- fn・変数・const・static に付ける名前。組み込みの列挙子 Some・None は使えない
+expectNewName :: [Token] -> ParseResult String
+expectNewName tokens = do
+  (name, rest) <- expectIdent tokens
+  when (isOptionVariant name) $ Left ("cannot redefine built-in name: " ++ name)
+  Right (name, rest)
+
+-- enum 名を省いて書ける、組み込みの Option の列挙子か（docs/step085.md 1.2）
+isOptionVariant :: String -> Bool
+isOptionVariant name = name `elem` ["Some", "None"]
+
+-- 先頭の Some・None に、省かれた `Option::` を補う（`Some::X` のように enum 名として書かれていれば補わない）
+qualifyOption :: [Token] -> Maybe [Token]
+qualifyOption (TIdent _ : TPathSep : _) = Nothing
+qualifyOption tokens@(TIdent name : _) | isOptionVariant name = Just (TIdent "Option" : TPathSep : tokens)
+qualifyOption _ = Nothing
+
+-- 列挙子のエラーメッセージ用の表記（Option の列挙子は enum 名を省く）
+variantLabel :: String -> String -> String
+variantLabel "Option" variant = variant
+variantLabel enumName variant = enumName ++ "::" ++ variant
 
 -- 指定トークンの抽出（:, ;など）
 expectToken :: Token -> [Token] -> Either String [Token]
@@ -1319,9 +1363,10 @@ autoRef e = e
 -- primary ::= INT | INT ('i64' | 'i32' | 'u64' | 'u32' | 'usize') | 'true' | 'false' | '(' ')' | IDENT | IDENT '(' (expr (',' expr)*)? ')'
 --           | '(' expr ')' | '[' expr (',' expr)* ']' | '[' expr ';' expr ']' | STRING | expr-with-block
 --           | IDENT '{' (init (',' init)* ','?)? '}'（条件式の括弧などの外では不可）
---           | IDENT '::' IDENT '(' (expr (',' expr)*)? ')' | IDENT '::' IDENT
+--           | IDENT '::' IDENT '(' (expr (',' expr)*)? ')' | IDENT '::' IDENT | 'Some' '(' expr ')' | 'None'
 -- init    ::= IDENT ':' expr | IDENT
 parsePrimary :: StructLits -> [Token] -> ParseResult Expr
+parsePrimary sl tokens | Just qualified <- qualifyOption tokens = parsePrimary sl qualified
 parsePrimary _ (TInt n : rest) = Right (Lit n, rest)
 parsePrimary _ (TIntSuffixed n ty : rest) = Right (LitTyped n ty, rest)
 parsePrimary _ (TTrue : rest) = Right (BoolLit True, rest)

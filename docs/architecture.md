@@ -67,6 +67,7 @@ data TypeOf n = TyInt Signedness Width      -- i32 / i64 / u8 / u32 / u64
           | TStruct String                  -- 構造体（名前だけを持ち、配置は Structs で引く。未知の型名もパース時はこれになる）
           | TEnum String [String]           -- enum（名前と、宣言順の列挙子。パース時は TStruct で、型の解決のときにこれになる）
           | TDataEnum String [String]       -- 値を持つ列挙子のある enum（中身は TEnum と同じ。メモリ上で扱い、配置は Structs で引く）
+          | TOption (TypeOf n)              -- Option<T>（中の型を直接持ち、配置は中の型から計算する）
 type Type     = TypeOf Int                  -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラル）
 type TypeExpr = TypeOf Expr                 -- ソース上の型（長さが定数式。AST の型注釈）
 
@@ -97,6 +98,8 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - 左再帰を除去した反復ループで左結合を実現する：`parseExpr` → `parseEquality` → `parseComparison` → `parseAdditive` → `parseMultiplicative` → `parseCast` → `parseFactor`（前置の単項演算子）→ `parsePostfixRest`（添字・範囲 `e[b..e]`・メソッド呼び出し `e.name(args)`・フィールドの参照 `e.name`）→ `parsePrimary`
 - `parseEquality` から `parsePrimary` までは、構造体リテラルを許すか（`StructLits`）を引数に持つ。if・while の条件式と for の範囲の端（`parseCond`）では許さず、`名前 {` の `{` を本体の始まりとして残す。括弧・添字・実引数・ブロックの中は `parseExpr` で読むので許す
 - 組み込みの型名でない型名は `TStruct 名前` にする（`parseType`）。定義の有無は compile 側の `checkKnownTypes` が検査する（`unsupported type: Foo`）
+- 型引数を取る組み込みの型は `genericType` の表で引く（今は `Option` だけ）。`closeTypeArg` は、`>>`・`>=` から `>` を1つだけ読み、残りを戻す
+- `Some`・`None` は予約語ではなく、`qualifyOption` が `Option::` を補ってから読む。AST では `PathCall "Option" "Some" [e]`・`PathVar "Option" "None"`・`PVariant "Option" ..` になる。名前の定義では `expectNewName` がこの2つを拒否する
 - `parseCast` は `as` の後の型が整数型でなければパース時にエラーにする
 - 型（`parseTypeAnnotation`）：`&` の直後が `[` なら要素型を読み、`]` が続けばスライス `TSlice`、`;` が続けば配列へのポインタ。`&` のない `[T]` はパース時にエラーにする。`&` の直後の識別子 `str` は `TStr` にする（`str` は予約語にせず、`str` 単独はエラー）
 - 配列の長さ（型の `[T; N]` と式の `[e; N]`）は `parseArrayLen` が式として読み、`TypeExpr`・`ArrayRepeat` に式のまま入れる（評価はコンパイラが行う。→ 5.10）。リテラルの 0 だけはパース時にエラーにする
@@ -206,6 +209,12 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - `layoutStructs` は、列挙子ごとに「タグ、値1、値2…」を先頭から並べ、大きさを最も大きいものに合わせる。`sdFields` には、タグを `$tag`、値を `Rect.0`（`valueField`）という、ソースには書けない名前のフィールドとして入れる。`lowerMatch` は `$match.$tag`・`$match.Rect.0` という `Field` の式に置き換えるだけで、読み出しは構造体のフィールドと同じ経路を通る。対象がポインタなら `&$match.Rect.0` を変数に入れる
   - 値は `compileVariant` が、タグ、値の順に書き込む。値の途中で抜けたとき、解放の関数が正しいタグを見るように、タグを先に書く
   - 列挙子は `lookupVariantDef` が引く（`TDataEnum` は `Structs`、`TEnum` は Env から）。値の個数は `variantValue` が検査する
+- **`Option<T>`**（`TOption`。docs/step085.md）は、列挙子 `None`（タグ 0）・`Some(T)`（タグ 1）を持つ enum として、上の仕組みを共用する
+  - 列挙子の配置は `memoryVariants` が型から求める（`TDataEnum` なら `Structs` を引き、`TOption` なら中の型のアラインメントから計算する）。表への登録は要らない
+  - 中の型は名前から決まらないので、`lookupVariantDef` は期待型から得る
+  - 推論の途中の型（`InferTy`）に、中の型の決まらない `ITOption` と、`None` の中の型 `ITUnknown`（どの型とも合う）がある。最後まで決まらなければ `inferType` がエラーにする
+  - 書き込み先の型に合わせて値を作るので、`compileAggregateCopy` は配列リテラルと同じく、先に型を比べない（`isOptionValue`）
+  - ダングリングの検査（`refTarget`）は、`Some(e)` の e をたどる
 - 構造体リテラルは `compileStructLit` が、フィールドを書いた順に「書き込み先 + オフセット」へ書き込む。要素・フィールドの書き込みは `writeValue` で配列リテラルと共用する
 - フィールドの (オフセット, 型) は `fieldOfType` が引く。値の読み出し（`compileExprTyped` の `Field`）は、アドレスが `LoadAddr off` だけならローカル変数と同じ `Load`、それ以外は `LoadInd`
 - 値渡し・値返しも配列と同じ仕組み（→ 5.7）で、構造体は大きさによらず先頭アドレスの1スロットで渡し、sret で返す。16 バイト以下の構造体をレジスタで受け渡す SysV ABI とは異なるので、extern の宣言ではエラーにする（docs/step054.md 1.1）
