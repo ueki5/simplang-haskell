@@ -7617,7 +7617,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       "if [o] == [o] { } 0" `failsWith` "cannot compare Option<i64>"
       "o as i64" `failsWith` "invalid cast: cannot cast Option<i64> to i64"
       "o.x" `failsWith` "no field named x for type Option<i64>"
-      "o.unwrap()" `failsWith` "no method named unwrap for type Option<i64>"
+      "o.foo()" `failsWith` "no method named foo for type Option<i64>"
       "let x = [0; None]; 0" `failsWith` "array length must be a constant expression"
     it "Some の中の、先に無くなる値を指すポインタ" $ do
       "fn g() -> Option<&i64> { let x = 1; Some(&x) }" `declFails` "cannot return reference to local variable: x"
@@ -7682,6 +7682,150 @@ main = (setUtf8Encoding >>) . hspec $ do
       buildIn [lib, ("main.sl", "import \"a.sl\";\nfn n(o: Option<C>) -> i64 { match o { Some(c) => match c { C::B(k) => k, C::A => 1 }, None => 0 } }\nfn main() -> i64 { let p = P { v: 2, next: Some(&Z) }; let q = match p.next { Some(z) => z.v, None => 0 }; q * 100 + n(find(7)) * 10 + n(find(0)) + n(Some(C::A)) }")]
         `shouldReturn` Right "571\n"
       buildIn [lib, ("main.sl", "import \"a.sl\";\nfn main() { let x: Option<i64> = find(1); }")] `shouldReturn` Left "main.sl: type mismatch: expected Option<i64>, found Option<a::C>"
+
+  describe "Option・enum・match のメソッドと String（parse）" $ do
+    let parseBody body = tokenize ("fn main() { " ++ body ++ " }") >>= parse
+        exprOf e = case parseBody ("let x = " ++ e ++ ";") of
+          Right prog | [FnDecl _ _ _ _ ([SLetInferred _ parsed], _)] <- progFns prog -> Right parsed
+          Right _ -> Left "unexpected form"
+          Left err -> Left err
+    it "get の引数に範囲を書ける" $ do
+      exprOf "s.get(1..2)" `shouldBe` Right (GetRange (Var "s") (Just (Lit 1)) (Just (ExclusiveEnd, Lit 2)))
+      exprOf "s.get(..=n)" `shouldBe` Right (GetRange (Var "s") Nothing (Just (InclusiveEnd, Var "n")))
+      exprOf "s.get(1..)" `shouldBe` Right (GetRange (Var "s") (Just (Lit 1)) Nothing)
+      exprOf "s[1..].get(..).unwrap()" `shouldBe` Right (MethodCall (GetRange (AddrOf (SliceRange (Var "s") (Just (Lit 1)) Nothing)) Nothing Nothing) "unwrap" [])
+      exprOf "s.get(1)" `shouldBe` Right (MethodCall (Var "s") "get" [Lit 1])
+      exprOf "s.get()" `shouldBe` Right (MethodCall (Var "s") "get" [])
+    it "範囲を書けないところ" $ do
+      exprOf "s.get(..=)" `shouldBe` Left "inclusive range with no end"
+      exprOf "s.find(1..2)" `shouldBe` Left "expected ',' or ')', got: TDotDot"
+      exprOf "s.get(1..2, 3)" `shouldSatisfy` isLeft
+
+  describe "Option・enum・match のメソッドと String（compile）" $ do
+    let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { let o = Some(1); let s = \"a\"; " ++ body ++ " }") >>= parse >>= compileMain)
+        jumps is = [() | Jmp ".Lunwrap_error" <- is]
+    it "unwrap だけがエラーの処理へ飛ぶ" $ do
+      (jumps <$> instrsOf "o.unwrap();") `shouldBe` Right [()]
+      (jumps <$> instrsOf "o.unwrap_or(2); o.is_some();") `shouldBe` Right []
+    it "get は範囲を検査してタグを作る" $
+      ((\is -> [e | IStrGet e <- is]) <$> instrsOf "s.get(0..1); s.get(..=0); s.get(0..);") `shouldBe` Right [Just ExclusiveEnd, Just InclusiveEnd, Nothing]
+
+  describe "Option・enum・match のメソッドと String（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+        decls = "static G: Option<&i64> = None;\nfn mk() -> String { String::from(\"a\") }\n"
+        body `failsWith` msg = compileSource (decls ++ "fn f(o: Option<i64>, p: &Option<i64>, s: String, t: &str) -> i64 {\n" ++ body ++ "\n}\nfn main() {}") `shouldBe` Left msg
+        item `declFails` msg = compileSource (decls ++ item ++ "\nfn main() {}") `shouldBe` Left msg
+    it "受け手と実引数" $ do
+      "o.foo()" `failsWith` "no method named foo for type Option<i64>"
+      "1.unwrap()" `failsWith` "no method named unwrap for type integer literal"
+      "t.unwrap(); 0" `failsWith` "no method named unwrap for type &str"
+      "o.unwrap(1)" `failsWith` "wrong number of arguments for unwrap: expected 0, found 1"
+      "o.unwrap_or()" `failsWith` "wrong number of arguments for unwrap_or: expected 1, found 0"
+      "s.pop(1); 0" `failsWith` "wrong number of arguments for pop: expected 0, found 1"
+      "t.find(); 0" `failsWith` "wrong number of arguments for find: expected 1, found 0"
+      "t.pop(); 0" `failsWith` "no method named pop for type &str"
+      "[1].find(\"a\"); 0" `failsWith` "no method named find for type [i64; 1]"
+      "t.get(1); 0" `failsWith` "get expects a range: s.get(a..b)"
+      "s.get(); 0" `failsWith` "get expects a range: s.get(a..b)"
+      "[1, 2].get(0..1); 0" `failsWith` "no method named get for type [i64; 2]"
+      "o.get(0..1); 0" `failsWith` "no method named get for type Option<i64>"
+    it "型" $ do
+      "None.unwrap()" `failsWith` "cannot infer type of None (add a type annotation)"
+      "if None.is_some() { } 0" `failsWith` "cannot infer type of None (add a type annotation)"
+      "o.unwrap_or(true)" `failsWith` "type mismatch: expected i64, found bool"
+      "o.unwrap_or({ f(o, p, s, t); true })" `failsWith` "type mismatch: expected i64, found bool"
+      "let x: u8 = o.unwrap(); 0" `failsWith` "type mismatch: expected u8, found i64"
+      "o.is_some()" `failsWith` "type mismatch: expected i64, found bool"
+      "s.pop()" `failsWith` "type mismatch: expected i64, found Option<char>"
+      "t.find(\"a\")" `failsWith` "type mismatch: expected i64, found Option<usize>"
+      "t.get(0..1)" `failsWith` "type mismatch: expected i64, found Option<&str>"
+      "let x: Option<String> = t.get(0..1); 0" `failsWith` "type mismatch: expected Option<String>, found Option<&str>"
+      "t.find('a'); 0" `failsWith` "type mismatch: expected &str, found char"
+      "t.get(0..1i64); 0" `failsWith` "type mismatch: expected usize, found i64"
+    it "書き換えられない String への pop" $ do
+      "mk().pop(); 0" `failsWith` "cannot modify a temporary value"
+      "for c in s.chars() { s.pop(); } 0" `failsWith` "cannot modify s while iterating over it"
+      "for c in s.get(0..1).unwrap().chars() { s.pop(); } 0" `failsWith` "cannot modify s while iterating over it"
+    it "先に無くなる値を指すもの" $ do
+      "fn g() -> Option<&str> { let s = mk(); s.get(0..1) }" `declFails` "cannot return reference to local variable: s"
+      "fn g() -> &str { let s = mk(); return s.get(0..1).unwrap(); }" `declFails` "cannot return reference to local variable: s"
+      "fn g(t: Option<&str>) -> &str { let s = mk(); t.unwrap_or(s.as_str()) }" `declFails` "cannot return reference to local variable: s"
+      "fn g() -> &i64 { let x = 1; Some(&x).unwrap() }" `declFails` "cannot return reference to local variable: x"
+      "let x = mk().get(0..1); 0" `failsWith` "cannot keep reference to a temporary value"
+      "let x = mk().get(0..1).unwrap(); 0" `failsWith` "cannot keep reference to a temporary value"
+      "let x = { let u = mk(); u.get(0..1).unwrap() }; 0" `failsWith` "cannot keep reference to local variable outside its block: u"
+      "match mk().get(0..1) { Some(x) => 1, None => 0 }" `failsWith` "cannot keep reference to a temporary value"
+
+  describe "compile + codegen + gcc（Option・enum・match のメソッドと String の結合テスト）" $ do
+    it "sample/samp086-0.sl" $
+      (readFile "sample/samp086-0.sl" >>= compileSourceAndRun) `shouldReturn` "42"
+    it "Option のメソッドに、誤りも解放漏れも無い" $
+      runValgrind
+        ( "struct P { s: Option<String>, k: i64 }\n"
+            ++ "static G: Option<i64> = Some(4);\n"
+            ++ "fn mk(s: &str) -> String { s.to_string() }\n"
+            ++ "fn r(o: &Option<String>) -> String { o.unwrap() }\n"
+            ++ "fn g(n: i64) -> Option<String> { if n > 0 { Some(mk(\"g\")) } else { None } }\n"
+            ++ "fn early(o: Option<String>) -> String { let x = o.unwrap_or({ if true { return mk(\"early\"); } mk(\"z\") }); x }\n"
+            ++ "fn nev(o: Option<i64>) -> i64 { o.unwrap_or({ return 9; }) }\n"
+            ++ "fn main() -> bool {\n"
+            ++ "  let o = Some(mk(\"りんご\")); let a = o.unwrap(); let b = r(&o); let n: Option<String> = None;\n"
+            ++ "  let p = P { s: Some(mk(\"x\")), k: 1 }; let q = Some(p);\n"
+            ++ "  let u: u8 = { let z: Option<u8> = None; z.unwrap_or(7) };\n"
+            ++ "  let arr = Some([1, 2, 3]); let e: Option<Option<i64>> = Some(None); let cnt = 0;\n"
+            ++ "  let w = Some(5).unwrap_or({ cnt = cnt + 1; 3 });\n"
+            ++ "  let d = n.unwrap_or(mk(\"d\") + \"e\"); let d2 = o.unwrap_or(mk(\"d\")); let d3 = n.unwrap_or({ cnt = cnt + 1; a });\n"
+            ++ "  g(1); g(1).unwrap(); g(0).unwrap_or(mk(\"m\"));\n"
+            ++ "  a == \"りんご\" && b == a && o.unwrap() == a && n.is_none() && !o.is_none() && o.is_some() && (&o).is_some()\n"
+            ++ "  && q.unwrap().s.unwrap() == \"x\" && q.unwrap().k == 1 && u == 7 && arr.unwrap()[1] == 2 && arr.unwrap_or([0, 0, 0])[2] == 3\n"
+            ++ "  && e.unwrap().is_none() && e.unwrap().unwrap_or(8) == 8 && w == 5 && cnt == 2 && G.unwrap() == 4\n"
+            ++ "  && d == \"de\" && d2 == a && d3 == a && g(1).unwrap() == \"g\" && g(0).unwrap_or(mk(\"h\")).len() == 1 && g(0).is_none()\n"
+            ++ "  && early(Some(mk(\"q\"))) == \"early\" && nev(Some(1)) == 9 && Some(()).unwrap() == () && Some(&p).unwrap().k == 1 && Some(\"ab\").unwrap().len() == 2\n"
+            ++ "  && { let qq = q.unwrap(); r(&qq.s) == \"x\" } && Some(1).unwrap() + 2 == 3\n"
+            ++ "}"
+        )
+        `shouldReturn` (ExitSuccess, "true\n")
+    it "pop・find・get に、誤りも解放漏れも無い" $
+      runValgrind
+        ( "static S: String = String::from(\"aあ\");\n"
+            ++ "struct Q { s: String }\n"
+            ++ "extern \"C\" { fn strlen(p: &u8) -> usize; }\n"
+            ++ "fn mk(s: &str) -> String { s.to_string() }\n"
+            ++ "fn last(p: &String) -> char { p.pop().unwrap_or('?') }\n"
+            ++ "fn pre(s: &str) -> Option<&str> { s.get(..1) }\n"
+            ++ "fn main() -> bool {\n"
+            ++ "  let s = String::from(\"aéあ😀\"); let a = s.pop().unwrap() == '😀' && strlen(s.as_ptr()) == 6 && last(&s) == 'あ' && s == \"aé\" && s.pop().unwrap() == 'é' && strlen(s.as_ptr()) == 1;\n"
+            ++ "  let b = s.pop().unwrap() == 'a' && s.pop().is_none() && s.len() == 0; s.push('z'); s.pop(); s.push_str(\"yy\");\n"
+            ++ "  let c = S.pop().unwrap() == 'あ' && S == \"a\" && strlen(S.as_ptr()) == 1 && S.pop().unwrap() == 'a' && S.pop().is_none(); S.push('k');\n"
+            ++ "  let q = Q { s: mk(\"ab\") }; q.s.pop(); let e = String::new(); let r = &q; let i: usize = 2;\n"
+            ++ "  let sub = mk(\"hello\").get(1..3).unwrap().to_string(); let t = \"あいう\"; let pp = &t;\n"
+            ++ "  a && b && s == \"yy\" && c && S == \"k\" && r.s == \"a\" && e.pop().is_none() && sub == \"el\"\n"
+            ++ "  && t.find(\"い\").unwrap() == 3 && t.find(\"\").unwrap() == 0 && \"\".find(\"\").unwrap() == 0 && \"\".find(\"a\").is_none() && t.find(\"う\").unwrap() == 6 && t.find(\"うa\").is_none() && t.find(\"あいうえ\").is_none() && \"aab\".find(\"ab\").unwrap() == 1\n"
+            ++ "  && mk(\"xabc\").find(mk(\"bc\").as_str()).unwrap() == 2 && pp.find(\"う\").is_some() && (mk(\"a\") + \"b\").find((mk(\"\") + \"b\").as_str()).unwrap() == 1\n"
+            ++ "  && t.get(0..3).unwrap() == \"あ\" && t.get(0..2).is_none() && t.get(1..).is_none() && t.get(3..).unwrap() == \"いう\" && t.get(..).unwrap() == t && t.get(..=2).unwrap() == \"あ\" && t.get(..=8).unwrap() == t && t.get(..=9).is_none() && t.get(..=1).is_none() && t.get(9..9).unwrap() == \"\" && t.get(10..).is_none() && t.get(3..0).is_none() && t.get(0..18446744073709551615).is_none() && t.get(0..=18446744073709551615).is_none() && t.get(i..i).is_none()\n"
+            ++ "  && pp.get(3..6).unwrap() == \"い\" && (&t[3..]).get(0..3).unwrap() == \"い\" && t[3..].get(3..).unwrap() == \"う\"\n"
+            ++ "  && pre(mk(\"hey\").as_str()).unwrap().len() == 1 && match pre(mk(\"hey\").as_str()) { Some(x) => x == \"h\", None => false }\n"
+            ++ "}"
+        )
+        `shouldReturn` (ExitSuccess, "true\n")
+    it "unwrap_or は受け手、実引数の順に必ず評価する" $
+      compileSourceAndRun
+        ( "static L: i64 = 0;\nfn a(n: i64) -> Option<i64> { L = L * 10 + 1; if n > 0 { Some(n) } else { None } }\nfn b() -> i64 { L = L * 10 + 2; 5 }\n"
+            ++ "static G: Option<i64> = Some(3);\nfn set() -> i64 { G = None; 7 }\n"
+            ++ "fn main() -> i64 { let x = a(4).unwrap_or(b()) + a(0).unwrap_or(b()); let y = G.unwrap_or(set()); L * 1000 + x * 10 + y }"
+        )
+        `shouldReturn` "1212093"
+    it "実行時エラー" $ do
+      let fails body = runValgrindExit ("fn main() { " ++ body ++ " }")
+          runValgrindExit src = withSources [("main.sl", src)] $ \dir -> do
+            r <- build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing)
+            r `shouldBe` Right ()
+            (\(code, out, _) -> (code, out)) <$> readProcessWithExitCode (dir </> "prog") [] ""
+          unwrapFailure = (ExitFailure 1, "called unwrap() on a None value\n")
+      fails "let o: Option<i64> = None; o.unwrap();" `shouldReturn` unwrapFailure
+      fails "let o: Option<String> = None; let x = 1 + o.unwrap().len();" `shouldReturn` unwrapFailure
+      fails "\"あ\".get(0..1).unwrap();" `shouldReturn` unwrapFailure
+      fails "let z = 0; Some(1).unwrap_or(1 / z);" `shouldReturn` (ExitFailure 1, "division by zero\n")
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String

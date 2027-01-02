@@ -102,3 +102,4 @@
 | [step083](step083.md) | 値を持たない enum と `match`（網羅性の検査） |
 | [step084](step084.md) | 値を持つ enum と、`match` での取り出し |
 | [step085](step085.md) | 組み込みの `Option<T>`（`Some`・`None`） |
+| [step086](step086.md) | `Option` のメソッドと、`Option` を返す文字列のメソッド（`pop`・`find`・`get`） |

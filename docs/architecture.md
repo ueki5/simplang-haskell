@@ -214,7 +214,11 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - 中の型は名前から決まらないので、`lookupVariantDef` は期待型から得る
   - 推論の途中の型（`InferTy`）に、中の型の決まらない `ITOption` と、`None` の中の型 `ITUnknown`（どの型とも合う）がある。最後まで決まらなければ `inferType` がエラーにする
   - 書き込み先の型に合わせて値を作るので、`compileAggregateCopy` は配列リテラルと同じく、先に型を比べない（`isOptionValue`）
-  - ダングリングの検査（`refTarget`）は、`Some(e)` の e をたどる
+  - ダングリングの検査（`refTarget`）は、`Some(e)` の e と、`unwrap()`・`unwrap_or(v)` の受け手・v をたどる
+  - **メソッド**（docs/step086.md）：`o.unwrap()` などと、`Option` を返す `s.pop()`・`s.find(t)` は、`lowerMethod` が隠し変数（`$recv`・`$else`・`$found`）と if の式に置き換えてからコンパイルする（`compileLowered`）。型の推論は置き換えずに `methodResultType` で行う。`unwrap_or(v)` の v は、`isInert`（評価しても何も起きないと形で分かる）なら else の分岐に直接置き、そうでなければ受け手の値に続けて `$else` に入れる
+  - 置き換えた式だけが使うものに、型を決めた式 `Typed`、発散型の `UnwrapFailed`（`.Lunwrap_error` への `Jmp`）、内部のメソッド `$pop`・`$find`（無いことを表す値を返すランタイムの関数を呼ぶ）がある
+  - 名前が `$` で始まる隠し変数（`$match` を含む）の初期化式で作った一時値は、そこでは解放せず、外側の文の終わりまで残す（`compileStmtsFrom`）。`f(mk().as_str()).unwrap().len()` の途中で、中身を指す値が無効にならない
+  - `s.get(a..b)` は専用の式 `GetRange` で、`IStrGet` が範囲と文字の境界を検査し、タグと `&str` を積む。それを書き込み先に格納する
 - 構造体リテラルは `compileStructLit` が、フィールドを書いた順に「書き込み先 + オフセット」へ書き込む。要素・フィールドの書き込みは `writeValue` で配列リテラルと共用する
 - フィールドの (オフセット, 型) は `fieldOfType` が引く。値の読み出し（`compileExprTyped` の `Field`）は、アドレスが `LoadAddr off` だけならローカル変数と同じ `Load`、それ以外は `LoadInd`
 - 値渡し・値返しも配列と同じ仕組み（→ 5.7）で、構造体は大きさによらず先頭アドレスの1スロットで渡し、sret で返す。16 バイト以下の構造体をレジスタで受け渡す SysV ABI とは異なるので、extern の宣言ではエラーにする（docs/step054.md 1.1）
@@ -241,9 +245,10 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - 作成（`compileNewString`。`String::new()`・`String::from(e)` の `PathCall` と `e.to_string()`）は、文字列の2スロット・書き込み先のアドレス・要素の大きさ 1 を積んで、ランタイムの関数 `.Lbuf_clone`（`bufCloneSym`）を `ICall` で呼ぶ（`cloneBytes`）
   - コピー（`compileAggregateCopy`）は、コピー元が場所の式なら中身を `.Lbuf_clone` で複製し、一時値なら 24 バイトを `IMemCopy` で写す。値渡しの呼ばれる側も、呼び出し側が作った写しを `IMemCopy` で受け取る
   - 中身を `&str` として読む箇所（比較・メソッドの受け手・部分文字列の基底・`chars()`）は `compileStrValue` が、`String`・`&String`・`&&str`・`&str` のどれでも2スロットにする。期待型が `&str` の箇所での `&String` からの変換は、`compileExprTyped` の入口で行う
-  - 追記（`compileAppend`）は、受け手のアドレス・引数を積んで `.Lbuf_append`（`bufAppendSym`。要素の大きさも渡す）か `.Lstr_push`（`strPushSym`。UTF-8 にして `.Lbuf_append` を呼ぶ）を `ICall` で呼び、返る 0 を `()` の値とする。容量が足りなければ2倍（足りなければ必要な長さ）を確保し、写し終えてから元の領域を解放する。長さ 0 の追記は何も書き込まない（static の初期値は読み取り専用の領域を指すため）
+  - 追記（`compileModify`）は、受け手のアドレス・引数を積んで `.Lbuf_append`（`bufAppendSym`。要素の大きさも渡す）か `.Lstr_push`（`strPushSym`。UTF-8 にして `.Lbuf_append` を呼ぶ）を `ICall` で呼び、返る 0 を `()` の値とする。容量が足りなければ2倍（足りなければ必要な長さ）を確保し、写し終えてから元の領域を解放する。長さ 0 の追記は何も書き込まない（static の初期値は読み取り専用の領域を指すため）
+  - `pop()` は同じ `compileModify` が `.Lstr_pop`（`strPopSym`）を呼ぶ。最後の文字を復号し、長さを縮めて NUL を書く。容量 0（static の初期値）なら書き込めないので、縮めた中身を `.Lbuf_clone` でヒープへ写す。空なら文字にならない 0xffffffff を返す
   - 連結 `a + b`（`compileConcat`）は、書き込み先に a の `String` を作ってから b を追記する。a が一時値なら書き込み先に直接作るので、`a + b + c` の途中の結果は複製しない。両辺の型は `inferTyOf` の `Add` と `isStrConcat` が調べる（docs/step079.md）
-  - `compileFor` は、たどっている `String` の場所（`viewedString`。変数とフィールドの並び `PlacePath`）を `ctxIterating` に加え、`checkNotIterating` が、それと重なる場所への追記・代入をエラーにする
+  - `compileFor` は、たどっている `String` の場所（`viewedString`。変数とフィールドの並び `PlacePath`）を `ctxIterating` に加え、`checkNotIterating` が、それと重なる場所への追記・`pop`・代入をエラーにする
   - ランタイムの関数は、使うファイルにだけ出力する（`codegen` の `bufRuntime`）。確保の失敗の処理（`allocError`）は共用する
   - 容量 0 は、ヒープに領域を持たないことを表す。空文字列と static の初期値（`evalStatic`。リテラルを直接指す）が当たる
   - main の戻り値は、フレームの中の専用の領域に作ってアドレスを積み、エピローグが表示してから解放する
@@ -259,7 +264,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
     - 配列の複製の関数は、前から1要素ずつ複製する。`[e; N]` は、要素0を作ってから、コピー先を1要素ずらして `[T; N - 1]` の複製の関数を呼び、残りを埋める
     - 一時値の領域は型の大きさで割り当てる。内側の文などが使った場所には、同じ文の一時値を後から置かない（`csReached`）。始めに 0 にした容量の位置に、別の型の値の残りが重なるのを防ぐため
     - 値を順に作るもの（連結・配列リテラル・構造体リテラル）で、2つ目以降が抜けうるときは、`viaTempIfExits` が一時値の領域で作ってから写す
-- `&str` だけが持つメソッドは `strMethodArity` に引数の個数とともに並べる。`s.as_bytes()` は、`&str` と `&[u8]` の表現が同じなので、受け手の2スロットをそのまま `&[u8]` の値とする。`s.is_char_boundary(i)` は受け手・引数を積んで `IStrBoundary` を続ける（位置が長さ以上なら、バイトを読まずに長さと等しいかどうかを結果とする）
+- `&str` だけが持つメソッドは `strMethodArity` に引数の個数とともに並べる。`s.as_bytes()` は、`&str` と `&[u8]` の表現が同じなので、受け手の2スロットをそのまま `&[u8]` の値とする。`s.is_char_boundary(i)` は受け手・引数を積んで `IStrBoundary` を続ける（位置が長さ以上なら、バイトを読まずに長さと等しいかどうかを結果とする）。`s.find(t)` は `.Lstr_find`（`strFindSym`）を呼ぶ（見つからなければ usize の最大値。`Option` にするのは `lowerMethod`）
 
 ### 5.8 整数の表現と命令選択
 
@@ -320,7 +325,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - **シンボル名（名前マングリング）**：fn（main を除く）・static は `mangle modName name` = `_SL` ＋ 長さ付きのモジュール名 ＋ 長さ付きの名前（数字か `_` で始まる要素は長さの後に区切りの `_` を挟む。Rust の v0 方式と同じ）。モジュール名はソースの basename の `-` を `_` に置き換えたもの（`moduleName`。英数字と `_` 以外が残ればエラー）。ユーザーのシンボルはすべて `_SL` で始まるので、ランタイムが呼ぶ libc の `puts`/`exit`/`printf` と衝突しない（docs/step039.md）
 - **シンボル**：pub の fn・static と main だけを `.globl` で公開する（`codegen` が `cmPublic` を受け取る）。非公開の fn・static はファイルローカルなシンボルになり、ほかのオブジェクトと同名でも衝突しない。`call` の対象や参照した static が未定義なら外部参照になる。`.L` ラベル（rodata の `.Lfmt64` 等を含む）はファイルローカルで、ユーザーのシンボルと衝突しない
 - **static**：`.data` セクションに（pub なら `.globl` と）`.balign`・`.quad`（64bit）／`.long`（32bit）／`.byte`（8bit）で初期値を（同じ幅の値が続く間は1行にまとめて）、`.zero` でパディングを置き（`dataSection`。`SRepeat` は、すべて 0 なら `.zero`、1つの整数なら `.fill`、それ以外は `.rept` … `.endr`。docs/step075.md 1.4。アドレスの定数は `.quad X` / `.quad T+16` と書き、PIE でもロード時の再配置で解決される）、RIP 相対（`name(%rip)`）で読み書きする。32bit の読み出しは `movslq` で、u32 は `loadFixup` でゼロ拡張し直す。8bit は `movzbq` で読み、`movb` で書く
-- **共通部**：エラー処理（`.Ldiv_zero_error`、`.Lindex_error`、`.Lslice_error`、`.Lstr_boundary_error`：メッセージを `puts` して `exit(1)`。`runtimeErrors`）と rodata（`rodataSection`）はファイルごとに1回出力する。末尾にスタックを実行不可にする `.note.GNU-stack` を置く
+- **共通部**：エラー処理（`.Ldiv_zero_error`、`.Lindex_error`、`.Lslice_error`、`.Lstr_boundary_error`：メッセージを `puts` して `exit(1)`。`runtimeErrors`。`None` への `unwrap()` の `.Lunwrap_error`（`unwrapError`）だけは、使うファイルにだけ出力する）と rodata（`rodataSection`）はファイルごとに1回出力する。末尾にスタックを実行不可にする `.note.GNU-stack` を置く
 - **ヒープ**：`.Lbuf_clone`（`bufClone`）は、`malloc` で「要素数 × 要素の大きさ + 1」バイトを確保して中身を写し、末尾に NUL を置き、書き込み先に先頭アドレス・長さ・容量を入れる。要素数 0 なら確保せず、`.Lempty_buf` を指す容量 0 の値にする。確保できなければ `.Lalloc_error` へ。使うファイルにだけ出力する
 - **文字列リテラル・バイト文字列リテラル**：`codegen` がファイル内の `PushStr` のバイト列を出現順に集め（同じ内容は1つにまとめる）、`.LstrLit0`・`.LstrLit1`… のラベルを振って `.rodata` に `.byte …, 0`（末尾に NUL）で置く（`strLitSection`。`.s` は常に ASCII になる）。`genBody` はバイト列からラベルを引く関数を受け取り、`PushStr` を `leaq .LstrLitN(%rip), %rax` にする
 - **main の &str**：`printf("%.*s\n", 長さ, 先頭ポインタ)` で表示する（`.LfmtStr`）
