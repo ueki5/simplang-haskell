@@ -41,7 +41,9 @@ ormolu --mode inplace $(git ls-files '*.hs')                   # 整形（devShe
 ## ドキュメントの規約
 
 - `docs/language.md` / `docs/architecture.md` / `docs/cli.md` は**常に main の最新の状態と一致させる**。現在の仕様を知りたいときはこれらを正とする
-- `docs/stepNNN.md` は、その step で決めたこととその理由の記録。**マージ後は書き換えない**。後の step で撤回したときだけ、撤回された step 文書の冒頭と `docs/README.md` の一覧に「stepMMM で撤回」と注記する
+- `docs/stepNNN.md` は、その step で決めたこととその理由の記録
+  - マージ後にその step の誤りなどを直すときは、`stepNNN` ブランチを main の最新に合わせてから直し、実装と食い違う `docs/stepNNN.md` も一緒に直す。**直した内容は必ず PR で main へ再マージし、`stepNNN` ブランチだけが変わった状態を残さない**
+  - 後の step で仕様を変えたときは、前の step 文書の本文は直さない。撤回したときは、撤回された step 文書の冒頭と `docs/README.md` の一覧に「stepMMM で撤回」と注記する
 - CLAUDE.md には作業の進め方と規約だけを書き、仕様・実装の説明は docs に書く
 - ドキュメントは日本語で書く
 
