@@ -1,4 +1,4 @@
-module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, structScope, structKey, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, bufCloneSym, bufAppendSym, strPushSym, bufDropSym, slotCount, widthBytes, frameSize, run) where
+module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, TypeNames, structScope, structKey, enumType, typeKind, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, bufCloneSym, bufAppendSym, strPushSym, bufDropSym, slotCount, widthBytes, frameSize, run) where
 
 import Control.Monad (foldM, unless, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
@@ -6,12 +6,12 @@ import Control.Monad.Trans.State (StateT, evalStateT, gets, modify)
 import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int32)
-import Data.List (elemIndex, isInfixOf, isPrefixOf, sortOn, tails)
+import Data.List (elemIndex, intercalate, isInfixOf, isPrefixOf, sortOn, tails)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
 import Data.Word (Word32, Word64)
-import Parser (Body, Expr (..), ExternFn (..), FnDecl (..), ForIter (..), GlobalDecl (..), GlobalKind (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), intRepr)
+import Parser (Body, EnumDecl (..), Expr (..), ExternFn (..), FnDecl (..), ForIter (..), GlobalDecl (..), GlobalKind (..), Pattern (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), intRepr)
 
 -- -- Debug Printサンプル（pTraceShow: 純粋関数内, pTraceShowM: モナド内）
 -- import Debug.Pretty.Simple (pTraceShow, pTraceShowM)
@@ -205,6 +205,8 @@ storageWidth TUsize = W64
 storageWidth TBool = W32
 storageWidth TChar = W32
 storageWidth TUnit = W32
+-- enum の値は列挙子のタグ（docs/step083.md 1.1）
+storageWidth (TEnum _ _) = W32
 storageWidth (TPtr _) = W64
 storageWidth (TArray elemTy _) = storageWidth elemTy
 -- スライスは2スロットとも64bit（先頭ポインタと長さ）
@@ -233,32 +235,52 @@ type Structs = Map String StructDef
 -- 配置を決める前の構造体の表（structKey の名前 -> 型を解決済みのフィールド）
 type StructFields = Map String [(Visibility, String, Type)]
 
--- ソースに書かれた構造体名 -> 解決済みの型で使う名前（structKey）
-type StructNames = Map String String
+-- ソースに書かれた構造体・enum の名前 -> 解決済みの型（名前は structKey のもの。TStruct か TEnum）
+type TypeNames = Map String Type
 
--- あるソースから見える構造体（自ソースの構造体と、直接 import した pub の構造体）
+-- あるソースから見える構造体・enum（自ソースのものと、直接 import した pub のもの）
 data StructScope = StructScope
-  { scNames :: StructNames,
-    -- 自ソースの非公開の構造体（公開する定義の型には書けない）
+  { scNames :: TypeNames,
+    -- 自ソースの非公開の構造体・enum（公開する定義の型には書けない）
     scPrivate :: [String]
   }
 
--- 型推論・コンパイルで参照する宣言の表（fn のシグネチャ・構造体・構造体名の対応表）
-data Decls = Decls {dclSigs :: FnSigs, dclStructs :: Structs, dclStructNames :: StructNames}
+-- 型推論・コンパイルで参照する宣言の表（fn のシグネチャ・構造体・型の名前の対応表）
+data Decls = Decls {dclSigs :: FnSigs, dclStructs :: Structs, dclTypeNames :: TypeNames}
 
 -- 解決済みの型で使う構造体の名前。コンパイル中のソースの構造体は名前のまま（Nothing）、ほかのソースの構造体は
 -- モジュール名を付けて `geom::Point` とし、別々のソースの同名の構造体を区別する（docs/step056.md 1.1）
 structKey :: Maybe String -> String -> String
 structKey owner name = maybe name (++ "::" ++ name) owner
 
--- owner のソースから見える構造体の表を作る。imported は直接 import した pub の構造体の (名前, structKey の名前)
-structScope :: Maybe String -> [StructDecl] -> StructNames -> Either String StructScope
-structScope owner decls imported = do
-  let own = Map.fromList [(name, structKey owner name) | StructDecl _ name _ <- decls]
-  case Map.keys (Map.intersection own imported) of
-    (name : _) -> Left ("struct already declared in imported file: " ++ name)
+-- owner のソースから見える構造体・enum の表を作る。imported は直接 import したソースの pub のもの。
+-- 構造体と enum は同じ名前空間にある
+structScope :: Maybe String -> [StructDecl] -> [EnumDecl] -> TypeNames -> Either String StructScope
+structScope owner structDecls enumDecls imported = do
+  enums <- foldM addEnum Map.empty enumDecls
+  let own = Map.union enums (Map.fromList [(name, TStruct (structKey owner name)) | StructDecl _ name _ <- structDecls])
+  case Map.toList (Map.intersection own imported) of
+    ((name, ty) : _) -> Left (typeKind ty ++ " already declared in imported file: " ++ name)
     [] -> Right ()
-  Right (StructScope (Map.union own imported) [name | StructDecl Private name _ <- decls])
+  Right (StructScope (Map.union own imported) ([name | StructDecl Private name _ <- structDecls] ++ [name | EnumDecl Private name _ <- enumDecls]))
+  where
+    addEnum acc decl@(EnumDecl _ name variants) = do
+      when (Map.member name acc) $ Left ("enum already declared: " ++ name)
+      when (name `elem` [s | StructDecl _ s _ <- structDecls]) $ Left ("name already declared: " ++ name)
+      _ <- foldM (addVariant name) [] variants
+      Right (Map.insert name (enumType owner decl) acc)
+    addVariant name seen variant
+      | variant `elem` seen = Left ("variant already declared: " ++ variant ++ " (" ++ name ++ ")")
+      | otherwise = Right (variant : seen)
+
+-- enum の定義の、解決済みの型
+enumType :: Maybe String -> EnumDecl -> Type
+enumType owner (EnumDecl _ name variants) = TEnum (structKey owner name) variants
+
+-- エラーメッセージ用の、名前を持つ型の種類
+typeKind :: Type -> String
+typeKind (TEnum _ _) = "enum"
+typeKind _ = "struct"
 
 -- 変数がスタック上に占有するバイト数（配列は 要素数 × 要素の占有バイト数。構造体はパディングを含む）。
 -- 配列の要素の間隔にも使う
@@ -333,17 +355,17 @@ structNamesIn ty = case ty of
   TArray t _ -> structNamesIn t
   _ -> []
 
--- 型に現れる構造体名を置き換える
-renameStructs :: (String -> String) -> TypeOf n -> TypeOf n
-renameStructs f ty = case ty of
-  TStruct name -> TStruct (f name)
-  TPtr t -> TPtr (renameStructs f t)
-  TSlice t -> TSlice (renameStructs f t)
-  TArray t n -> TArray (renameStructs f t) n
+-- 型に現れる構造体・enum の名前（パース時はどちらも TStruct）を、解決済みの型に置き換える
+renameTypes :: TypeNames -> Type -> Type
+renameTypes names ty = case ty of
+  TStruct name -> Map.findWithDefault ty name names
+  TPtr t -> TPtr (renameTypes names t)
+  TSlice t -> TSlice (renameTypes names t)
+  TArray t n -> TArray (renameTypes names t) n
   _ -> ty
 
--- ソース上の型に現れる構造体名がすべて見えているか検査する
-checkKnownTypes :: StructNames -> TypeOf n -> Either String ()
+-- ソース上の型に現れる構造体・enum の名前がすべて見えているか検査する
+checkKnownTypes :: TypeNames -> TypeOf n -> Either String ()
 checkKnownTypes known ty = case filter (`Map.notMember` known) (structNamesIn ty) of
   (name : _) -> Left ("unsupported type: " ++ name)
   [] -> Right ()
@@ -388,6 +410,7 @@ isSlotsPtr _ = False
 -- エラーメッセージ表示用の型名
 typeName :: Type -> String
 typeName (TStruct name) = name
+typeName (TEnum name _) = name
 typeName (TyInt Unsigned W8) = "u8"
 typeName (TyInt Signed W8) = "i8"
 typeName (TyInt Signed W32) = "i32"
@@ -494,10 +517,10 @@ data CompiledModule = CompiledModule
 
 -- ほかのソースから取り込む定義
 data Imports = Imports
-  { -- 直接 import したソースの pub の fn・const/static・構造体（構造体は structKey の名前との対応）
+  { -- 直接 import したソースの pub の fn・const/static・構造体・enum（構造体・enum は解決済みの型との対応）
     impSigs :: FnSigs,
     impGlobals :: Globals,
-    impStructNames :: StructNames,
+    impTypeNames :: TypeNames,
     -- import を再帰的にたどった先のすべての構造体。直接 import していないソースの構造体も、
     -- pub の fn の戻り値や構造体のフィールドとして現れる（docs/step056.md 1.4）
     impStructFields :: StructFields
@@ -519,7 +542,7 @@ compile :: String -> Imports -> Program -> Either String CompiledModule
 compile modName imports prog = do
   let fnDecls = progFns prog
   -- シグネチャの配列の長さに同じソースの const を使うため、グローバルを先に作る
-  scope <- structScope Nothing (progStructs prog) (impStructNames imports)
+  scope <- structScope Nothing (progStructs prog) (progEnums prog) (impTypeNames imports)
   ownFields <- resolveStructFields Nothing scope (progGlobals prog) (progStructs prog)
   structs <- layoutStructs Nothing (Map.union ownFields (impStructFields imports))
   (ownGlobals, statics) <- buildGlobals modName scope structs (progGlobals prog)
@@ -856,7 +879,7 @@ compileStmtsFrom ctx0 stmts = foldM stmt (ctxEnv ctx0, ctxCursor ctx0, []) stmts
       when (declaredLocally name env) $ failC ("variable already declared: " ++ name)
       lift (checkNotGlobal name env)
       -- 配列の長さは、文を置いた位置の Env（import した const を含む）で評価する
-      ty <- lift (resolveSizedType (dclStructs decls) (dclStructNames decls) env tyExpr)
+      ty <- lift (resolveSizedType (dclStructs decls) (dclTypeNames decls) env tyExpr)
       lift (checkNoTempRef decls env expr)
       -- 新しく登録する変数のスタック上のアドレスを、型の占有バイト数分だけ詰めて計算
       let off = cursor - stackBytes structs ty
@@ -1004,6 +1027,7 @@ compileUnitExpr :: Ctx -> Expr -> CompileM [Instr]
 compileUnitExpr _ UnitLit = pure []
 compileUnitExpr ctx (Block body) = compileUnitBlock ctx body
 compileUnitExpr ctx (If branches maybeElse) = compileIf ctx (compileUnitBlock ctx) branches maybeElse
+compileUnitExpr ctx (Match scrutinee arms) = lift (lowerMatch (ctxDecls ctx) (ctxEnv ctx) scrutinee arms) >>= compileUnitExpr ctx
 compileUnitExpr ctx (While cond body) = compileWhile ctx cond body
 compileUnitExpr ctx (For name iter body) = compileFor ctx name iter body
 compileUnitExpr ctx e = (++ [IPop]) <$> compileExprTyped ctx TUnit e
@@ -1428,6 +1452,7 @@ refTarget decls env expr = case expr of
   -- if は各分岐の本体をブロックと同じくたどる
   If branches maybeElse ->
     listToMaybe (mapMaybe (refTarget decls env . Block) (map snd branches ++ maybeToList maybeElse))
+  Match scrutinee arms -> either (const Nothing) (refTarget decls env) (lowerMatch decls env scrutinee arms)
   _ -> Nothing
   where
     firstJust a b = maybe b Just a
@@ -1462,7 +1487,7 @@ blockEnv :: Decls -> Env -> [Stmt] -> Either String Env
 blockEnv decls env0 = foldM declare (Map.empty : env0)
   where
     declare env (SLet name tyExpr _) = do
-      ty <- resolveSizedType (dclStructs decls) (dclStructNames decls) env tyExpr
+      ty <- resolveSizedType (dclStructs decls) (dclTypeNames decls) env tyExpr
       Right (insertVar name (LLocal 0, ty) env)
     declare env (SLetInferred name e) = do
       ty <- inferType decls env e
@@ -1546,6 +1571,7 @@ inferTyOf decls env expr = go expr
     go UnitLit = Right (ITKnown TUnit)
     go (Var name) =
       maybe (Left ("undeclared variable: " ++ name)) (Right . ITKnown . snd) (lookupVar name env)
+    go (PathVar enumName variant) = ITKnown . snd <$> lookupVariant env enumName variant
     go (Neg e) = go e
     go (Not e) = do
       t <- go e
@@ -1656,6 +1682,7 @@ inferTyOf decls env expr = go expr
     go (If branches maybeElse) = do
       tys <- mapM bodyType (map snd branches ++ [maybe ([], UnitLit) id maybeElse])
       foldM unifyInferTy ITNever tys
+    go (Match scrutinee arms) = lowerMatch decls env scrutinee arms >>= go
     -- while の値は常に ()
     go (While _ _) = Right (ITKnown TUnit)
     go (For {}) = Right (ITKnown TUnit)
@@ -1718,7 +1745,10 @@ sliceNeedsRef decls env base = do
 
 -- 構造体リテラルに書かれた名前を、解決済みの型で使う名前にする
 structLitKey :: Decls -> String -> Either String String
-structLitKey decls name = maybe (Left ("undeclared struct: " ++ name)) Right (Map.lookup name (dclStructNames decls))
+structLitKey decls name = case Map.lookup name (dclTypeNames decls) of
+  Just (TStruct key) -> Right key
+  Just ty -> Left ("expected struct, found " ++ typeKind ty ++ ": " ++ name)
+  Nothing -> Left ("undeclared struct: " ++ name)
 
 -- 構造体の定義を引く（name は解決済みの型の名前）
 lookupStruct :: Decls -> String -> Either String StructDef
@@ -1967,7 +1997,7 @@ validateFnShapes fnDecls = do
 -- （ポインタの先にも）書けない。使う側がその型の値を作れないため（docs/step056.md 1.3）。ty はソース上の型
 checkPublicType :: StructScope -> String -> TypeExpr -> Either String ()
 checkPublicType scope definedName ty = case filter (`elem` scPrivate scope) (structNamesIn ty) of
-  (name : _) -> Left ("private struct in public interface: " ++ name ++ " (" ++ definedName ++ ")")
+  (name : _) -> Left ("private " ++ maybe "struct" typeKind (Map.lookup name (scNames scope)) ++ " in public interface: " ++ name ++ " (" ++ definedName ++ ")")
   [] -> Right ()
 
 -- extern "C" の宣言を検査してシグネチャを作る。名前は fn 定義とも他の宣言とも重複できず、main は宣言できない。
@@ -2020,6 +2050,7 @@ buildFnSigs modName scope structs globals fnDecls externs = do
   -- main の戻り値は表示して終了するが、スライス・配列・構造体の表示形式は無い
   case lookup "main" sigs of
     Just (_, retTy@(TSlice _)) -> Left ("invalid return type for main: " ++ typeName retTy)
+    Just (_, retTy@(TEnum _ _)) -> Left ("invalid return type for main: " ++ typeName retTy)
     -- String は &str と同じ書式で表示する（docs/step078.md 1.6）
     Just (_, retTy) | isAggregate retTy, retTy /= TOwnedStr -> Left ("invalid return type for main: " ++ typeName retTy)
     _ -> Right ()
@@ -2063,24 +2094,28 @@ buildGlobals modName scope structs decls = do
         Left ("static too large: " ++ name ++ " is " ++ show size ++ " bytes (maximum is " ++ show maxStaticSize ++ ")")
       Right ty
 
--- 整数・bool・char・()
+-- 整数・bool・char・()・enum
 isScalar :: Type -> Bool
+isScalar (TEnum _ _) = True
 isScalar ty = isIntType ty || ty `elem` [TBool, TChar, TUnit]
 
 -- 1ソース分の const を評価する（const/static の名前の重複と、型に現れる構造体名も検査する）。
--- const はメモリを持たず値を Push 1つで埋め込むためスカラーのみ
+-- const はメモリを持たず値を Push 1つで埋め込むためスカラーのみ。
+-- 見えている enum の列挙子も、`Color::Red` という名前の、値がタグの const として加える（variantKey）。
+-- 識別子に ':' は使えないので、ほかの名前とは重ならない
 evalConsts :: StructScope -> [GlobalDecl] -> Either String (Map String (Int, Type))
 evalConsts scope decls = do
   mapM_ (\(GlobalDecl _ _ _ ty _) -> checkKnownTypes (scNames scope) ty) decls
   _ <- foldM addName Map.empty decls
   constDecls <- Map.fromList <$> mapM constDecl [(name, ty, e) | GlobalDecl _ GConst name ty e <- decls]
-  foldM (evalConst constDecls [name | GlobalDecl _ GStatic name _ _ <- decls] []) Map.empty (Map.keys constDecls)
+  foldM (evalConst constDecls [name | GlobalDecl _ GStatic name _ _ <- decls] []) variants (Map.keys constDecls)
   where
+    variants = Map.fromList [(variantKey enumName v, (tag, ty)) | (enumName, ty@(TEnum _ vs)) <- Map.toList (scNames scope), (tag, v) <- zip [0 ..] vs]
     addName seen (GlobalDecl _ _ name _ _)
       | Map.member name seen = Left ("name already declared: " ++ name)
       | otherwise = Right (Map.insert name () seen)
     -- const の型はスカラーだけなので、配列の長さを含まない（解決に const の値を必要としない）
-    constDecl (name, tyExpr, e) = case traverse (const Nothing) tyExpr of
+    constDecl (name, tyExpr, e) = case renameTypes (scNames scope) <$> traverse (const Nothing) tyExpr of
       Just ty | isScalar ty -> Right (name, (ty, e))
       _ -> Left ("invalid type for constant: " ++ name)
 
@@ -2219,6 +2254,26 @@ evalStaticPlace decls consts staticTypes name expr = case expr of
     notConst :: Either String a
     notConst = Left ("initializer of " ++ name ++ " is not a constant expression")
 
+-- 列挙子を Env・評価済みの const の表で引く名前
+variantKey :: String -> String -> String
+variantKey enumName variant = enumName ++ "::" ++ variant
+
+-- 列挙子の (タグ, enum の型)
+lookupVariant :: Env -> String -> String -> Either String (Int, Type)
+lookupVariant env enumName variant = case lookupVar key env of
+  Just (LConst tag, ty) -> Right (tag, ty)
+  _ -> Left (undeclaredError env key)
+  where
+    key = variantKey enumName variant
+
+-- 名前（変数名か variantKey）が見つからないときのエラーメッセージ
+undeclaredError :: Env -> String -> String
+undeclaredError env name = case break (== ':') name of
+  (enumName, ':' : ':' : variant)
+    | any (any ((enumName ++ "::") `isPrefixOf`) . Map.keys) env -> "no variant named " ++ variant ++ " for enum " ++ enumName
+    | otherwise -> "undeclared enum: " ++ enumName
+  _ -> "undeclared variable: " ++ name
+
 -- 定数式として書ける式（リテラル・変数参照・単項/二項演算・キャスト）だけで構成されているかを検査する。
 -- static は実行時に値が変わるため参照できない
 checkConstExpr :: [String] -> String -> Expr -> Either String ()
@@ -2236,6 +2291,7 @@ isConstExprShape = go
     go (CharLit _) = True
     go UnitLit = True
     go (Var _) = True
+    go (PathVar _ _) = True
     go (Neg e) = go e
     go (Not e) = go e
     go (Cast e _) = go e
@@ -2262,6 +2318,7 @@ isConstExprShape = go
 -- 定数式が参照する変数名（checkConstExpr を通った式のみを対象とする）
 exprVars :: Expr -> [String]
 exprVars (Var v) = [v]
+exprVars (PathVar enumName variant) = [variantKey enumName variant]
 exprVars (Neg e) = exprVars e
 exprVars (Not e) = exprVars e
 exprVars (Cast e _) = exprVars e
@@ -2317,7 +2374,7 @@ evalArrayLen env e = do
     lookupConst v = case lookupVar v env of
       Just (LConst c, ty) -> Right (v, (c, ty))
       Just _ -> notConst
-      Nothing -> Left ("undeclared variable: " ++ v)
+      Nothing -> Left (undeclaredError env v)
     notConst = Left "array length must be a constant expression"
 
 -- ソース上の型の配列の長さを評価し、解決済みの型にする（Env の意味は evalArrayLen と同じ）
@@ -2325,13 +2382,13 @@ resolveType :: Env -> TypeExpr -> Either String Type
 resolveType env = traverse (evalArrayLen env)
 
 -- 型に現れる構造体名も解決する resolveType（names に無ければエラー）
-resolveKnownType :: StructNames -> Env -> TypeExpr -> Either String Type
+resolveKnownType :: TypeNames -> Env -> TypeExpr -> Either String Type
 resolveKnownType names env tyExpr = do
   checkKnownTypes names tyExpr
-  renameStructs (\name -> Map.findWithDefault name name names) <$> resolveType env tyExpr
+  renameTypes names <$> resolveType env tyExpr
 
 -- 型の大きさも検査する resolveKnownType
-resolveSizedType :: Structs -> StructNames -> Env -> TypeExpr -> Either String Type
+resolveSizedType :: Structs -> TypeNames -> Env -> TypeExpr -> Either String Type
 resolveSizedType structs names env tyExpr = do
   ty <- resolveKnownType names env tyExpr
   checkTypeSize structs ty
@@ -2402,6 +2459,11 @@ compileExprTyped ctx expected (Var name) =
             | otherwise -> LoadGlobalAddr sym : loadInd ty
           -- const は評価済み（型の正規形へ揃え済み）の値をそのまま積む
           LConst v -> [Push v]
+-- Color::Red（値はタグ）
+compileExprTyped ctx expected (PathVar enumName variant) = do
+  (tag, ty) <- lift (lookupVariant (ctxEnv ctx) enumName variant)
+  when (ty /= expected) $ failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
+  pure [Push tag]
 -- [let ]xxx = expr + expr; / - / *（加減乗は符号の有無で下位ビットが変わらないため命令を共用し、u32のみ正規化し直す）
 compileExprTyped ctx expected (Add l r) = do
   -- 文字列の連結は String の書き込み（compileAggregateInto）でのみ使える
@@ -2494,8 +2556,10 @@ compileExprTyped ctx expected (Cast e dstTy)
               ++ typeName dstTy
               ++ (if dstTy == TChar && isIntType srcTy then " (only u8 can be cast to char)" else "")
   where
-    -- 整数へ変換するときの char の表現は u32 と同じ
-    castRepr ty = if ty == TChar then Just (Unsigned, W32) else intRepr ty
+    -- 整数へ変換するときの char・enum（のタグ）の表現は u32 と同じ
+    castRepr TChar = Just (Unsigned, W32)
+    castRepr (TEnum _ _) = Just (Unsigned, W32)
+    castRepr ty = intRepr ty
 -- [let ]xxx = f(expr, ...);（引数は宣言順にシグネチャの型で厳密検査し、暗黙変換は行わない）
 -- main は戻り値を表示して終了する特別な関数のため、呼び出し元へは戻れない（呼び出し不可）
 compileExprTyped _ _ (Call "main" _) = failC "cannot call main"
@@ -2642,6 +2706,8 @@ compileExprTyped ctx expected (Block body) = compileBlock ctx expected body
 -- 期待型が () なら、値を積まない if の後に () を1つ積む（各分岐で () を積むより短く、文だった頃の生成コードと同じになる）
 compileExprTyped ctx TUnit e@(If _ _) = (++ [Push 0]) <$> compileUnitExpr ctx e
 compileExprTyped ctx expected (If branches maybeElse) = compileIf ctx (compileBlock ctx expected) branches maybeElse
+-- [let ]xxx = match e { ... };
+compileExprTyped ctx expected (Match scrutinee arms) = lift (lowerMatch (ctxDecls ctx) (ctxEnv ctx) scrutinee arms) >>= compileExprTyped ctx expected
 -- [let ]xxx = while c { ... };（値は常に ()。ループを抜けた後に () を積む）
 compileExprTyped ctx expected (While cond body)
   | expected /= TUnit = failC ("type mismatch: expected " ++ typeName expected ++ ", found ()")
@@ -2746,6 +2812,7 @@ compileCompare ctx expected l r allowBool cmp
       case opTy of
         TBool | not allowBool -> failC "type mismatch: expected i32 or i64, found bool"
         TUnit | not allowBool -> failC "type mismatch: expected i32 or i64, found ()"
+        TEnum _ _ | not allowBool -> failC "enums can only be compared with == and !="
         -- 要素の &str・スライス・String は、バイトで比べると中身でなくアドレスの比較になるので比べられない（docs/step077.md 1.3）
         _
           | Just elemTy <- comparedElemType opTy,
@@ -2925,6 +2992,7 @@ compileAggregateMoving movable ctx ty dest e = case e of
     tailInstrs <- withTemps (compileAggregateMoving (movable ++ concatMap (ownedVars ctx) (take 1 env')) ctx {ctxEnv = env', ctxCursor = cursor'} ty dest tailExpr)
     (\drops -> instrs ++ tailInstrs ++ drops) <$> dropScope ctx env'
   If branches maybeElse -> compileIf ctx (compileAggregateMoving movable ctx ty dest . Block) branches maybeElse
+  Match scrutinee arms -> lift (lowerMatch (ctxDecls ctx) (ctxEnv ctx) scrutinee arms) >>= compileAggregateMoving movable ctx ty dest
   Call name args -> compileAggregateCall ctx ty dest name args
   StructLit name inits -> viaTempIfExits ctx ty dest (map snd inits) (\dest' -> compileStructLit ctx ty dest' name inits)
   PathCall tyName name args -> do
@@ -3120,6 +3188,7 @@ isAggregateLiteral e = isArrayLiteral e
 isBlockOrIf :: Expr -> Bool
 isBlockOrIf (Block _) = True
 isBlockOrIf (If _ _) = True
+isBlockOrIf (Match _ _) = True
 isBlockOrIf _ = False
 
 -- 関数呼び出しか（String を作るものを含む）
@@ -3151,16 +3220,50 @@ mayHaveEffects e = case e of
   Call _ _ -> True
   Block _ -> True
   If _ _ -> True
+  Match _ _ -> True
   While _ _ -> True
   For {} -> True
   MethodCall _ name _ | isAppendMethod name -> True
   _ -> any mayHaveEffects (subExprs e)
+
+-- match を、対象を写した隠し変数と if へ置き換える（docs/step083.md 1.5）。if を扱う処理（期待型の伝播・解放・抜け道の検査など）が
+-- そのまま働く。腕の網羅性と到達しないパターンもここで検査し、残りの無い最後の腕は比べずに else とする。
+--   match e { A => x, B | C => y, D => z }  →  { let $m = e; if $m == A { x } else if $m == B || $m == C { y } else { z } }
+lowerMatch :: Decls -> Env -> Expr -> [([Pattern], Body)] -> Either String Expr
+lowerMatch decls env scrutinee arms = do
+  scrutTy <- inferType decls env scrutinee
+  (enumTy, variants, value) <- case scrutTy of
+    TEnum _ vs -> Right (scrutTy, vs, scrutinee)
+    -- enum へのポインタは、s.x と同じく1段だけ自動で参照外しする
+    TPtr ty@(TEnum _ vs) -> Right (ty, vs, Deref scrutinee)
+    _ -> Left ("cannot match on a value of type " ++ typeName scrutTy ++ " (only enums are supported)")
+  remaining <- foldM (foldM (cover enumTy)) variants (map fst arms)
+  unless (null remaining) $
+    Left ("non-exhaustive patterns: " ++ intercalate ", " [variantKey (typeName enumTy) v | v <- remaining] ++ " not covered")
+  Right (Block ([SLetInferred matchVar value], chain arms))
+  where
+    -- まだ一致していない列挙子から、パターンが一致するものを除く
+    cover _ [] PWild = Left "unreachable pattern: _"
+    cover _ _ PWild = Right []
+    cover enumTy remaining (PVariant enumName variant) = do
+      (_, ty) <- lookupVariant env enumName variant
+      when (ty /= enumTy) $ Left ("type mismatch: expected " ++ typeName enumTy ++ ", found " ++ typeName ty)
+      when (variant `notElem` remaining) $ Left ("unreachable pattern: " ++ variantKey enumName variant)
+      Right (filter (/= variant) remaining)
+    chain branches = case (init branches, last branches) of
+      ([], (_, body)) -> Block body
+      (tested, (_, body)) -> If [(foldr1 Or (map test pats), b) | (pats, b) <- tested] (Just body)
+    test (PVariant enumName variant) = Eq (Var matchVar) (PathVar enumName variant)
+    test PWild = BoolLit True
+    -- 識別子に '$' は使えないので、ソース上の名前とは重ならない（入れ子の match では、内側のものが外側のものを隠す）
+    matchVar = "$match"
 
 -- 式の途中で return・break・continue により抜けうるか。内側のループの break なども含めて、形だけで大きめに判定する
 mayExit :: Expr -> Bool
 mayExit e = case e of
   Block body -> bodyExits body
   If branches maybeElse -> any (\(cond, body) -> mayExit cond || bodyExits body) branches || maybe False bodyExits maybeElse
+  Match scrutinee arms -> mayExit scrutinee || any (bodyExits . snd) arms
   While cond body -> mayExit cond || bodyExits body
   For _ (ForRange start _ end) body -> mayExit start || mayExit end || bodyExits body
   For _ (ForEach iter) body -> mayExit iter || bodyExits body
@@ -3184,6 +3287,8 @@ mustExit :: Expr -> Bool
 mustExit e = case e of
   Block body -> bodyExits body
   If branches maybeElse -> any (mustExit . fst) (take 1 branches) || all bodyExits (maybe ([], UnitLit) id maybeElse : map snd branches)
+  -- 腕は網羅されているので、どれか1つが必ず実行される（網羅性は lowerMatch が検査する）
+  Match scrutinee arms -> mustExit scrutinee || (not (null arms) && all (bodyExits . snd) arms)
   While cond _ -> mustExit cond
   For _ (ForRange start _ end) _ -> mustExit start || mustExit end
   For _ (ForEach iter) _ -> mustExit iter
@@ -3247,6 +3352,7 @@ subExprs e = case e of
   PathCall _ _ args -> args
   Block _ -> []
   If _ _ -> []
+  Match _ _ -> []
   While _ _ -> []
   For {} -> []
   Lit _ -> []
@@ -3257,6 +3363,7 @@ subExprs e = case e of
   ByteStrLit _ -> []
   UnitLit -> []
   Var _ -> []
+  PathVar _ _ -> []
 
 -- 配列のコピー（let の初期化・配列全体への代入）。コピー元の型を検査し、右辺（コピー元）、
 -- 左辺（コピー先）のアドレスの順に積んで、全体をまとめて写す（docs/step046.md・step075.md 1.1）。

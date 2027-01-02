@@ -34,7 +34,7 @@
 
 ```haskell
 -- AST（src/Parser.hs）
-data Program    = Program { progImports :: [FilePath], progGlobals :: [GlobalDecl], progFns :: [FnDecl], progExterns :: [ExternFn], progStructs :: [StructDecl] }
+data Program    = Program { progImports :: [FilePath], progGlobals :: [GlobalDecl], progFns :: [FnDecl], progExterns :: [ExternFn], progStructs :: [StructDecl], progEnums :: [EnumDecl] }
 data FnDecl     = FnDecl Visibility String [(String, TypeExpr)] TypeExpr Body   -- 公開範囲, 名前, 仮引数, 戻り値型, 本体
 data ExternFn   = ExternFn Visibility String [(String, TypeExpr)] TypeExpr      -- extern "C" の宣言：公開範囲, 名前, 仮引数, 戻り値型（本体なし）
 type Body       = ([Stmt], Expr)                                        -- 文の列 + 末尾式（fn 本体・ブロック・if/while/for の本体）
@@ -46,6 +46,8 @@ type Body       = ([Stmt], Expr)                                        -- 文�
 -- 型注釈は TypeExpr（SLet String TypeExpr Expr など）。繰り返し配列リテラルは ArrayRepeat Expr Expr（長さが定数式）
 -- キャストの型（Cast Expr Type）は整数型だけなので、解決済みの Type で持つ
 data StructDecl = StructDecl Visibility String [(Visibility, String, TypeExpr)]  -- 構造体の定義：公開範囲, 名前, フィールド（公開範囲, 名前, 型）
+data EnumDecl   = EnumDecl Visibility String [String]                   -- enum の定義：公開範囲, 名前, 列挙子（宣言順。位置がタグ）
+data Pattern    = PVariant String String | PWild                        -- match のパターン。match 式は Match Expr [([Pattern], Body)]、enum の値 Color::Red は PathVar String String
 -- String::from(e) は PathCall String String [Expr]（型名, 関数名, 実引数）
 -- 構造体リテラルは StructLit String [(String, Expr)]、フィールドの参照は Field Expr String
 data GlobalDecl = GlobalDecl Visibility GlobalKind String TypeExpr Expr -- 公開範囲, const/static, 名前, 型, 初期値
@@ -63,6 +65,7 @@ data TypeOf n = TyInt Signedness Width      -- i32 / i64 / u8 / u32 / u64
           | TStr                            -- &str（UTF-8 のバイト列への参照。&[u8] と同じ表現の別の型。str 単独の型は持たない）
           | TOwnedStr                       -- String（ヒープ上の文字列。メモリ上で扱う型）
           | TStruct String                  -- 構造体（名前だけを持ち、配置は Structs で引く。未知の型名もパース時はこれになる）
+          | TEnum String [String]           -- enum（名前と、宣言順の列挙子。パース時は TStruct で、型の解決のときにこれになる）
 type Type     = TypeOf Int                  -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラル）
 type TypeExpr = TypeOf Expr                 -- ソース上の型（長さが定数式。AST の型注釈）
 
@@ -72,10 +75,10 @@ type Env     = [Map String (Loc, Type)]     -- 変数名 → (場所, 型)。ス
 data StructDef = StructDef { sdFields :: [(String, Int, Type)], sdSize :: Int, sdAlign :: Int, sdPrivate :: [String] }  -- 構造体の配置：フィールドの (名前, オフセット, 型), 大きさ, アラインメント, 使えない（ほかのソースの非公開の）フィールド
 type Structs = Map String StructDef         -- 構造体の名前（structKey）→ 配置
 type StructFields = Map String [(Visibility, String, Type)]  -- 配置を決める前の、型を解決済みのフィールド
-type StructNames  = Map String String       -- ソースに書かれた構造体名 → structKey の名前
-data StructScope  = StructScope { scNames :: StructNames, scPrivate :: [String] }  -- あるソースから見える構造体と、その中の自分の非公開の構造体
-data Decls   = Decls { dclSigs :: FnSigs, dclStructs :: Structs, dclStructNames :: StructNames }  -- 型推論・コンパイルで参照する宣言の表
-data Imports = Imports { impSigs :: FnSigs, impGlobals :: Globals, impStructNames :: StructNames, impStructFields :: StructFields }  -- ほかのソースから取り込む定義
+type TypeNames    = Map String Type         -- ソースに書かれた構造体・enum の名前 → 解決済みの型（TStruct か TEnum。名前は structKey）
+data StructScope  = StructScope { scNames :: TypeNames, scPrivate :: [String] }  -- あるソースから見える構造体・enum と、その中の自分の非公開のもの
+data Decls   = Decls { dclSigs :: FnSigs, dclStructs :: Structs, dclTypeNames :: TypeNames }  -- 型推論・コンパイルで参照する宣言の表
+data Imports = Imports { impSigs :: FnSigs, impGlobals :: Globals, impTypeNames :: TypeNames, impStructFields :: StructFields }  -- ほかのソースから取り込む定義
 data Ctx     = Ctx { ctxDecls :: Decls, ctxEnv :: Env, ctxCursor :: Int, ctxLoop :: LoopCtx, ctxReturn :: ReturnCtx, ctxIterating :: [PlacePath] }  -- 文・式のコンパイルの文脈（ctxIterating は、外側の for がたどっている `String` の場所。LoopCtx は continue・break のラベルと、本体の外側のスコープの数・一時値の数。ReturnCtx は fn 名・戻り値の型・末尾ラベル・メモリ上で扱う戻り値の書き込み先）
 data FnSig   = FnSig { fsParams :: [Type], fsRet :: Type, fsSymbol :: String, fsExtern :: Bool }  -- 仮引数の型, 戻り値型, 呼び出すシンボル名, extern "C" の宣言か
 type FnSigs  = Map String FnSig             -- fn 名 → シグネチャ
@@ -107,7 +110,7 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - 文字リテラル `'a'`（`charLiteral`）は `TCharLit Char`、式では `CharLit Char` にする。コードポイント（かエスケープ）を1つ読んで次が閉じる `'` かを見るだけで、Unicode の表は使わない。エスケープの解釈 `charEscape` は `stringLiteral` と共用する
 - 文字列リテラル（`stringLiteral`）はエスケープを処理し、Unicode の文字列の `TString` にする。`escapeSequence` を共用し、`\x` は `\x7F` までに限る。`\u{…}` は `unicodeEscape` が読む。改行はそのまま入れ、行末の `\` は続く空白とともに読み飛ばす（CRLF は `decodeSource` が LF にそろえてある）。式の位置では `StrLit`、import と extern の ABI ではパスと ABI の文字列として使う
 - バイト文字列リテラル `b"..."`（`byteStringLiteral`）はバイト列の `TByteString [Int]` にする。閉じる `"`・改行・行の継続・CR の扱いは `quotedLiteral` にまとめ、`stringLiteral` と共用する（違いは文字とエスケープの読み方だけ）。`parsePrimary` が `ByteStrLit` にし、空ならエラーにする
-- トップレベル（`parseItems`）は `fn` / `const` / `static` / `extern` / `struct` を混在して読み、`progGlobals`・`progFns`・`progExterns`・`progStructs` に振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる
+- トップレベル（`parseItems`）は `fn` / `const` / `static` / `extern` / `struct` / `enum` を混在して読み、`Program` の各フィールドに振り分ける。先頭の `pub` は `Public`、無ければ `Private` として各定義に持たせる
 - `extern` ブロック（`parseExternBlock`）は ABI の文字列が `"C"` であることを検査し、`'pub'? 'fn' シグネチャ ';'` を `}` まで読む。シグネチャ（名前・仮引数・戻り値型）は fn 定義と共通の `parseFnSignature` で読む。`pub extern` はエラー
 
 ## 5. 型検査と IR 生成
@@ -162,6 +165,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - 文字（`charSteps`。`for c in s.chars()`）：`compileFor` が `ForEach (MethodCall s "chars" _)` を見分ける。「次の文字のアドレス」と「終わりのアドレス」を置き、両者が等しくなるまで `IDecodeChar` で1文字ずつ復号する。`&str` は必ず正しい UTF-8 なので、検査はしない（docs/step074.md 1.4）。for 以外の場所の `chars()` は `methodValueRecvType` がエラーにする
 - `return` と末尾式はどちらも fn 末尾ラベルへ合流する
 - `compileIf` は本体をコンパイルする関数を引数に取り、値を返す if（`compileBlock`）と値を使わない if（`compileUnitBlock`）で共用する
+- match（`lowerMatch`）：対象を写した隠し変数 `$match` と if に置き換えた式を作り、型推論・コンパイル・参照の検査は、どれもその式に対して行う。if の仕組み（期待型の伝播・書き込み先・解放）がそのまま働く。腕の網羅性と到達しないパターンもここで検査し、最後の腕は比べずに else とする。型を見ない `mayExit`・`mustExit` などは `Match` のまま扱う（docs/step083.md 1.5）
 - break/continue は `JmpDrop`、return と if/while/for の内部のジャンプは `Jmp` を出す。式の途中のブロックから抜けると操作スタックに値が残っているため、break/continue はそれを飛び先の深さまで捨てる（→ 6 アライメント）。return は値を積んだまま飛び、その下に残った値はエピローグの `leave` が捨てる
 
 ### 5.5 場所式とポインタ
@@ -259,7 +263,8 @@ main の有無は `compile` では検査しない（main の無いソースも�
 ### 5.9 const/static と定数式の評価
 
 - `buildGlobals` が型（const はスカラー、static はスカラー・ポインタ・構造体とその配列。非公開の構造体を含む型の pub static はエラー）と名前の重複を検査し、初期値を評価する
-- 定数式は `checkConstExpr` が AST で検査する（リテラル・変数参照・単項/二項演算・キャストのみ。static の参照は不可）
+- 定数式は `checkConstExpr` が AST で検査する（リテラル・変数参照・enum の値・単項/二項演算・キャストのみ。static の参照は不可）
+- enum の列挙子は、`Color::Red` という名前（`variantKey`）の、値がタグの const として、`evalConsts` が見えている enum の分だけ表に加える。fn 本体でも定数式でも、`PathVar` は `lookupVariant` がこの名前で Env を引く（`:` は識別子に使えないので、ほかの名前と重ならない）
 - const は `evalConst` が依存する const を深さ優先で先に評価する（評価中の const に戻ってきたら循環エラー）。参照できるのは同じソースの const だけ
 - 評価は、評価済みの const だけを含む Env で `compileExprTyped` にかけて命令列にし、VM（`run`、→ 8）で実行する。型検査・ラップアラウンドは通常の式と同じになる。結果は型の正規形（i32 は符号拡張、u8・u32 はゼロ拡張）に揃える
 - static の配列は要素ごとに評価する（`[e; N]` は e を1回評価し、要素1つ分の並びを N 回繰り返す `SRepeat` にする。要素を並べて書いた配列は末端の値の並びへ平らにする）。構造体はフィールドごとに評価する。リテラルの検査（`structLitPlaces`）は fn の中の `compileStructLit` と共用する
