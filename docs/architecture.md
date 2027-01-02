@@ -135,7 +135,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - キャスト `Cast e ty` の被演算子（結果型 `ty` は `expected` と厳密一致を要求）
   - 型注釈を省略した `let`（`SLetInferred`）と式文 `SExpr`（`inferType` = 未確定なら i64）
   - 配列の基底（`arrayBase`）、`*e` の場所式（`addressOf`）
-- 推論の本体は `inferTyOf` で、推論の途中の型 `InferTy`（確定した型 `ITKnown`、型の決まらない整数リテラル `ITIntLit`、要素の型の決まらない配列 `ITArray`）を返す。`[3, 4]` は `ITArray ITIntLit 2` のまま `unifyInferTy` で他と単一化し、`ITKnown [T; 2]` と単一化すれば `[T; 2]` になる。`inferMaybeType`（`ITIntLit` は `Nothing`）と `inferType` は、未確定の部分に既定の型（i64）を当てはめる `defaultInferTy` で `InferTy` から作る。`InferTy` は推論の内部だけで使い、型検査・命令列の生成は従来どおり `Type` を使う
+- 推論の本体は `inferTyOf` で、推論の途中の型 `InferTy`（確定した型 `ITKnown`、型の決まらない整数リテラル `ITIntLit`、要素の型の決まらない配列 `ITArray`、発散型 `ITNever`）を返す。`ITNever` は何と単一化しても相手の型になり、決め手が無ければ `()` になる。`[3, 4]` は `ITArray ITIntLit 2` のまま `unifyInferTy` で他と単一化し、`ITKnown [T; 2]` と単一化すれば `[T; 2]` になる。`inferMaybeType`（`ITIntLit` は `Nothing`）と `inferType` は、未確定の部分に既定の型（i64）を当てはめる `defaultInferTy` で `InferTy` から作る。`InferTy` は推論の内部だけで使い、型検査・命令列の生成は従来どおり `Type` を使う
 - `inferMaybeType` は `Decls -> Env` の純粋な関数のまま。ブロック `Block (stmts, t)` の型は、ブロック内の宣言だけをたどった Env（`blockEnv`。場所はダミーの `LLocal 0`）で `t` を推論して求める。if の型は各分岐の本体の型を同じ方法で求めて単一化する（else が無ければ `()` とも単一化する）。while・for の型は `()`。`&e` の型は、命令列を作らない `placeType` で求める
 - `if` / `while` の条件は `TBool` を期待型としてコンパイルする。for の範囲の端は、比較の両辺と同じく `operandType` で単一化した型でコンパイルする
 
@@ -146,6 +146,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - `cursor` はスタック上の次の空き位置（%rbp 相対、負の方向へ伸びる）。変数は型の実サイズ（`stackBytes`。i32=4, i64=8, 配列は要素数×要素サイズ）で詰めて配置し、オフセットは `cursor - stackBytes ty`
 - `{}`・if の各分岐・while・for の本体は空のスコープを push して再帰コンパイルし、戻ったら呼び出し前の `Env`/`cursor` で続ける。これでスコープアウトとスタック領域の巻き戻しが同時に実現され、時間的に重ならない兄弟ブロックは同じ領域を再利用する
 - ブロック式（`compileBlock`）は、文の列の後の `Env`/cursor で末尾式を期待型でコンパイルする
+- 発散型のブロック（`isNeverBody`：末尾式が `UnitLit` で、`mustExit` により文の列で必ず抜けるもの）は、期待型が `()` でなければ、文の列だけをコンパイルする（`compileNeverBody`）。値を積まず、変数の解放も出さない。`compileAggregateMoving`（書き込み先への書き込み）と fn 本体（`compileFnDecl`）も同じ。if の合流点のラベルの深さは、値を積む分岐から決まる（→ 6 の `labelDepths`）。`mustExit` は必ず抜ける場合だけ、`mayExit` は抜けうる場合をすべて真とする（後者は一時値の解放のために使う）
 - 値が `()` で、値を使わない式（文の位置の with-block 式・型が `()` の式文・if/while/for の本体の末尾式）は `compileUnitExpr` が値を積まずにコンパイルする。`UnitLit` は命令なし、ブロックは `compileUnitBlock`（文の列＋末尾式を `compileUnitExpr`）、if は各分岐を `compileUnitBlock`、while・for は `compileWhile`・`compileFor` で、それ以外の式は期待型 `()` でコンパイルして `IPop` する
 - 値を返す if（`compileIf ctx (compileBlock ctx expected)`）は、各分岐で値を積んで `if_end` へ合流する。else が無ければ else の本体を `([], UnitLit)` とする。期待型が `()` の if と while・for 式は、値を積まない形の後に `Push 0` を1つ出す
 - `let` の初期化式は、宣言する変数の領域の下端（`off`）を cursor にしてコンパイルする。初期化式の中のブロックの変数は宣言中の変数より下に置かれ、配列の要素ごとのストアの途中でストア済みの要素を壊さない
