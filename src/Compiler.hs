@@ -968,6 +968,9 @@ compileStmtsFrom ctx0 stmts = foldM stmt (ctxEnv ctx0, ctxCursor ctx0, []) stmts
 -- ブロック式 `{ stmts; t }`：新しいスコープで文の列をコンパイルし、その後の Env/cursor で末尾式を期待型でコンパイルする。
 -- 呼び出し側の Env/cursor は変えないので、スコープアウトとスタック領域の巻き戻しが同時に実現される
 compileBlock :: Ctx -> Type -> Body -> CompileM [Instr]
+compileBlock ctx expected body@(stmts, _)
+  -- 必ず抜けるブロックは、どの型の値が要る場所にも書け、値を積まない（期待型が () なら、ほかのブロックと同じく () を積む）
+  | expected /= TUnit, isNeverBody body = compileNeverBody ctx stmts
 compileBlock ctx expected (stmts, tailExpr) = do
   (env', cursor', instrs) <- compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
   when (isRefType expected) $ lift (checkNoBlockRef (ctxDecls ctx) env' tailExpr)
@@ -979,6 +982,10 @@ compileBlock ctx expected (stmts, tailExpr) = do
       TSlice _ -> True
       TStr -> True
       _ -> False
+
+-- 必ず抜けて末尾の値の無いブロック（isNeverBody）。終わりには到達しないので、変数を解放する命令列も要らない
+compileNeverBody :: Ctx -> [Stmt] -> CompileM [Instr]
+compileNeverBody ctx stmts = (\(_, _, instrs) -> instrs) <$> compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
 
 -- ブロックの終わりで、そのブロックで宣言した、ヒープを持つ型の変数を解放する（env はブロックの文の列の後の Env）
 dropScope :: Ctx -> Env -> CompileM [Instr]
@@ -1282,10 +1289,15 @@ compileFnDecl decls globals (FnDecl _ name paramDecls _ (stmts, tailExpr)) = do
       ctx0 = Ctx decls env0 bodyCursor Nothing (Just (name, retTy, endLabel, retDest)) []
   (env1, cursor1, stmtInstrs) <- compileStmtsFrom ctx0 stmts
   lift (checkNoLocalRef decls name env1 tailExpr)
-  tailInstrs <- withTemps (compileReturnValue ctx0 {ctxEnv = env1, ctxCursor = cursor1} (concatMap (ownedVars ctx0) (take 1 env1)) retTy retDest tailExpr)
-  drops <- dropScope ctx0 env1
+  -- 必ず抜ける本体の終わりには到達しないので、末尾の値は無くてよい（docs/step082.md）
+  tailInstrs <-
+    if retTy /= TUnit && isNeverBody (stmts, tailExpr)
+      then pure []
+      else do
+        value <- withTemps (compileReturnValue ctx0 {ctxEnv = env1, ctxCursor = cursor1} (concatMap (ownedVars ctx0) (take 1 env1)) retTy retDest tailExpr)
+        (value ++) <$> dropScope ctx0 env1
   lowest <- gets csLowest
-  let instrs = (if lowest < tempBase then placeTemps else id) (spillInstrs ++ copyInstrs ++ stmtInstrs ++ tailInstrs ++ drops ++ [Label endLabel])
+  let instrs = (if lowest < tempBase then placeTemps else id) (spillInstrs ++ copyInstrs ++ stmtInstrs ++ tailInstrs ++ [Label endLabel])
       frame = localBytes instrs
   when (frame > maxFrameSize) $
     failC ("stack frame too large: " ++ name ++ " needs " ++ show frame ++ " bytes (maximum is " ++ show maxFrameSize ++ ")")
@@ -1467,14 +1479,16 @@ unifyType t1 t2
 --   ITKnown t   … 確定した型
 --   ITIntLit    … 型の決まらない整数リテラル
 --   ITArray e n … 要素の型の決まらない配列（[3, 4] など。要素の型が決まれば ITKnown (TArray t n) にする）
-data InferTy = ITKnown Type | ITIntLit | ITArray InferTy Int
+--   ITNever     … 発散型 !（必ず抜けて値を返さないブロック・if。どの型とも合う。docs/step082.md）
+data InferTy = ITKnown Type | ITIntLit | ITArray InferTy Int | ITNever
   deriving (Show, Eq)
 
--- 未確定の部分に既定の型（整数リテラルは i64）を当てはめる
+-- 未確定の部分に既定の型（整数リテラルは i64、発散型は ()）を当てはめる
 defaultInferTy :: InferTy -> Type
 defaultInferTy (ITKnown t) = t
 defaultInferTy ITIntLit = TyInt Signed W64
 defaultInferTy (ITArray e n) = TArray (defaultInferTy e) n
+defaultInferTy ITNever = TUnit
 
 -- 推論の途中の型を Maybe Type へ変換する（整数リテラルは Nothing、それ以外は既定の型を当てはめる）
 inferTyToMaybe :: InferTy -> Maybe Type
@@ -1487,12 +1501,15 @@ fitsType ty (ITKnown t) = ty == t
 fitsType ty ITIntLit = isIntType ty
 fitsType (TArray ty n) (ITArray e m) = n == m && fitsType ty e
 fitsType _ (ITArray _ _) = False
+fitsType _ ITNever = True
 
--- 推論の途中の型の単一化。整数リテラルは他方に合わせ（整数型かどうかの検査は命令列を作るときに行う）、
+-- 推論の途中の型の単一化。発散型は何と合わせても相手の型になり、整数リテラルは他方に合わせ（整数型かどうかの検査は命令列を作るときに行う）、
 -- 要素の型の決まらない配列は、長さが等しい配列と要素どうしを単一化する。
 -- 合わなければ、未確定の部分を既定の型で表示して型エラーにする（従来のメッセージと同じ）
 unifyInferTy :: InferTy -> InferTy -> Either String InferTy
 unifyInferTy t1 t2 = case (t1, t2) of
+  (ITNever, _) -> Right t2
+  (_, ITNever) -> Right t1
   (ITIntLit, _) -> Right t2
   (_, ITIntLit) -> Right t1
   (ITKnown a, ITKnown b) -> ITKnown <$> unifyType a b
@@ -1583,6 +1600,7 @@ inferTyOf decls env expr = go expr
         ITArray elemTy _ -> Right elemTy
         ITKnown other -> Left ("cannot index into a value of type " ++ typeName other)
         ITIntLit -> Left "cannot index into a value of type integer literal"
+        ITNever -> Left ("cannot index into a value of type " ++ typeName (defaultInferTy t))
     -- s.x の型はフィールドの型（p.x のように構造体へのポインタも自動デリファレンスする）
     go (Field base field) = do
       t <- go base
@@ -1632,18 +1650,18 @@ inferTyOf decls env expr = go expr
                     ++ show (length args)
                 )
           | otherwise -> Right (ITKnown retTy)
-    -- ブロックの型は末尾式の型（ブロック内の宣言を加えた Env で推論する）
+    -- ブロックの型は末尾式の型（ブロック内の宣言を加えた Env で推論する）。必ず抜けて末尾の値が無ければ発散型
     go (Block body) = bodyType body
     -- if の型は各分岐の本体の型を単一化したもの（else が無ければ else { () } とみなす）
     go (If branches maybeElse) = do
       tys <- mapM bodyType (map snd branches ++ [maybe ([], UnitLit) id maybeElse])
-      foldM unifyInferTy ITIntLit tys
+      foldM unifyInferTy ITNever tys
     -- while の値は常に ()
     go (While _ _) = Right (ITKnown TUnit)
     go (For {}) = Right (ITKnown TUnit)
-    bodyType (stmts, tailExpr) = do
+    bodyType body@(stmts, tailExpr) = do
       env' <- blockEnv decls env stmts
-      inferTyOf decls env' tailExpr
+      if isNeverBody body then Right ITNever else inferTyOf decls env' tailExpr
     combine a b = do
       ta <- go a
       tb <- go b
@@ -1681,6 +1699,7 @@ slicedType t = case t of
   ITKnown ty -> maybe (cannotSlice ty) Right (sliceOf ty)
   ITArray elemTy _ -> Right (TSlice (defaultInferTy elemTy))
   ITIntLit -> Left "cannot slice a value of type integer literal"
+  ITNever -> cannotSlice (defaultInferTy t)
   where
     sliceOf (TArray elemTy _) = Just (TSlice elemTy)
     sliceOf (TSlice elemTy) = Just (TSlice elemTy)
@@ -2900,6 +2919,7 @@ compileAggregateMoving :: [(Int, Type)] -> Ctx -> Type -> AggregateDest -> Expr 
 compileAggregateMoving movable ctx ty dest e = case e of
   Var name
     | Just (LLocal off, varTy) <- lookupVar name (ctxEnv ctx), varTy == ty, (off, ty) `elem` movable -> moveLocal ctx ty off dest
+  Block body@(stmts, _) | isNeverBody body -> compileNeverBody ctx stmts
   Block (stmts, tailExpr) -> do
     (env', cursor', instrs) <- compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
     tailInstrs <- withTemps (compileAggregateMoving (movable ++ concatMap (ownedVars ctx) (take 1 env')) ctx {ctxEnv = env', ctxCursor = cursor'} ty dest tailExpr)
@@ -3157,6 +3177,38 @@ mayExit e = case e of
       SAssignPlace place a -> mayExit place || mayExit a
       SExprWithBlock a -> mayExit a
       SExpr a -> mayExit a
+
+-- 式の途中で return・break・continue により必ず抜け、値を返さないか。条件の値は見ず、形だけで判定する。
+-- mayExit と違い、実行されないことがある部分（while・for の本体、&&・|| の右辺など）は見ない（docs/step082.md 1.1）
+mustExit :: Expr -> Bool
+mustExit e = case e of
+  Block body -> bodyExits body
+  If branches maybeElse -> any (mustExit . fst) (take 1 branches) || all bodyExits (maybe ([], UnitLit) id maybeElse : map snd branches)
+  While cond _ -> mustExit cond
+  For _ (ForRange start _ end) _ -> mustExit start || mustExit end
+  For _ (ForEach iter) _ -> mustExit iter
+  And a _ -> mustExit a
+  Or a _ -> mustExit a
+  _ -> any mustExit (subExprs e)
+  where
+    bodyExits (stmts, tailExpr) = any stmtMustExit stmts || mustExit tailExpr
+
+stmtMustExit :: Stmt -> Bool
+stmtMustExit s = case s of
+  SReturn _ -> True
+  SBreak -> True
+  SContinue -> True
+  SLet _ _ a -> mustExit a
+  SLetInferred _ a -> mustExit a
+  SAssign _ a -> mustExit a
+  SAssignPlace place a -> mustExit place || mustExit a
+  SExprWithBlock a -> mustExit a
+  SExpr a -> mustExit a
+
+-- 型が発散型 ! のブロックか（文の列で必ず抜け、末尾の値が無い）。末尾式を書いたブロックは、抜けた後でも末尾式の型になる（Rust と同じ）。
+-- 末尾式の省略はパーサが () にするので、明示した () とは区別しない
+isNeverBody :: Body -> Bool
+isNeverBody (stmts, tailExpr) = tailExpr == UnitLit && any stmtMustExit stmts
 
 -- 式の直接の部分式（ブロック・if・while・for は、文を含むので空とする。使う側が別に扱う）
 subExprs :: Expr -> [Expr]

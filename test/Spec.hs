@@ -7074,6 +7074,112 @@ main = (setUtf8Encoding >>) . hspec $ do
         build (BuildOpts [dir </> "main.sl"] (dir </> "out") Link (Just dir)) `shouldReturn` Right ()
         runValgrindOn (dir </> "out") `shouldReturn` (ExitSuccess, "kvwv\n")
 
+  describe "発散型（compile・codegen）" $ do
+    let compileSource src = tokenize src >>= parse >>= compileMain
+        mainInstrs src = (\(_, _, instrs) -> instrs) <$> compileSource src
+        retOf body = (\(fns, _, _) -> [ty | (_, ty, _) <- fns]) <$> compileSource ("fn f(c: bool) -> i64 {\n" ++ body ++ "\n}\nfn main() {}")
+    it "抜ける分岐は値を積まない" $
+      mainInstrs "fn main() -> i64 { if true { 1 } else { return 2; } }"
+        `shouldBe` Right [Push 1, JmpIfZero ".Lif_next2", Push 1, Jmp ".Lif_end1", Label ".Lif_next2", Push 2, Jmp ".Lfn_end0", Label ".Lif_end1", Label ".Lfn_end0"]
+    it "必ず抜ける本体には、末尾の値を作らない" $
+      mainInstrs "fn main() -> i64 { return 1; }" `shouldBe` Right [Push 1, Jmp ".Lfn_end0", Label ".Lfn_end0"]
+    it "必ず抜ける文・式" $
+      mapM_
+        (\body -> retOf body `shouldBe` Right [TyInt Signed W64])
+        [ "return 1;",
+          "return 1; ()",
+          "return 1; 2",
+          "{ return 1; }",
+          "{ { return 1; } }",
+          "{ return 1; };",
+          "return 1; let y = 2;",
+          "if c { return 1; } else { return 2; }",
+          "if c { return 1; } else if !c { return 2; } else { return 3; }",
+          "if c { return 1; } else { return 2; };",
+          "if { return 1; } { }; ",
+          "let x: bool = { return 1; };",
+          "let x = { return 1; };",
+          "let x = 1; x = { return 1; };",
+          "let a = [1, 2]; a[{ return 1; }] = 3;",
+          "let x = { return 1; } && c;",
+          "let x = f({ return 1; }) + 1;",
+          "while { return 1; } {};",
+          "for i in 0..{ return 1; } {};"
+        ]
+    it "if の型は、抜けない分岐だけで決まる" $
+      mapM_
+        (\(value, ty) -> retOf ("let x = " ++ value ++ "; let y: " ++ ty ++ " = x; 1") `shouldBe` Right [TyInt Signed W64])
+        [ ("if c { 1 } else { return 2; }", "i64"),
+          ("if c { return 2; } else { 1i32 }", "i32"),
+          ("if c { return 2; } else if !c { 'a' } else { return 3; }", "char"),
+          ("if c { [1, 2] } else { return 2; }", "[i64; 2]"),
+          ("if c { [1, 2] } else if !c { return 2; } else { [3u8, 4] }", "[u8; 2]"),
+          ("if c { \"a\" } else { return 2; }", "&str"),
+          ("{ return 1; }", "()")
+        ]
+
+  describe "発散型（意味論エラー）" $ do
+    let body `failsWith` msg =
+          fmap (const ()) (tokenize ("fn f(c: bool) -> i64 {\n" ++ body ++ "\n}\nfn main() {}") >>= parse >>= compileMain) `shouldBe` Left msg
+    it "必ず抜けるとは限らない本体は、末尾の値が要る" $
+      mapM_
+        (`failsWith` "type mismatch: expected i64, found ()")
+        [ "if c { return 1; }",
+          "if c { return 1; } else { }",
+          "if c { return 1; } else if !c { return 2; }",
+          "while true { return 1; }",
+          "for i in 0..1 { return 1; }",
+          "c && { return 1; };",
+          "c || { return 1; };"
+        ]
+    it "抜けた後に書いた末尾式も検査する" $
+      "return 1; true" `failsWith` "type mismatch: expected i64, found bool"
+    it "抜ける分岐の return の値・ほかの分岐の型は検査する" $ do
+      "let x = if c { 1 } else { return true; }; x" `failsWith` "type mismatch: expected i64, found bool"
+      "let x: i64 = if c { true } else { return 1; }; x" `failsWith` "type mismatch: expected i64, found bool"
+    it "値を返さない式の添字・部分スライス・ループの外の break" $ do
+      "let x = { return 1; }[0]; 1" `failsWith` "cannot index into a value of type ()"
+      "let x = &{ return 1; }[0..1]; 1" `failsWith` "cannot slice a value of type ()"
+      "let x: i64 = { break; }; 1" `failsWith` "break used outside loop"
+
+  describe "compile + codegen + gcc（発散型の結合テスト）" $ do
+    it "sample/samp082-0.sl" $
+      (readFile "sample/samp082-0.sl" >>= compileSourceAndRun) `shouldReturn` "-8"
+    it "式の途中（操作スタックに値が残る位置）の if で、先・後・途中の分岐が抜ける" $
+      compileSourceAndRun
+        ( "fn add(a: i64, b: i64, c: i64) -> i64 { a * 100 + b * 10 + c }\n"
+            ++ "fn f(n: i64) -> i64 { 1 + add(1, if n == 0 { return 7; } else { add(0, 0, 2) }, 3) }\n"
+            ++ "fn g(n: i64) -> i64 { 1 + add(1, if n == 0 { add(0, 0, 2) } else { return add(0, 0, 8); }, 3) }\n"
+            ++ "fn h(n: i64) -> i64 { 1 + add(1, if n == 0 { 4 } else if n == 1 { return 9; } else { 5 }, 3) }\n"
+            ++ "fn main() -> bool { f(0) == 7 && f(1) == 124 && g(0) == 124 && g(1) == 8 && h(0) == 144 && h(1) == 9 && h(2) == 154 }"
+        )
+        `shouldReturn` "true"
+    it "式の途中の break・continue" $
+      compileSourceAndRun "fn main() -> i64 { let t = 0; for i in 0..10 { t = t + 10 * (1 + if i == 2 { continue; } else if i == 5 { break; } else { i }); } t }" `shouldReturn` "120"
+    it "スライス・&str・配列・構造体・フィールド・要素" $
+      compileSourceAndRun
+        ( "struct P { x: i64, y: [i64; 2] }\n"
+            ++ "fn s(c: bool) -> &str { let t = if c { \"abc\" } else { return \"z\"; }; t }\n"
+            ++ "fn a(c: bool) -> [i64; 2] { let t = if c { return [7, 8]; } else { [1, 2] }; t }\n"
+            ++ "fn p(c: bool) -> P { if c { return P { x: 1, y: [2, 3] }; } else { return P { x: 4, y: a(c) }; } }\n"
+            ++ "fn q(c: bool) -> i64 { let v = P { x: if c { 5 } else { return 6; }, y: [1, if c { 2 } else { return 0; }] }; v.x + v.y[1] }\n"
+            ++ "fn l(x: &[i64], c: bool) -> usize { let t: &[i64] = if c { x } else { return 9; }; t.len() }\n"
+            ++ "fn main() -> bool { let w = [1, 2, 3]; s(true) == \"abc\" && s(false) == \"z\" && a(true) == [7, 8] && a(false) == [1, 2] && p(true).y[1] == 3 && p(false).y[1] == 2 && q(true) == 7 && q(false) == 6 && l(&w, true) == 3 && l(&w, false) == 9 }"
+        )
+        `shouldReturn` "true"
+    it "main の中の return" $
+      compileSourceAndRun "fn main() -> i64 { let x = 1 + if 1 == 2 { 3 } else { return 5; }; x }" `shouldReturn` "5"
+    it "String を持つ変数・作りかけの値があるときに抜けても、漏れや二重の解放が無い" $
+      runValgrind
+        ( "struct N { a: String, b: String }\nfn mk(s: &str) -> String { s.to_string() }\n"
+            ++ "fn f(n: i64) -> String { let a = mk(\"a\"); let b = if n == 0 { mk(\"b\") } else if n == 1 { return a; } else { return mk(\"c\") + a.as_str(); }; a = if n == 0 { b } else { return b; }; a + \"!\" }\n"
+            ++ "fn g(n: i64) -> String { let k = mk(\"k\"); if n == 0 { return k; } else { let j = mk(\"j\"); return j; } }\n"
+            ++ "fn h(n: i64) -> N { let v = N { a: mk(\"x\"), b: if n == 0 { mk(\"y\") } else { return N { a: mk(\"p\"), b: mk(\"q\") }; } }; v }\n"
+            ++ "fn l() -> String { let r = mk(\"\"); for i in 0..4 { let t = mk(\"t\") + if i == 1 { continue; } else if i == 3 { break; } else { \"u\" }; r.push_str(&t); } return r; }\n"
+            ++ "fn main() -> String { f(0) + f(1).as_str() + f(2).as_str() + g(0).as_str() + g(1).as_str() + h(0).b.as_str() + h(1).b.as_str() + l().as_str() }"
+        )
+        `shouldReturn` (ExitSuccess, "b!acakjyqtutu\n")
+
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"

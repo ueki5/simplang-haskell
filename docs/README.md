@@ -98,3 +98,4 @@
 | [step079](step079.md) | `String` の追記（`push_str`・`push`）と連結（`+`） |
 | [step080](step080.md) | `String` の自動解放と、Valgrind による検査 |
 | [step081](step081.md) | `String` を構造体のフィールド・配列の要素に置く |
+| [step082](step082.md) | 発散型（`return` などで必ず抜けるブロック・if を、どの型の場所にも書けるようにする） |
