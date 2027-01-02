@@ -1,4 +1,4 @@
-module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), StructDecl (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), RangeEnd (..), ForIter (..), Body, intRepr, tokenize, parse) where
+module Parser (Token (..), Expr (..), Stmt (..), Visibility (..), FnDecl (..), ExternFn (..), GlobalKind (..), GlobalDecl (..), StructDecl (..), EnumDecl (..), Pattern (..), Width (..), Signedness (..), TypeOf (..), Type, TypeExpr, Program (..), RangeEnd (..), ForIter (..), Body, intRepr, tokenize, parse) where
 
 import Control.Monad (when)
 import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toUpper)
@@ -29,6 +29,9 @@ data Token
   | TPub
   | -- `struct`（型の TStruct と区別するため Kw を付ける）
     TStructKw
+  | -- `enum`（型の TEnum と区別するため Kw を付ける）
+    TEnumKw
+  | TMatch
   | TExtern
   | -- 文字列リテラル `"..."`（import のパス指定にのみ使う。エスケープは無い）
     TString String
@@ -37,6 +40,10 @@ data Token
   | -- 文字リテラル `'a'`
     TCharLit Char
   | TArrow
+  | -- '=>'（match の腕）
+    TFatArrow
+  | -- '_'（match のパターン）
+    TUnderscore
   | TComma
   | TColon
   | -- '::'
@@ -132,6 +139,8 @@ data Expr
     MethodCall Expr String [Expr]
   | -- 型に属する関数の呼び出し `String::from(e)`（型名, 関数名, 実引数。受け付ける組み合わせは compile 側で検査する）
     PathCall String String [Expr]
+  | -- enum の値 `Color::Red`（enum 名, 列挙子名）
+    PathVar String String
   | -- 構造体リテラル `Point { x: 1, y: 2 }`（フィールドは書いた順。`Point { x }` は `x: Var "x"` へ脱糖する）
     StructLit String [(String, Expr)]
   | -- フィールドの参照 `e.x`（e は構造体の場所か、構造体へのポインタ）
@@ -140,6 +149,9 @@ data Expr
     Block Body
   | -- if/else-if*/else? 式（分岐は [(条件式, 本体)] の列＋任意のelse本体。値は選ばれた分岐の末尾式で、else が無ければ else { () } とみなす）
     If [(Expr, Body)] (Maybe Body)
+  | -- match 式（対象, 腕の列）。腕は '|' で区切ったパターンの列と本体で、本体が { } でなければ、その式を末尾式とする。
+    -- 網羅性は対象の型が要るので、compile 側で検査する（docs/step083.md 1.5）
+    Match Expr [([Pattern], Body)]
   | -- while 条件式 {...}（条件が真である間、本体を繰り返す。値は常に ()。本体の末尾式は () でなければならない）
     While Expr Body
   | -- for 変数 in 取り出すもの {...}（変数は for が宣言し、本体の中だけで見える。値と本体の末尾式は While と同じく ()）
@@ -177,6 +189,10 @@ data Stmt
     SExpr Expr
   deriving (Show, Eq)
 
+-- match のパターン: 列挙子 `Color::Red`（enum 名, 列挙子名）と、残りすべてに一致する `_`
+data Pattern = PVariant String String | PWild
+  deriving (Show, Eq)
+
 -- 文の列 + 末尾式（関数本体の形。省略された末尾式は UnitLit へ脱糖済み）
 type Body = ([Stmt], Expr)
 
@@ -207,6 +223,10 @@ data GlobalDecl = GlobalDecl Visibility GlobalKind String TypeExpr Expr
 data StructDecl = StructDecl Visibility String [(Visibility, String, TypeExpr)]
   deriving (Show, Eq)
 
+-- enum の定義: 公開範囲, 名前, 列挙子の名前の列（宣言順。位置がタグになる。docs/step083.md 1.1）
+data EnumDecl = EnumDecl Visibility String [String]
+  deriving (Show, Eq)
+
 -- 1ソースファイル分のプログラム: 先頭の import の列（importを書いたソースからの相対パス）と、
 -- const/static の定義の列、fn 定義の列（const/static と fn は混在して書けるが、宣言順に意味は無い）。
 -- main は任意（単体コンパイルでは無くてもよく、リンクする全ソースでちょうど1つあればよい）
@@ -217,7 +237,9 @@ data Program = Program
     -- extern "C" ブロックで宣言した C の関数（全ブロックの宣言を出現順に並べたもの）
     progExterns :: [ExternFn],
     -- 構造体の定義
-    progStructs :: [StructDecl]
+    progStructs :: [StructDecl],
+    -- enum の定義
+    progEnums :: [EnumDecl]
   }
   deriving (Show, Eq)
 
@@ -235,6 +257,8 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- TStruct は構造体。名前だけを持ち、フィールドと配置は compile 側の表（Structs）で引く。組み込みの型名でない型名は、
 -- パース時にはすべて TStruct とし、定義の有無は compile 側で検査する（docs/step053.md 1.1）。
 -- compile 側で解決した型では、ほかのソースの構造体の名前は「モジュール名::名前」になる（docs/step056.md 1.1）
+-- TEnum は enum（名前と、宣言順の列挙子の名前）。値は列挙子のタグ（0 からの番号）で、bool と同じく32bitスロットに置く。
+-- パース時には構造体と区別できないので TStruct とし、compile 側で型を解決するときに TEnum にする（docs/step083.md）
 -- TUnit はユニット型 `()`（値は `()` のみ。実行時は bool と同じく32bitスロットに常に0を格納する）
 -- TSlice T はスライス `&[T]`（先頭ポインタと長さの組。`[T]` 単独の型は持たない）
 -- 配列の長さの表現 n でパラメータ化している。ソース上の型（TypeExpr）は長さを定数式のまま持ち、
@@ -242,7 +266,7 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- TChar は char（Unicode のスカラー値。整数型ではないので intRepr は Nothing。docs/step073.md 1.1）
 -- TStr は &str（UTF-8 のバイト列への参照。先頭ポインタとバイト長の組で、&[u8] と同じ表現の別の型。str 単独の型は持たない）
 -- TOwnedStr は String（ヒープ上の文字列。先頭ポインタ・長さ・容量の 24 バイトで、配列・構造体と同じくメモリ上で扱う。docs/step078.md）
-data TypeOf n = TyInt Signedness Width | TUsize | TBool | TChar | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TOwnedStr | TStruct String
+data TypeOf n = TyInt Signedness Width | TUsize | TBool | TChar | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TOwnedStr | TStruct String | TEnum String [String]
   deriving (Show, Eq, Functor, Foldable, Traversable)
 
 -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラルで使う）
@@ -262,6 +286,7 @@ intRepr _ = Nothing
 tokenize :: String -> Either String [Token]
 tokenize [] = Right []
 tokenize ('=' : '=' : cs) = (TEq :) <$> tokenize cs
+tokenize ('=' : '>' : cs) = (TFatArrow :) <$> tokenize cs
 tokenize ('!' : '=' : cs) = (TNeq :) <$> tokenize cs
 tokenize ('&' : '&' : cs) = (TAndAnd :) <$> tokenize cs
 tokenize (':' : ':' : cs) = (TPathSep :) <$> tokenize cs
@@ -309,6 +334,8 @@ tokenize (c : cs)
             "const" -> (TConst :) <$> tokenize rest
             "static" -> (TStatic :) <$> tokenize rest
             "struct" -> (TStructKw :) <$> tokenize rest
+            "enum" -> (TEnumKw :) <$> tokenize rest
+            "match" -> (TMatch :) <$> tokenize rest
             "pub" -> (TPub :) <$> tokenize rest
             "extern" -> (TExtern :) <$> tokenize rest
             _ -> (TIdent ident :) <$> tokenize rest
@@ -339,6 +366,8 @@ tokenize (c : cs)
   | c == '<' = (TLt :) <$> tokenize cs
   | c == '>' = (TGt :) <$> tokenize cs
   | c == ';' = (TSemicolon :) <$> tokenize cs
+  -- '_' で始まる識別子は無い
+  | c == '_', not (any isIdentChar (take 1 cs)) = (TUnderscore :) <$> tokenize cs
   | otherwise = Left ("unexpected character: " ++ describeChar c)
   where
     -- ASCII 以外の文字は、全角空白のように見分けにくいものがあるのでコードポイントも示す
@@ -504,7 +533,7 @@ intSuffixType suffix = case suffix of
 --
 -- program    ::= import-decl* item*（トップレベルに文・式は書けない。import は他の定義より前にのみ書ける）
 -- import-decl ::= 'import' STRING ';'
--- item       ::= 'pub'? (fn-decl | const-decl | static-decl) | extern-block（pub の無い定義は非公開）
+-- item       ::= 'pub'? (fn-decl | const-decl | static-decl | struct-decl | enum-decl) | extern-block（pub の無い定義は非公開）
 -- extern-block ::= 'extern' STRING '{' extern-fn* '}'（STRING は "C" のみ）
 -- extern-fn  ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')' ('->' type)? ';'
 -- const-decl ::= 'const' IDENT ':' type '=' expr ';'
@@ -517,9 +546,10 @@ intSuffixType suffix = case suffix of
 -- place-assign-stmt ::= expr '=' expr ';'（左辺は場所式。a[i] / p[i] / (*p)[i] / *p など）
 -- expr-stmt  ::= expr ';'（文の先頭の expr-with-block の後に二項演算子は続けられない）
 -- with-block-stmt ::= expr-with-block（直後が '}' でも ';' でもない位置。直後が ';' なら expr-stmt、'}' なら外側のブロックの末尾式になる。値は () でなければならない）
--- expr-with-block ::= block | if-expr | while-expr | for-expr
+-- expr-with-block ::= block | if-expr | while-expr | for-expr | match-expr
 -- if-expr    ::= 'if' expr block ('else' 'if' expr block)* ('else' block)?
 -- while-expr ::= 'while' expr block
+-- match-expr ::= 'match' expr '{' (arm (',' arm)* ','?)? '}'
 -- break-stmt    ::= 'break' ';'
 -- continue-stmt ::= 'continue' ';'
 -- return-stmt   ::= 'return' expr? ';'（値を省略した場合は () とする）
@@ -549,8 +579,8 @@ type ParseResult a = Either String (a, [Token])
 parse :: [Token] -> Either String Program
 parse tokens = do
   (imports, rest) <- parseImports tokens
-  (globals, fns, externs, structs) <- parseItems rest
-  Right (Program imports globals fns externs structs)
+  prog <- parseItems rest
+  Right prog {progImports = imports}
 
 -- import-decl ::= 'import' STRING ';'
 parseImports :: [Token] -> ParseResult [FilePath]
@@ -561,52 +591,41 @@ parseImports (TImport : TString _ : _) = Left "expected ';' after import"
 parseImports (TImport : _) = Left "expected string literal after import"
 parseImports tokens = Right ([], tokens)
 
--- item*（const/static の定義、fn 定義、extern ブロックの宣言、構造体の定義を、それぞれ出現順に集める）
-type Items = ([GlobalDecl], [FnDecl], [ExternFn], [StructDecl])
-
-parseItems :: [Token] -> Either String Items
-parseItems [] = Right ([], [], [], [])
+-- item*（const/static の定義、fn 定義、extern ブロックの宣言、構造体・enum の定義を、それぞれ出現順に集める。import は含まない）
+parseItems :: [Token] -> Either String Program
+parseItems [] = Right (Program [] [] [] [] [] [])
 parseItems (TPub : rest) = case rest of
-  (t : _) | t `elem` [TFn, TConst, TStatic, TStructKw] -> parseItem Public rest
+  (t : _) | t `elem` [TFn, TConst, TStatic, TStructKw, TEnumKw] -> parseItem Public rest
   -- Rust と同じく、公開範囲はブロックの中の宣言ごとに付ける
   (TExtern : _) -> Left "pub is not allowed on extern block (put pub on each declaration)"
-  _ -> Left "expected 'fn', 'const', 'static' or 'struct' after pub"
+  _ -> Left "expected 'fn', 'const', 'static', 'struct' or 'enum' after pub"
 parseItems tokens = parseItem Private tokens
 
-parseItem :: Visibility -> [Token] -> Either String Items
-parseItem vis (TFn : rest) = do
-  (fnDecl, rest') <- parseFnDecl vis rest
-  (globals, fns, externs, structs) <- parseItems rest'
-  Right (globals, fnDecl : fns, externs, structs)
-parseItem vis (TConst : rest) = parseGlobalItem vis GConst "const" rest
-parseItem vis (TStatic : rest) = parseGlobalItem vis GStatic "static" rest
-parseItem _ (TExtern : rest) = do
-  (decls, rest') <- parseExternBlock rest
-  (globals, fns, externs, structs) <- parseItems rest'
-  Right (globals, fns, decls ++ externs, structs)
-parseItem vis (TStructKw : rest) = do
-  (decl, rest') <- parseStructDecl vis rest
-  (globals, fns, externs, structs) <- parseItems rest'
-  Right (globals, fns, externs, decl : structs)
-parseItem _ (TImport : _) = Left "import must appear before other definitions"
-parseItem _ (t : _) = Left ("expected 'fn', 'const', 'static', 'struct' or 'extern' at top level, got: " ++ show t)
-parseItem _ [] = Right ([], [], [], [])
-
-parseGlobalItem :: Visibility -> GlobalKind -> String -> [Token] -> Either String Items
-parseGlobalItem vis kind keyword tokens = do
-  (decl, rest) <- parseGlobalDecl vis kind keyword tokens
-  (globals, fns, externs, structs) <- parseItems rest
-  Right (decl : globals, fns, externs, structs)
+parseItem :: Visibility -> [Token] -> Either String Program
+parseItem vis tokens = case tokens of
+  (TFn : rest) -> item (parseFnDecl vis rest) (\decl p -> p {progFns = decl : progFns p})
+  (TConst : rest) -> item (parseGlobalDecl vis GConst "const" rest) addGlobal
+  (TStatic : rest) -> item (parseGlobalDecl vis GStatic "static" rest) addGlobal
+  (TExtern : rest) -> item (parseExternBlock rest) (\decls p -> p {progExterns = decls ++ progExterns p})
+  (TStructKw : rest) -> item (parseStructDecl vis rest) (\decl p -> p {progStructs = decl : progStructs p})
+  (TEnumKw : rest) -> item (parseEnumDecl vis rest) (\decl p -> p {progEnums = decl : progEnums p})
+  (TImport : _) -> Left "import must appear before other definitions"
+  (t : _) -> Left ("expected 'fn', 'const', 'static', 'struct', 'enum' or 'extern' at top level, got: " ++ show t)
+  [] -> parseItems []
+  where
+    addGlobal decl p = p {progGlobals = decl : progGlobals p}
+    -- 定義を1つ読み、残りの定義を読んだ結果の先頭へ加える
+    item :: ParseResult a -> (a -> Program -> Program) -> Either String Program
+    item parsed add = do
+      (decl, rest) <- parsed
+      add decl <$> parseItems rest
 
 -- struct-decl ::= 'struct' IDENT '{' field (',' field)* ','? '}'（先頭の 'struct' は呼び出し側で消費済み）
 -- field       ::= 'pub'? IDENT ':' type
 parseStructDecl :: Visibility -> [Token] -> ParseResult StructDecl
 parseStructDecl vis tokens = do
   (name, rest) <- expectIdent tokens
-  -- 組み込みの型名（str を含む）は定義できない
-  case parseType name :: Either String Type of
-    Right (TStruct _) -> Right ()
-    _ -> Left ("cannot redefine built-in type: " ++ name)
+  checkTypeName name
   rest' <- expectToken TLBrace rest
   (fields, rest'') <- parseBraceList field rest'
   when (null fields) $ Left ("empty struct is not supported: " ++ name)
@@ -622,7 +641,23 @@ parseStructDecl vis tokens = do
           Right ((fieldVis, name, ty), rest'')
         _ -> Left ("expected ':' and type after field name: " ++ name)
 
--- (item (',' item)* ','?)? '}'（'{' は呼び出し側で消費済み。構造体の定義とリテラルで共用する）
+-- 組み込みの型名（str を含む）の構造体・enum は定義できない
+checkTypeName :: String -> Either String ()
+checkTypeName name = case parseType name :: Either String Type of
+  Right (TStruct _) -> Right ()
+  _ -> Left ("cannot redefine built-in type: " ++ name)
+
+-- enum-decl ::= 'enum' IDENT '{' IDENT (',' IDENT)* ','? '}'（先頭の 'enum' は呼び出し側で消費済み）
+parseEnumDecl :: Visibility -> [Token] -> ParseResult EnumDecl
+parseEnumDecl vis tokens = do
+  (name, rest) <- expectIdent tokens
+  checkTypeName name
+  rest' <- expectToken TLBrace rest
+  (variants, rest'') <- parseBraceList expectIdent rest'
+  when (null variants) $ Left ("empty enum is not supported: " ++ name)
+  Right (EnumDecl vis name variants, rest'')
+
+-- (item (',' item)* ','?)? '}'（'{' は呼び出し側で消費済み。構造体・enum の定義と構造体リテラルで共用する）
 parseBraceList :: ([Token] -> ParseResult a) -> [Token] -> ParseResult [a]
 parseBraceList _ (TRBrace : rest) = Right ([], rest)
 parseBraceList item tokens = do
@@ -747,6 +782,7 @@ parseStmts tokens@(TLBrace : _) = parseExprWithBlockStmt tokens
 parseStmts tokens@(TIf : _) = parseExprWithBlockStmt tokens
 parseStmts tokens@(TWhile : _) = parseExprWithBlockStmt tokens
 parseStmts tokens@(TFor : _) = parseExprWithBlockStmt tokens
+parseStmts tokens@(TMatch : _) = parseExprWithBlockStmt tokens
 parseStmts (TBreak : rest) = do
   (stmt, rest') <- parseBreakStmt rest
   consStmt stmt rest'
@@ -776,7 +812,7 @@ consStmt stmt tokens = do
   (stmts, maybeTail, rest) <- parseStmts tokens
   Right (stmt : stmts, maybeTail, rest)
 
--- '{'/if/while/for で始まる式（with-block 式）を読む。直後が '}' なら外側のブロックの末尾式、
+-- '{'/if/while/for/match で始まる式（with-block 式）を読む。直後が '}' なら外側のブロックの末尾式、
 -- ';' なら値を捨てる式文（docs/step063.md）、それ以外は値が () の文とする
 parseExprWithBlockStmt :: [Token] -> StmtsResult
 parseExprWithBlockStmt tokens = do
@@ -786,7 +822,7 @@ parseExprWithBlockStmt tokens = do
     (TSemicolon : rest') -> consStmt (SExpr e) rest'
     _ -> consStmt (SExprWithBlock e) rest
 
--- expr-with-block ::= block | if-expr | while-expr | for-expr
+-- expr-with-block ::= block | if-expr | while-expr | for-expr | match-expr
 parseExprWithBlock :: [Token] -> ParseResult Expr
 parseExprWithBlock (TLBrace : rest) = do
   (body, rest') <- parseBlockBody rest
@@ -794,6 +830,7 @@ parseExprWithBlock (TLBrace : rest) = do
 parseExprWithBlock (TIf : rest) = parseIfExpr rest
 parseExprWithBlock (TWhile : rest) = parseWhileExpr rest
 parseExprWithBlock (TFor : rest) = parseForExpr rest
+parseExprWithBlock (TMatch : rest) = parseMatchExpr rest
 parseExprWithBlock (t : _) = Left ("unexpected token: " ++ show t)
 parseExprWithBlock [] = Left "unexpected end of input"
 
@@ -938,6 +975,55 @@ parseIfRest acc (TElse : TLBrace : rest) = do
 parseIfRest _ (TElse : t : _) = Left ("expected 'if' or '{' after 'else', got: " ++ show t)
 parseIfRest _ [TElse] = Left "expected 'if' or '{' after 'else', got end of input"
 parseIfRest acc rest = Right (If acc Nothing, rest)
+
+-- match-expr ::= 'match' cond '{' (arm (',' arm)* ','?)? '}'（先頭の 'match' は呼び出し側で消費済み）。
+-- arm        ::= pattern ('|' pattern)* '=>' expr
+-- 腕の式が with-block 式なら、後の ',' は省略できる（Rust と同じ。その場合、式は with-block 式の終わりまで）
+parseMatchExpr :: [Token] -> ParseResult Expr
+parseMatchExpr tokens = do
+  (scrutinee, rest) <- parseCond tokens
+  rest' <- expectToken TLBrace rest
+  (arms, rest'') <- parseArms rest'
+  Right (Match scrutinee arms, rest'')
+  where
+    parseArms (TRBrace : rest) = Right ([], rest)
+    parseArms ts = do
+      (pats, rest) <- parsePatterns ts
+      rest' <- expectToken TFatArrow rest
+      (body, needsComma, rest'') <- parseArmBody rest'
+      (arms, rest3) <- case rest'' of
+        (TComma : more) -> parseArms more
+        (TRBrace : _) -> parseArms rest''
+        (t : _) | needsComma -> Left ("expected ',' or '}' after match arm, got: " ++ show t)
+        [] -> Left "expected ',' or '}' after match arm, got end of input"
+        _ -> parseArms rest''
+      Right ((pats, body) : arms, rest3)
+    parsePatterns ts = do
+      (pat, rest) <- parsePattern ts
+      case rest of
+        (TPipe : rest') -> do
+          (pats, rest'') <- parsePatterns rest'
+          Right (pat : pats, rest'')
+        _ -> Right ([pat], rest)
+    parseArmBody ts
+      | (t : _) <- ts,
+        t `elem` [TLBrace, TIf, TWhile, TFor, TMatch] = do
+          (e, rest) <- parseExprWithBlock ts
+          Right (case e of Block body -> body; _ -> ([], e), False, rest)
+      | otherwise = do
+          (e, rest) <- parseExpr ts
+          Right (([], e), True, rest)
+
+-- pattern ::= IDENT '::' IDENT | '_'（裸の名前は、Rust では何にでも一致する変数になり間違いのもとなので、書き方を示す）
+parsePattern :: [Token] -> ParseResult Pattern
+parsePattern (TIdent enumName : TPathSep : TIdent variant : rest) = Right (PVariant enumName variant, rest)
+parsePattern (TUnderscore : rest) = Right (PWild, rest)
+parsePattern tokens = Left ("expected pattern (Enum::Variant or _), got" ++ found)
+  where
+    found = case tokens of
+      (TIdent name : _) -> ": " ++ name
+      (t : _) -> ": " ++ show t
+      [] -> " end of input"
 
 -- while-expr ::= 'while' expr block（先頭の'while'は呼び出し側で消費済み）
 parseWhileExpr :: [Token] -> ParseResult Expr
@@ -1200,7 +1286,7 @@ autoRef e = e
 -- primary ::= INT | INT ('i64' | 'i32' | 'u64' | 'u32' | 'usize') | 'true' | 'false' | '(' ')' | IDENT | IDENT '(' (expr (',' expr)*)? ')'
 --           | '(' expr ')' | '[' expr (',' expr)* ']' | '[' expr ';' expr ']' | STRING | expr-with-block
 --           | IDENT '{' (init (',' init)* ','?)? '}'（条件式の括弧などの外では不可）
---           | IDENT '::' IDENT '(' (expr (',' expr)*)? ')'
+--           | IDENT '::' IDENT '(' (expr (',' expr)*)? ')' | IDENT '::' IDENT
 -- init    ::= IDENT ':' expr | IDENT
 parsePrimary :: StructLits -> [Token] -> ParseResult Expr
 parsePrimary _ (TInt n : rest) = Right (Lit n, rest)
@@ -1211,7 +1297,8 @@ parsePrimary _ (TLParen : TRParen : rest) = Right (UnitLit, rest)
 parsePrimary _ (TIdent tyName : TPathSep : TIdent name : TLParen : rest) = do
   (args, rest') <- parseArgList rest
   Right (PathCall tyName name args, rest')
-parsePrimary _ (TIdent tyName : TPathSep : _) = Left ("expected function call after " ++ tyName ++ "::")
+parsePrimary _ (TIdent tyName : TPathSep : TIdent name : rest) = Right (PathVar tyName name, rest)
+parsePrimary _ (TIdent tyName : TPathSep : _) = Left ("expected name after " ++ tyName ++ "::")
 parsePrimary _ (TIdent name : TLParen : rest) = do
   (args, rest') <- parseArgList rest
   Right (Call name args, rest')
@@ -1239,11 +1326,12 @@ parsePrimary _ (TLParen : rest) = do
   case rest' of
     (TRParen : rest'') -> Right (expr, rest'')
     _ -> Left "expected closing parenthesis"
--- with-block 式（ブロック・if・while）
+-- with-block 式
 parsePrimary _ tokens@(TLBrace : _) = parseExprWithBlock tokens
 parsePrimary _ tokens@(TIf : _) = parseExprWithBlock tokens
 parsePrimary _ tokens@(TWhile : _) = parseExprWithBlock tokens
 parsePrimary _ tokens@(TFor : _) = parseExprWithBlock tokens
+parsePrimary _ tokens@(TMatch : _) = parseExprWithBlock tokens
 parsePrimary _ (TLBracket : TRBracket : _) = Left "empty array literal is not supported"
 parsePrimary _ (TLBracket : rest) = do
   (first, rest') <- parseExpr rest

@@ -38,8 +38,6 @@ fn main() -> i64 {
 
 ## 0. 方針として確定した事項
 
-**案（合意待ち）**。
-
 | 項目 | 決定内容 |
 |---|---|
 | 定義 | `enum Color { Red, Green, Blue }`。列挙子（variant）は1つ以上で、末尾の `,` を書ける。`pub enum` も可 |
@@ -156,14 +154,14 @@ pattern     ::= IDENT '::' IDENT | '_'
 
 | 箇所 | 変更 |
 |---|---|
-| `TypeOf` | `TEnum String` を加える。パース時は構造体と区別できないので `TStruct` のままとし、型の解決（`resolveKnownType`）で `TEnum` にする |
-| `structScope`・`Imports`・`Decls`・Driver | enum の名前と列挙子の表を、構造体と並べて持つ |
+| `TypeOf` | `TEnum String [String]`（名前と列挙子）を加える。パース時は構造体と区別できないので `TStruct` のままとし、型の解決（`resolveKnownType`）で `TEnum` にする |
+| `structScope`・`Imports`・`Decls`・Driver | 型の名前の対応表（構造体名 → 名前）を、構造体・enum の名前 → 解決済みの型、に改める。列挙子は型が持つので、enum だけの表は要らない |
 | `storageWidth`・`isScalar`・比較・`as` | `TEnum` を加える。`as` は `char` と同じく `u32` の表現から変換する |
-| 定数式 | `Color::Red` をタグの値として評価する（const・static の初期値・`as` を使った配列の長さ） |
+| 定数式 | 列挙子を `Color::Red` という名前の const として表に加え、タグの値として評価する（const・static の初期値・`as` を使った配列の長さ） |
 | `lowerMatch` | 1.4 の検査と 1.5 の置き換え |
 | `compileExprTyped`・`inferTyOf`・`compileUnitExpr`・`compileAggregateMoving`・`isBlockOrIf`・`mayExit` など、if を見分ける箇所 | `Match` を `lowerMatch` に通す |
 
-中間命令と `CodeGen.hs` の命令の変換は変更しない見込み。
+中間命令と `CodeGen.hs` の命令の変換は変更なし。
 
 ## 4. テスト・移行
 

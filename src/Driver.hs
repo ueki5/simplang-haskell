@@ -1,7 +1,7 @@
 module Driver (Mode (..), BuildOpts (..), CodegenInput (..), Module (..), build, setUtf8Encoding) where
 
 import CodeGen (codegen)
-import Compiler (CompiledModule (..), Imports (..), Instr, StaticData, StructScope, buildFnSigs, buildGlobals, compile, layoutStructs, moduleName, publicNames, resolveStructFields, structKey, structScope)
+import Compiler (CompiledModule (..), Imports (..), Instr, StaticData, StructScope, buildFnSigs, buildGlobals, compile, enumType, layoutStructs, moduleName, publicNames, resolveStructFields, structKey, structScope, typeKind)
 import Control.Exception (IOException, finally, try)
 import Control.Monad (foldM, forM, forM_, unless, when, (>=>))
 import Control.Monad.IO.Class (liftIO)
@@ -15,7 +15,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Lazy qualified as TL
 import GHC.IO.Encoding (setFileSystemEncoding, setForeignEncoding, setLocaleEncoding)
-import Parser (FnDecl (..), Program (..), StructDecl (..), Type, Visibility (..), parse, tokenize)
+import Parser (EnumDecl (..), FnDecl (..), Program (..), StructDecl (..), Type, TypeOf (..), Visibility (..), parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (..))
 import System.FilePath (normalise, replaceExtension, takeBaseName, takeDirectory, takeExtension, (</>))
@@ -235,7 +235,7 @@ importedDecls m = do
   -- フィールドの型をソースごとに解決してから、すべての構造体をまとめて配置を決める（import は循環しうる）
   resolved <- forM views $ \v ->
     (,) v <$> inFile (viewPath v) (resolveStructFields (viewOwner v) (viewScope v) (progGlobals (viewProgram v)) (progStructs (viewProgram v)))
-  _ <- foldM addStructs Map.empty [(modPath m, viewPath v, Map.keys fields) | (v, fields) <- resolved]
+  _ <- foldM addTypes Map.empty [(modPath m, viewPath v, [(typeKind ty, key) | (key, ty) <- ownTypes (viewOwner v) (viewProgram v)]) | v <- views]
   direct <- directImports m
   let isDirect v = modCanonical (viewModule v) `elem` map modCanonical direct
   perFile <- forM (filter isDirect views) $ \v -> do
@@ -251,12 +251,12 @@ importedDecls m = do
     pure (modPath im, Map.delete "main" (Map.intersection sigs pubNames), Map.intersection globals pubNames)
   -- fn・const・static は同じ名前空間を共有するため、まとめて衝突を検査する
   _ <- foldM addNames Map.empty [(path, [(n, True) | n <- Map.keys sigs] ++ [(n, False) | n <- Map.keys globals]) | (path, sigs, globals) <- perFile]
-  names <- importedStructNames m
+  names <- importedTypeNames m
   pure
     Imports
       { impSigs = Map.unions [sigs | (_, sigs, _) <- perFile],
         impGlobals = Map.unions [globals | (_, _, globals) <- perFile],
-        impStructNames = names,
+        impTypeNames = names,
         -- 自ソースの構造体は compile が解決する
         impStructFields = Map.unions [fields | (v, fields) <- resolved, isJust (viewOwner v)]
       }
@@ -269,24 +269,31 @@ importedDecls m = do
       | otherwise = Just <$> inFile (modPath im) (moduleNameOf im)
     structView im = do
       owner <- ownerOf im
-      names <- importedStructNames im
-      scope <- inFile (modPath im) (structScope owner (progStructs (modProgram im)) names)
+      names <- importedTypeNames im
+      scope <- inFile (modPath im) (structScope owner (progStructs (modProgram im)) (progEnums (modProgram im)) names)
       pure (StructView im owner scope)
-    -- im が直接 import したソースの pub の構造体
-    importedStructNames im = do
+    -- im が直接 import したソースの pub の構造体・enum
+    importedTypeNames im = do
       imported <- directImports im
       entries <- forM imported $ \dep -> do
         owner <- ownerOf dep
-        pure [(name, (modPath dep, structKey owner name)) | StructDecl Public name _ <- progStructs (modProgram dep)]
-      Map.map snd <$> foldM (addStructName im) Map.empty (concat entries)
-    addStructName im seen (name, entry@(path, _)) = case Map.lookup name seen of
-      Just (other, _) -> throwE (modPath im ++ ": struct " ++ definedInBoth False name other path)
+        pure
+          ( [(name, (modPath dep, TStruct (structKey owner name))) | StructDecl Public name _ <- progStructs (modProgram dep)]
+              ++ [(name, (modPath dep, enumType owner decl)) | decl@(EnumDecl Public name _) <- progEnums (modProgram dep)]
+          )
+      Map.map snd <$> foldM (addTypeName im) Map.empty (concat entries)
+    addTypeName im seen (name, entry@(path, ty)) = case Map.lookup name seen of
+      Just (other, _) -> throwE (modPath im ++ ": " ++ typeKind ty ++ " " ++ definedInBoth False name other path)
       Nothing -> pure (Map.insert name entry seen)
+    -- ソースで定義した構造体・enum の (structKey の名前, 解決済みの型)
+    ownTypes owner prog =
+      [(structKey owner name, TStruct (structKey owner name)) | StructDecl _ name _ <- progStructs prog]
+        ++ [(structKey owner name, enumType owner decl) | decl@(EnumDecl _ name _) <- progEnums prog]
     -- 別ディレクトリの同名のソース（-c でだけ起こる）は、モジュール名では構造体を区別できない
-    addStructs owners (root, path, keys) = foldM add owners keys
+    addTypes owners (root, path, keys) = foldM add owners keys
       where
-        add acc key = case Map.lookup key acc of
-          Just other -> throwE (root ++ ": struct " ++ definedInBoth False key other path)
+        add acc (kind, key) = case Map.lookup key acc of
+          Just other -> throwE (root ++ ": " ++ kind ++ " " ++ definedInBoth False key other path)
           Nothing -> pure (Map.insert key path acc)
     addNames owners (path, names) =
       foldM

@@ -13,7 +13,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.Lazy qualified as TL
 import Driver (BuildOpts (BuildOpts), CodegenInput (CodegenInput), Mode (..), Module (Module), build, setUtf8Encoding)
 import Numeric (showHex)
-import Parser (Expr (..), ExternFn (..), FnDecl (..), ForIter (..), GlobalDecl (..), GlobalKind (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
+import Parser (EnumDecl (..), Expr (..), ExternFn (..), FnDecl (..), ForIter (..), GlobalDecl (..), GlobalKind (..), Pattern (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Token (..), Type, TypeOf (..), Visibility (..), Width (..), parse, tokenize)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, findExecutable, listDirectory)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
@@ -1921,13 +1921,13 @@ main = (setUtf8Encoding >>) . hspec $ do
     let parseProgram src = tokenize src >>= parse
     it "トップレベルはfn定義の列" $
       parseProgram "fn f() -> i64 { 1 }\nfn main() -> i64 { f() }"
-        `shouldBe` Right (Program [] [] [FnDecl Private "f" [] (TyInt Signed W64) ([], Lit 1), FnDecl Private "main" [] (TyInt Signed W64) ([], Call "f" [])] [] [])
+        `shouldBe` Right (Program [] [] [FnDecl Private "f" [] (TyInt Signed W64) ([], Lit 1), FnDecl Private "main" [] (TyInt Signed W64) ([], Call "f" [])] [] [] [])
     it "空のプログラムはfn定義0個（mainの有無はcompile側で検査）" $
-      parseProgram "" `shouldBe` Right (Program [] [] [] [] [])
+      parseProgram "" `shouldBe` Right (Program [] [] [] [] [] [])
     it "トップレベルの文はエラー" $
-      parseProgram "let x = 1;\nfn main() { x }" `shouldBe` Left "expected 'fn', 'const', 'static', 'struct' or 'extern' at top level, got: TLet"
+      parseProgram "let x = 1;\nfn main() { x }" `shouldBe` Left "expected 'fn', 'const', 'static', 'struct', 'enum' or 'extern' at top level, got: TLet"
     it "トップレベルの式はエラー" $
-      parseProgram "fn main() { 1 }\n2" `shouldBe` Left "expected 'fn', 'const', 'static', 'struct' or 'extern' at top level, got: TInt 2"
+      parseProgram "fn main() { 1 }\n2" `shouldBe` Left "expected 'fn', 'const', 'static', 'struct', 'enum' or 'extern' at top level, got: TInt 2"
 
   describe "明示的なmain（compile）" $ do
     let compileSource src = tokenize src >>= parse >>= compileMain
@@ -1997,7 +1997,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       tokenize "import \"lib\n\";" `shouldBe` Right [TImport, TString "lib\n", TSemicolon]
     it "importの列とfn定義の列をパースする" $
       parseProgram "import \"a.sl\";\nimport \"lib/b.sl\";\nfn main() {}"
-        `shouldBe` Right (Program ["a.sl", "lib/b.sl"] [] [FnDecl Private "main" [] TUnit ([], UnitLit)] [] [])
+        `shouldBe` Right (Program ["a.sl", "lib/b.sl"] [] [FnDecl Private "main" [] TUnit ([], UnitLit)] [] [] [])
     it "importの後に;が無いとエラー" $
       parseProgram "import \"a.sl\"\nfn main() {}" `shouldBe` Left "expected ';' after import"
     it "importのパスが文字列リテラルでないとエラー" $
@@ -2584,16 +2584,17 @@ main = (setUtf8Encoding >>) . hspec $ do
               [FnDecl Public "f" [] TUnit ([], UnitLit), FnDecl Private "main" [] TUnit ([], UnitLit)]
               []
               []
+              []
           )
     it "pub staticもPublic" $
       (tokenize "pub static X: i64 = 2;" >>= parse)
-        `shouldBe` Right (Program [] [GlobalDecl Public GStatic "X" (TyInt Signed W64) (Lit 2)] [] [] [])
+        `shouldBe` Right (Program [] [GlobalDecl Public GStatic "X" (TyInt Signed W64) (Lit 2)] [] [] [] [])
     it "pubのあとにfn・const・static以外が続くとエラー" $
-      (tokenize "pub let x = 1;" >>= parse) `shouldBe` Left "expected 'fn', 'const', 'static' or 'struct' after pub"
+      (tokenize "pub let x = 1;" >>= parse) `shouldBe` Left "expected 'fn', 'const', 'static', 'struct' or 'enum' after pub"
     it "pub importはエラー" $
-      (tokenize "pub import \"a.sl\";\nfn main() {}" >>= parse) `shouldBe` Left "expected 'fn', 'const', 'static' or 'struct' after pub"
+      (tokenize "pub import \"a.sl\";\nfn main() {}" >>= parse) `shouldBe` Left "expected 'fn', 'const', 'static', 'struct' or 'enum' after pub"
     it "末尾のpubはエラー" $
-      (tokenize "fn main() {}\npub" >>= parse) `shouldBe` Left "expected 'fn', 'const', 'static' or 'struct' after pub"
+      (tokenize "fn main() {}\npub" >>= parse) `shouldBe` Left "expected 'fn', 'const', 'static', 'struct' or 'enum' after pub"
 
   describe "pub（codegen）" $ do
     it "公開するfnにだけ.globlを付ける" $ do
@@ -6574,7 +6575,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       "fn main() { String::foo(); }" `failsWith` "no function named foo for type String"
       "fn main() { Foo::new(); }" `failsWith` "no associated function: Foo::new"
       "fn main() { String::from(); }" `failsWith` "wrong number of arguments for String::from: expected 1, found 0"
-      "fn main() { String::x; }" `failsWith` "expected function call after String::"
+      "fn main() { String::x; }" `failsWith` "undeclared enum: String"
       "fn main() { \"a\".as_str(); }" `failsWith` "no method named as_str for type &str"
       "fn main() { let s = String::new(); s.to_string(); }" `failsWith` "no method named to_string for type String"
       "fn main() { let s = String::new(); s.clone(); }" `failsWith` "no method named clone for type String"
@@ -7180,6 +7181,170 @@ main = (setUtf8Encoding >>) . hspec $ do
         )
         `shouldReturn` (ExitSuccess, "b!acakjyqtutu\n")
 
+  describe "enum・match（字句・構文）" $ do
+    let parseSrc src = tokenize src >>= parse
+        mainTail src = (\p -> [e | FnDecl _ "main" _ _ (_, e) <- progFns p]) <$> parseSrc ("fn main() {\n" ++ src ++ "\n}")
+        arm pats e = (pats, ([], e))
+        a = PVariant "C" "A"
+        b = PVariant "C" "B"
+    it "定義（pub・末尾の ,）" $
+      fmap progEnums (parseSrc "enum C { A, B }\npub enum D { X, }") `shouldBe` Right [EnumDecl Private "C" ["A", "B"], EnumDecl Public "D" ["X"]]
+    it "値は条件式の中にも書ける" $
+      mainTail "if c == C::A { }" `shouldBe` Right [If [(Eq (Var "c") (PathVar "C" "A"), ([], UnitLit))] Nothing]
+    it "match（, の有無・|・_・ブロックの腕）" $ do
+      mainTail "match c { C::A => 1, C::B => 2, }" `shouldBe` Right [Match (Var "c") [arm [a] (Lit 1), arm [b] (Lit 2)]]
+      mainTail "match c { C::A | C::B => { 1 } _ => { 2 }, }" `shouldBe` Right [Match (Var "c") [arm [a, b] (Lit 1), arm [PWild] (Lit 2)]]
+      mainTail "match c { C::A => if x { 1 } else { 2 } C::B => match d { _ => 3 } }"
+        `shouldBe` Right [Match (Var "c") [arm [a] (If [(Var "x", ([], Lit 1))] (Just ([], Lit 2))), arm [b] (Match (Var "d") [arm [PWild] (Lit 3)])]]
+    it "文の位置の match は ; を省略できる" $
+      (\p -> [length ss | FnDecl _ "main" _ _ (ss, _) <- progFns p]) <$> parseSrc "fn main() { match c { _ => () } match c { _ => 1 }; let x = match c { _ => 1 }; x }" `shouldBe` Right [3]
+    it "誤った構文" $
+      mapM_
+        (\(src, msg) -> mainTail src `shouldBe` Left msg)
+        [ ("let x = match c { Red => 1 };", "expected pattern (Enum::Variant or _), got: Red"),
+          ("let x = match c { 1 => 1 };", "expected pattern (Enum::Variant or _), got: TInt 1"),
+          ("let x = match c { C::A => 1 C::B => 2 };", "expected ',' or '}' after match arm, got: TIdent \"C\""),
+          ("let x = match P { x: 1 } { _ => 1 };", "struct literal is not allowed in condition (surround it with parentheses)"),
+          ("let x = C::;", "expected name after C::"),
+          ("let match = 1;", "expected identifier, got: TMatch")
+        ]
+    it "誤った定義" $ do
+      parseSrc "enum E { }" `shouldBe` Left "empty enum is not supported: E"
+      parseSrc "enum i64 { A }" `shouldBe` Left "cannot redefine built-in type: i64"
+
+  describe "enum・match（compile）" $ do
+    let mainInstrs src = (\(_, _, instrs) -> instrs) <$> (tokenize ("enum C { A, B, D }\n" ++ src) >>= parse >>= compileMain)
+    it "値はタグで、対象は1回だけ評価し、最後の腕は比べない" $
+      mainInstrs "fn main() -> i64 { match C::B { C::A => 10, C::B => 20, C::D => 30 } }"
+        `shouldBe` Right
+          [ Push 1,
+            Store W32 (-4),
+            Load W32 (-4),
+            Push 0,
+            ICmpEq,
+            JmpIfZero ".Lif_next2",
+            Push 10,
+            Jmp ".Lif_end1",
+            Label ".Lif_next2",
+            Load W32 (-4),
+            Push 1,
+            ICmpEq,
+            JmpIfZero ".Lif_next3",
+            Push 20,
+            Jmp ".Lif_end1",
+            Label ".Lif_next3",
+            Push 30,
+            Label ".Lif_end1",
+            Label ".Lfn_end0"
+          ]
+    it "const・static の初期値と配列の長さ" $
+      (cmStatics <$> (tokenize "enum C { A, B, D }\nconst K: C = C::D;\nconst N: usize = C::D as usize + 1;\nstatic S: C = K;\nstatic T: [C; N] = [C::B, C::A, K];\nstatic E: [bool; C::B as usize] = [K == C::D];" >>= parse >>= compile testModule noImports))
+        `shouldBe` Right
+          [ ("_SL4main1S", 4, [SVal W32 (SInt 2)]),
+            ("_SL4main1T", 4, [SVal W32 (SInt 1), SVal W32 (SInt 0), SVal W32 (SInt 2)]),
+            ("_SL4main1E", 4, [SVal W32 (SInt 1)])
+          ]
+
+  describe "enum・match（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+        decls = "enum C { A, B, D }\nenum L { A, B }\nstruct P { x: i64 }\n"
+        body `failsWith` msg = compileSource (decls ++ "fn f(c: C, p: &C) -> i64 {\n" ++ body ++ "\n}\nfn main() {}") `shouldBe` Left msg
+        item `declFails` msg = compileSource (decls ++ item ++ "\nfn main() {}") `shouldBe` Left msg
+    it "網羅性" $ do
+      "match c { C::A => 1 }" `failsWith` "non-exhaustive patterns: C::B, C::D not covered"
+      "match p { C::A | C::B => 1 }" `failsWith` "non-exhaustive patterns: C::D not covered"
+      "match c { }" `failsWith` "non-exhaustive patterns: C::A, C::B, C::D not covered"
+    it "到達しないパターン" $ do
+      "match c { C::A => 1, C::A => 2, _ => 3 }" `failsWith` "unreachable pattern: C::A"
+      "match c { C::A | C::A => 1, _ => 3 }" `failsWith` "unreachable pattern: C::A"
+      "match c { _ => 1, C::A => 2 }" `failsWith` "unreachable pattern: C::A"
+      "match c { C::A | C::B | C::D => 1, _ => 2 }" `failsWith` "unreachable pattern: _"
+      "match c { _ | _ => 2 }" `failsWith` "unreachable pattern: _"
+    it "パターン・値の enum と列挙子" $ do
+      "match c { L::A => 1, _ => 2 }" `failsWith` "type mismatch: expected C, found L"
+      "match c { C::X => 1, _ => 2 }" `failsWith` "no variant named X for enum C"
+      "let x = C::X; 1" `failsWith` "no variant named X for enum C"
+      "let x = Z::A; 1" `failsWith` "undeclared enum: Z"
+      "let x = P::A; 1" `failsWith` "undeclared enum: P"
+      "let x: [i64; C::X as usize] = [1]; 1" `failsWith` "no variant named X for enum C"
+      "let x: C = L::A; 1" `failsWith` "type mismatch: expected C, found L"
+      "let x = C { x: 1 }; 1" `failsWith` "expected struct, found enum: C"
+      "let x = C::A(1); 1" `failsWith` "no associated function: C::A"
+    it "対象にできる型" $ do
+      "match 1 { _ => 1 }" `failsWith` "cannot match on a value of type i64 (only enums are supported)"
+      "let q = &p; match q { _ => 1 }" `failsWith` "cannot match on a value of type &&C (only enums are supported)"
+    it "腕の型" $ do
+      "match c { C::A => 1, _ => true }" `failsWith` "type mismatch: expected i64, found bool"
+      "let x = match c { C::A => 1i32, _ => 1i64 }; 1" `failsWith` "type mismatch: i32 and i64"
+      "match c { _ => 1 } let y = 1; y" `failsWith` "type mismatch: expected (), found integer literal"
+    it "比較・変換" $ do
+      "if c < C::A { } 1" `failsWith` "enums can only be compared with == and !="
+      "if c == L::A { } 1" `failsWith` "type mismatch: C and L"
+      "if c == 1 { } 1" `failsWith` "type mismatch: expected C, found integer literal"
+      "let x = c + 1; 1" `failsWith` "type mismatch: expected C, found arithmetic expression"
+    it "必ず抜ける match だけが、末尾の値を省ける" $ do
+      compileSource (decls ++ "fn f(c: C) -> i64 { match c { C::A => { return 1; } _ => { return 2; } } }\nfn g(c: C) -> i64 { match c { C::A => { return 1; } _ => { return 2; } }; }\nfn main() {}") `shouldBe` Right ()
+      "match c { C::A => { return 1; } _ => { } }" `failsWith` "type mismatch: expected i64, found ()"
+    it "定義の重複" $ do
+      "enum E { A, A }" `declFails` "variant already declared: A (E)"
+      "enum C { X }" `declFails` "enum already declared: C"
+      "enum P { X }" `declFails` "name already declared: P"
+    it "書けない場所" $ do
+      "extern \"C\" { fn f(c: C); }" `declFails` "type not allowed in extern function signature: C (f)"
+      "extern \"C\" { fn f() -> C; }" `declFails` "type not allowed in extern function signature: C (f)"
+      "pub fn g(c: &C) {}" `declFails` "private enum in public interface: C (g)"
+      compileSource "enum C { A }\nfn main() -> C { C::A }" `shouldBe` Left "invalid return type for main: C"
+
+  describe "compile + codegen + gcc（enum・match の結合テスト）" $ do
+    it "sample/samp083-0.sl" $
+      (readFile "sample/samp083-0.sl" >>= compileSourceAndRun) `shouldReturn` "15"
+    it "対象を1回だけ評価し、入れ子・ループ・途中で抜ける形が動く" $
+      compileSourceAndRun
+        ( "enum C { A, B, D }\nstatic N: i64 = 0;\nfn next() -> C { N = N + 1; if N == 1 { C::A } else if N == 2 { C::B } else { C::D } }\n"
+            ++ "fn two(a: C, b: C) -> i64 { match a { C::A => match b { C::A => 1, _ => 2 }, C::B => { match b { C::D => { return 3; } _ => 4 } } C::D => 5 } }\n"
+            ++ "fn loops() -> i64 { let t = 0; for i in 0..9 { t = t * 10 + match next() { C::A => { continue; } C::B => 7, C::D => { break; } }; } t }\n"
+            ++ "fn main() -> bool { loops() == 7 && N == 3 && two(C::A, C::A) == 1 && two(C::A, C::D) == 2 && two(C::B, C::D) == 3 && two(C::B, C::A) == 4 && 1 + two(C::D, C::A) == 6 }"
+        )
+        `shouldReturn` "true"
+    it "フィールド・要素・ポインタ・static・const・比較・変換" $
+      compileSourceAndRun
+        ( "enum C { A, B, D }\nstruct P { t: u8, c: C, u: u8, cs: [C; 2] }\nconst K: C = C::D;\nstatic S: C = C::B;\nstatic T: [P; 2] = [P { t: 1, c: C::D, u: 2, cs: [C::A, K] }; 2];\n"
+            ++ "fn set(p: &C, c: C) { *p = c; }\nfn many(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, x: C, y: C) -> i64 { x as i64 * 10 + y as i64 }\n"
+            ++ "fn main() -> bool { set(&S, K); set(&T[1].cs[0], C::B); let a = [C::A, C::B]; let b = a; b[1] = C::D; let s: &[C] = &a;\n"
+            ++ "S == C::D && T[1].cs == [C::B, C::D] && T[0].cs != T[1].cs && T[0].c == K && T[1].u == 2 && a != b && s != &b && a[1] as u8 == 1u8 && (C::D as usize) < 3 && many(1, 2, 3, 4, 5, 6, C::D, C::B) == 21 && &S != &T[0].c }"
+        )
+        `shouldReturn` "true"
+    it "配列・構造体・&str を返す match" $
+      compileSourceAndRun
+        ( "enum C { A, B }\nstruct P { x: i64, y: [i64; 2] }\nfn p(c: C) -> P { match c { C::A => P { x: 1, y: [2, 3] }, C::B => { return P { x: 4, y: [5, 6] }; } } }\n"
+            ++ "fn name(c: &C) -> &str { match c { C::A => \"a\", C::B => \"bb\" } }\n"
+            ++ "fn main() -> bool { let c = C::B; let a = match c { C::A => [1, 2], C::B => [3u8, 4] }; let s: &[u8] = match c { C::A => &a[..1], C::B => &a }; a = match c { C::B => [a[1], a[0]], _ => a };\n"
+            ++ "p(C::A).y[1] == 3 && p(c).x == 4 && name(&c) == \"bb\" && s.len() == 2 && a == [4, 3] && a == match c { _ => [4, 3] } }"
+        )
+        `shouldReturn` "true"
+    it "String を返す match に、誤りも解放漏れも無い" $
+      runValgrind
+        ( "enum C { A, B, D }\nstruct N { s: String, c: C }\nfn mk(s: &str) -> String { s.to_string() }\nfn kind(s: &String) -> C { if s.len() == 1 { C::A } else if s.len() == 2 { C::B } else { C::D } }\n"
+            ++ "fn f(s: &str) -> String { let n = N { s: mk(s), c: kind2(mk(s)) }; let r = match n.c { C::A => n.s, C::B => { let t = mk(\"t\"); t + n.s.as_str() } C::D => { return n.s; } }; match kind2(mk(s)) { C::A => { r.push('!'); } _ => { r = mk(\"z\") + r.as_str(); } } r }\n"
+            ++ "fn kind2(s: String) -> C { kind(&s) }\n"
+            ++ "fn main() -> String { let o = mk(\"\"); o.push_str(f(\"x\").as_str()); o.push_str(f(\"yy\").as_str()); o.push_str(f(\"www\").as_str()); o }\n"
+        )
+        `shouldReturn` (ExitSuccess, "x!ztyywww\n")
+    it "pub enum と、別々のソースの同名の enum" $ do
+      let lib = ("a.sl", "pub enum C { A, B }\nenum Hid { X, Y }\npub struct P { pub c: C, h: Hid }\npub static LAST: C = C::B;\npub fn make() -> P { P { c: C::B, h: Hid::Y } }\npub fn num(p: &P) -> i64 { match p.h { Hid::X => 1, Hid::Y => 2 } }\n")
+          other = ("b.sl", "import \"a.sl\";\npub enum D { Z }\npub fn via() -> C { C::A }\n")
+          buildIn srcs = withSources srcs $ \dir -> do
+            r <- build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing)
+            case r of
+              Left e -> pure (Left (drop (length dir + 1) e))
+              Right () -> Right <$> readProcess (dir </> "prog") [] ""
+      buildIn [lib, ("main.sl", "import \"a.sl\";\nenum Hid { Q }\nstatic T: [i64; C::B as usize + 1] = [5, 6];\nfn main() -> i64 { let p = make(); let n = match p.c { C::A => 1, C::B => T[1] }; if LAST == p.c && Hid::Q == Hid::Q { n * 10 + num(&p) } else { 0 } }")]
+        `shouldReturn` Right "62\n"
+      buildIn [lib, other, ("main.sl", "import \"b.sl\";\nenum C { A }\nfn main() -> i64 { match via() { _ => 3 } }")] `shouldReturn` Right "3\n"
+      buildIn [lib, other, ("main.sl", "import \"b.sl\";\nenum C { A }\nfn main() -> i64 { match via() { C::A => 3 } }")] `shouldReturn` Left "main.sl: type mismatch: expected a::C, found C"
+      buildIn [lib, ("main.sl", "import \"a.sl\";\nenum C { A }\nfn main() {}")] `shouldReturn` Left "main.sl: enum already declared in imported file: C"
+      buildIn [lib, ("main.sl", "import \"a.sl\";\nfn main() { let h = Hid::X; }")] `shouldReturn` Left "main.sl: undeclared enum: Hid"
+
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"
@@ -7223,7 +7388,7 @@ codegenMain fns finalType mainInstrs = codegen [] [] fns (Just (finalType, mainI
 
 -- パース結果を (main以外のfn定義, mainの文の列, mainの末尾式) に分解する（main が無ければテスト失敗）
 splitMain :: Program -> ([FnDecl], [Stmt], Expr)
-splitMain (Program _ _ prog _ _) =
+splitMain (Program _ _ prog _ _ _) =
   case [body | FnDecl _ "main" _ _ body <- prog] of
     [(stmts, e)] -> ([d | d@(FnDecl _ name _ _ _) <- prog, name /= "main"], stmts, e)
     _ -> error "splitMain: expected exactly one main"
@@ -7237,7 +7402,7 @@ compileAndRun retTy expr =
   withSystemTempDirectory "hs006" $ \tmpDir -> do
     let asmPath = tmpDir </> "out.s"
         binPath = tmpDir </> "out"
-    case compileMain (Program [] [] [FnDecl Private "main" [] retTy ([], expr)] [] []) of
+    case compileMain (Program [] [] [FnDecl Private "main" [] retTy ([], expr)] [] [] []) of
       Left err -> error ("compile failed: " ++ err)
       Right (fns, finalType, instrs) -> do
         writeFile asmPath (codegenMain fns finalType instrs)

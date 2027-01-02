@@ -119,6 +119,7 @@ epilogue TOwnedStr =
     "    ret"
   ]
 epilogue (TStruct _) = error "epilogue: struct type cannot be the return type of main"
+epilogue (TEnum _ _) = error "epilogue: enum type cannot be the return type of main"
 -- main の戻り値にスライスは使えない（buildFnSigs でエラーになる）
 epilogue (TSlice _) = error "epilogue: slice type cannot be the return type of main"
 -- &str は printf("%.*s\n", 長さ, 先頭ポインタ) で表示する（操作スタックの最上段が長さ、その下が先頭ポインタ）
