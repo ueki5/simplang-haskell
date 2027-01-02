@@ -267,6 +267,7 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- TDataEnum は、値を持つ列挙子のある enum。中身は TEnum と同じで、構造体と同じくメモリ上で扱い、配置は Structs で引く（docs/step084.md 1.2）。
 -- パース時には構造体と区別できないので TStruct とし、compile 側で型を解決するときに TEnum・TDataEnum にする（docs/step083.md）
 -- TOption T は組み込みの Option<T>。列挙子 None・Some(T) を持つ enum として、TDataEnum と同じくメモリ上で扱う（docs/step085.md）
+-- TVec T は組み込みの Vec<T>（ヒープ上の可変長の配列。先頭ポインタ・長さ・容量の 24 バイトで、TOwnedStr と同じ扱い。docs/step087.md）
 -- TUnit はユニット型 `()`（値は `()` のみ。実行時は bool と同じく32bitスロットに常に0を格納する）
 -- TSlice T はスライス `&[T]`（先頭ポインタと長さの組。`[T]` 単独の型は持たない）
 -- 配列の長さの表現 n でパラメータ化している。ソース上の型（TypeExpr）は長さを定数式のまま持ち、
@@ -274,7 +275,7 @@ data Signedness = Signed | Unsigned deriving (Show, Eq)
 -- TChar は char（Unicode のスカラー値。整数型ではないので intRepr は Nothing。docs/step073.md 1.1）
 -- TStr は &str（UTF-8 のバイト列への参照。先頭ポインタとバイト長の組で、&[u8] と同じ表現の別の型。str 単独の型は持たない）
 -- TOwnedStr は String（ヒープ上の文字列。先頭ポインタ・長さ・容量の 24 バイトで、配列・構造体と同じくメモリ上で扱う。docs/step078.md）
-data TypeOf n = TyInt Signedness Width | TUsize | TBool | TChar | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TOwnedStr | TStruct String | TEnum String [String] | TDataEnum String [String] | TOption (TypeOf n)
+data TypeOf n = TyInt Signedness Width | TUsize | TBool | TChar | TUnit | TPtr (TypeOf n) | TArray (TypeOf n) n | TSlice (TypeOf n) | TStr | TOwnedStr | TStruct String | TEnum String [String] | TDataEnum String [String] | TOption (TypeOf n) | TVec (TypeOf n)
   deriving (Show, Eq, Functor, Foldable, Traversable)
 
 -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラルで使う）
@@ -901,9 +902,10 @@ parseType ty = Right (TStruct ty)
 -- 型引数を1つ取る組み込みの型（引数の型から型を作る関数）
 genericType :: String -> Maybe (TypeOf n -> TypeOf n)
 genericType "Option" = Just TOption
+genericType "Vec" = Just TVec
 genericType _ = Nothing
 
--- type ::= 'Option' '<' type '>' | '&' 'str' | '&' '[' type ']' | '&' type | '[' type ';' expr ']' | '(' ')' | IDENT（IDENTは parseType でベース型に変換する）
+-- type ::= ('Option' | 'Vec') '<' type '>' | '&' 'str' | '&' '[' type ']' | '&' type | '[' type ';' expr ']' | '(' ')' | IDENT（IDENTは parseType でベース型に変換する）
 parseTypeAnnotation :: [Token] -> ParseResult TypeExpr
 parseTypeAnnotation (TLParen : TRParen : rest) = Right (TUnit, rest)
 -- &str（str は予約語にせず、& の直後にあるときだけ型名とみなす）

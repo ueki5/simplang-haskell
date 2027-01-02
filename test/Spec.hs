@@ -7708,7 +7708,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       (jumps <$> instrsOf "o.unwrap();") `shouldBe` Right [()]
       (jumps <$> instrsOf "o.unwrap_or(2); o.is_some();") `shouldBe` Right []
     it "get は範囲を検査してタグを作る" $
-      ((\is -> [e | IStrGet e <- is]) <$> instrsOf "s.get(0..1); s.get(..=0); s.get(0..);") `shouldBe` Right [Just ExclusiveEnd, Just InclusiveEnd, Nothing]
+      ((\is -> [e | ISliceGet e SliceStr <- is]) <$> instrsOf "s.get(0..1); s.get(..=0); s.get(0..);") `shouldBe` Right [Just ExclusiveEnd, Just InclusiveEnd, Nothing]
 
   describe "Option・enum・match のメソッドと String（意味論エラー）" $ do
     let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
@@ -7727,7 +7727,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       "[1].find(\"a\"); 0" `failsWith` "no method named find for type [i64; 1]"
       "t.get(1); 0" `failsWith` "get expects a range: s.get(a..b)"
       "s.get(); 0" `failsWith` "get expects a range: s.get(a..b)"
-      "[1, 2].get(0..1); 0" `failsWith` "no method named get for type [i64; 2]"
+      "1.get(0..1); 0" `failsWith` "no method named get for type integer literal"
       "o.get(0..1); 0" `failsWith` "no method named get for type Option<i64>"
     it "型" $ do
       "None.unwrap()" `failsWith` "cannot infer type of None (add a type annotation)"
@@ -7826,6 +7826,156 @@ main = (setUtf8Encoding >>) . hspec $ do
       fails "let o: Option<String> = None; let x = 1 + o.unwrap().len();" `shouldReturn` unwrapFailure
       fails "\"あ\".get(0..1).unwrap();" `shouldReturn` unwrapFailure
       fails "let z = 0; Some(1).unwrap_or(1 / z);" `shouldReturn` (ExitFailure 1, "division by zero\n")
+
+  describe "可変長の配列 Vec（parse）" $ do
+    let typeOf ty = case tokenize ("fn f(x: " ++ ty ++ ") {} fn main() {}") >>= parse of
+          Right prog | (FnDecl _ _ [(_, parsed)] _ _ : _) <- progFns prog -> Right parsed
+          Right _ -> Left "unexpected form"
+          Left err -> Left err
+    it "型" $ do
+      typeOf "Vec<i64>" `shouldBe` Right (TVec (TyInt Signed W64))
+      typeOf "&Vec<Option<&u8>>" `shouldBe` Right (TPtr (TVec (TOption (TPtr (TyInt Unsigned W8)))))
+      typeOf "Vec<Vec<i64>>" `shouldBe` Right (TVec (TVec (TyInt Signed W64)))
+    it "誤った形" $ do
+      typeOf "Vec" `shouldBe` Left "missing type argument: Vec<T>"
+      typeOf "Vec<i64, i64>" `shouldBe` Left "expected TGt, got: TComma"
+
+  describe "可変長の配列 Vec（compile）" $ do
+    let instrsOf body = (\(_, _, is) -> is) <$> (tokenize ("fn main() { let v = Vec::from([1i32, 2]); let a = [1, 2]; " ++ body ++ " }") >>= parse >>= compileMain)
+        calls is = [f | ICall f _ _ <- is, f `elem` [".Lbuf_append", ".Lbuf_clone"]]
+    it "作成・コピーと追記は String と同じランタイムの関数を呼ぶ" $ do
+      (calls <$> instrsOf "") `shouldBe` Right [".Lbuf_clone"]
+      (calls <$> instrsOf "let w = v; w.push(3);") `shouldBe` Right [".Lbuf_clone", ".Lbuf_clone", ".Lbuf_append"]
+    it "一時値は複製しない" $
+      (calls <$> instrsOf "let w = Vec::from([1]); w = { let t = Vec::from([2]); t };") `shouldBe` Right (replicate 3 ".Lbuf_clone")
+    it "get(a..b) は要素の大きさで範囲を検査する" $
+      ((\is -> [(e, u) | ISliceGet e u <- is]) <$> instrsOf "v.get(0..1); v.get(1..); a.get(..=1);")
+        `shouldBe` Right [(Just ExclusiveEnd, SliceElems 4), (Nothing, SliceElems 4), (Just InclusiveEnd, SliceElems 8)]
+
+  describe "可変長の配列 Vec（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+        decls = "struct P { s: String }\nstruct Q { v: Vec<i64> }\nfn mk() -> Vec<i64> { Vec::from([1, 2]) }\n"
+        body `failsWith` msg = compileSource (decls ++ "fn f(v: Vec<i64>, p: &Vec<i64>, q: Q) {\n" ++ body ++ "\n}\nfn main() {}") `shouldBe` Left msg
+        item `declFails` msg = compileSource (decls ++ item ++ "\nfn main() {}") `shouldBe` Left msg
+    it "ヒープを持つ要素" $ do
+      "let x: Vec<String> = Vec::new();" `failsWith` "Vec of heap-owning type is not supported: Vec<String>"
+      "let x: Vec<Vec<i64>> = Vec::new();" `failsWith` "Vec of heap-owning type is not supported: Vec<Vec<i64>>"
+      "Vec::from([String::new()]);" `failsWith` "Vec of heap-owning type is not supported: Vec<String>"
+      "fn g(x: &Vec<P>) {}" `declFails` "Vec of heap-owning type is not supported: Vec<P>"
+      "struct Tree { kids: Vec<Tree> }" `declFails` "Vec of heap-owning type is not supported: Vec<Tree>"
+    it "要素の型が決まらない" $ do
+      "let x = Vec::new();" `failsWith` "cannot infer element type of Vec (add a type annotation)"
+      "let x = Vec::new(); x.push(1);" `failsWith` "cannot infer element type of Vec (add a type annotation)"
+      "let x = Some(Vec::new());" `failsWith` "cannot infer element type of Vec (add a type annotation)"
+    it "作り方・メソッドと型" $ do
+      "Vec::from(1);" `failsWith` "type mismatch: expected array or slice, found integer literal"
+      "let x: Vec<i64> = Vec::new(1);" `failsWith` "wrong number of arguments for Vec::new: expected 0, found 1"
+      "let x: Vec<i64> = Vec::foo();" `failsWith` "no function named foo for type Vec"
+      "let x: Vec<i32> = v;" `failsWith` "type mismatch: expected Vec<i32>, found Vec<i64>"
+      "v.push();" `failsWith` "wrong number of arguments for push: expected 1, found 0"
+      "v.push(true);" `failsWith` "type mismatch: expected i64, found bool"
+      "v.foo();" `failsWith` "no method named foo for type Vec<i64>"
+      "[1].push(1);" `failsWith` "no method named push for type [i64; 1]"
+      "v.get();" `failsWith` "wrong number of arguments for get: expected 1, found 0"
+      "v.get(true);" `failsWith` "type mismatch: expected usize, found bool"
+      "v[1i32];" `failsWith` "type mismatch: expected usize, found i32"
+      "for x in v { }" `failsWith` "cannot iterate over Vec<i64> by value (use & to iterate over references)"
+    it "比較" $ do
+      "v < v;" `failsWith` "Vec can only be compared with == and !="
+      "let a = [1]; v == &a;" `failsWith` "type mismatch: Vec<i64> and &[i64; 1]"
+      "let x = Vec::from([\"a\"]); x == x;" `failsWith` "cannot compare Vec<&str> (elements of type &str cannot be compared)"
+    it "置けない場所" $ do
+      "const C: Vec<i64> = Vec::new();" `declFails` "invalid type for constant: C"
+      "static C: Vec<i64> = Vec::from([1]);" `declFails` "initializer of C is not a constant expression (only Vec::new() is allowed)"
+      "extern \"C\" { fn g(x: Vec<i64>); }" `declFails` "type not allowed in extern function signature: Vec<i64> (g)"
+      "struct Vec { a: i64 }" `declFails` "cannot redefine built-in type: Vec"
+      compileSource "fn main() -> Vec<i64> { Vec::new() }" `shouldBe` Left "invalid return type for main: Vec<i64>"
+    it "書き換えられない Vec" $ do
+      "mk().push(1);" `failsWith` "cannot modify a temporary value"
+      "mk().pop();" `failsWith` "cannot modify a temporary value"
+      "for x in &v { v.push(1); }" `failsWith` "cannot modify v while iterating over it"
+      "for x in &v[1..] { v.pop(); }" `failsWith` "cannot modify v while iterating over it"
+      "for x in v.as_slice() { v = Vec::new(); }" `failsWith` "cannot modify v while iterating over it"
+      "for x in &q.v { q.v.push(1); }" `failsWith` "cannot modify q.v while iterating over it"
+    it "先に無くなる値を指すもの" $ do
+      "fn g() -> &i64 { let w = mk(); &w[0] }" `declFails` "cannot return reference to local variable: w"
+      "fn g() -> &[i64] { let w = mk(); &w }" `declFails` "cannot return reference to local variable: w"
+      "fn g() -> &[i64] { let w = mk(); w.as_slice() }" `declFails` "cannot return reference to local variable: w"
+      "fn g() -> Option<&i64> { let w = mk(); w.get(0) }" `declFails` "cannot return reference to local variable: w"
+      "let x = mk().as_slice();" `failsWith` "cannot keep reference to a temporary value"
+      "let x = mk().get(0);" `failsWith` "cannot keep reference to a temporary value"
+      "let x = { let w = mk(); &w[0] };" `failsWith` "cannot keep reference to local variable outside its block: w"
+      "let x = { let w = mk(); w.get(0).unwrap() };" `failsWith` "cannot keep reference to local variable outside its block: w"
+
+  describe "compile + codegen + gcc（可変長の配列 Vec の結合テスト）" $ do
+    it "sample/samp087-0.sl" $
+      (readFile "sample/samp087-0.sl" >>= compileSourceAndRun) `shouldReturn` "42"
+    it "いろいろな要素・置き場所と、添字の中での追記に、誤りも解放漏れも無い" $
+      runValgrind
+        ( "struct P { x: i64, c: u8 }\n"
+            ++ "struct Q { v: Vec<i64>, n: i64 }\n"
+            ++ "struct N { v: i64, next: Option<&N> }\n"
+            ++ "enum E { A, B(Vec<u8>), C(P) }\n"
+            ++ "static S: Vec<i64> = Vec::new();\n"
+            ++ "static F: i64 = 0;\n"
+            ++ "fn add(v: &Vec<i64>) -> usize { for i in 0..40 { v.push(i); } F = F + 1; 1 }\n"
+            ++ "fn sum(a: &[i64]) -> i64 { let s = 0; for x in a { s = s + *x; } s }\n"
+            ++ "fn mk(n: i64) -> Vec<i64> { let v: Vec<i64> = Vec::new(); for i in 0..n { v.push(i); } v }\n"
+            ++ "fn chg(v: Vec<i64>) -> Vec<i64> { v.push(100); if v.len() > 3 { return v; } v[0] = 9; v }\n"
+            ++ "fn first(v: &Vec<i64>) -> Option<&i64> { v.get(0) }\n"
+            ++ "fn early(n: i64) -> i64 { let v = mk(5); let w = if n == 1 { return 1; } else { mk(2) }; for i in 0..3 { let t = mk(i); if t.len() == 2 { return sum(&t) + w.len() as i64; } } 0 }\n"
+            ++ "fn main() -> bool {\n"
+            ++ "  let a = Vec::from([1, 2, 3]); let b = a; b.push(4); a[0] = 10; let u: Vec<u8> = Vec::from([1, 2]); u.push(3);\n"
+            ++ "  let r1 = a.len() == 3 && b.len() == 4 && b[0] == 1 && a[0] == 10 && u == Vec::from([1u8, 2, 3]) && a != b && u[2] == 3;\n"
+            ++ "  let c = mk(1); let y = c[add(&c)]; let c2 = mk(1); c2[{ add(&c2); 2 }] = { add(&c2); 7 }; let z = mk(1); let zs = z.get({ add(&z); 3 }); let c4 = mk(2); let w = c4[{ add(&c4); 1 }..{ add(&c4); 3 }][1];\n"
+            ++ "  let r2 = y == 0 && c.len() == 41 && c2[2] == 7 && *zs.unwrap() == 2 && w == 0 && F == 6;\n"
+            ++ "  let p = Vec::from([P { x: 1, c: 2 }; 2]); p.push(P { x: 5, c: 9 }); p.push(p[2]); p[0].x = 7; match p.get(1) { Some(q) => { q.x = 20; } None => { } } let q = p.pop().unwrap();\n"
+            ++ "  let r3 = p.len() == 3 && p[0].x + p[1].x == 27 && q.x == 5 && q.c == 9 && p[2].c == 9 && p.get(3).is_none() && p.get(1).unwrap().x == 20;\n"
+            ++ "  let arr: Vec<[u8; 3]> = Vec::new(); for i in 0..20 { arr.push([i as u8, 1, 2]); } let st = Vec::from([\"ab\", \"c\"]); st.push(\"def\"); let un: Vec<()> = Vec::new(); un.push(()); let os = Vec::from([Some(1), None]); os.push(Some(5)); let ps = Vec::from([&a[1], &b[3]]); let bs: Vec<bool> = Vec::new(); bs.push(true); let cs = Vec::from(['a', 'あ']);\n"
+            ++ "  let r4 = arr[19][0] == 19 && arr.get(7).unwrap()[0] == 7 && st[2] == \"def\" && st[1].len() == 1 && un.pop().unwrap() == () && un.pop().is_none() && os[2].unwrap() == 5 && os[1].is_none() && *ps[0] + *ps[1] == 6 && bs[0] && cs.pop().unwrap() == 'あ';\n"
+            ++ "  let s = Q { v: mk(3), n: 1 }; let s2 = s; s2.v.push(8); let vs = [mk(1), mk(2)]; vs[1].push(3); vs[0] = vs[1]; let o = Some(mk(4)); let e = E::B(Vec::from([7, 8])); S.push(3); S.push(4); let s3 = S; S = Vec::new(); let e2 = e;\n"
+            ++ "  let r5 = s.v.len() == 3 && s2.v[3] == 8 && vs[0].len() == 3 && vs[0] == vs[1] && o.unwrap().len() == 4 && match &e2 { E::B(k) => k[1] == 8, _ => false } && s3.len() == 2 && S.len() == 0;\n"
+            ++ "  let r6 = sum(&a) == 15 && sum(a.as_slice()) == 15 && sum(&a[1..]) == 5 && sum(mk(4).as_slice()) == 6 && mk(3)[2] == 2;\n"
+            ++ "  r1 && r2 && r3 && r4 && r5 && r6 }"
+        )
+        `shouldReturn` (ExitSuccess, "true\n")
+    it "値渡し・値返し・途中で抜ける形と get に、誤りも解放漏れも無い" $
+      runValgrind
+        ( "fn mk(n: i64) -> Vec<i64> { let v: Vec<i64> = Vec::new(); for i in 0..n { v.push(i); } v }\n"
+            ++ "fn sum(a: &[i64]) -> i64 { let s = 0; for x in a { s = s + *x; } s }\n"
+            ++ "fn chg(v: Vec<i64>) -> Vec<i64> { v.push(100); if v.len() > 3 { return v; } v[0] = 9; v }\n"
+            ++ "fn first(v: &Vec<i64>) -> Option<&i64> { v.get(0) }\n"
+            ++ "fn pp(v: &Vec<i64>) -> i64 { v.push(1); v[0] = 5; v.pop().unwrap() + v[0] + v.len() as i64 + sum(v) + sum(&v[..1]) }\n"
+            ++ "fn early(n: i64) -> i64 { let v = mk(5); let w = if n == 1 { return 1; } else { mk(2) }; for i in 0..3 { let t = mk(i); if t.len() == 2 { return sum(&t) + w.len() as i64; } } 0 }\n"
+            ++ "fn main() -> bool {\n"
+            ++ "  let a = mk(3); let b = chg(a); let c = chg(Vec::from([1])); let x = Some(&a); let sl = &a[..]; let arr = [5, 6, 7]; let n = 0usize;\n"
+            ++ "  let d = if b.len() > 3 { Vec::new() } else { b }; d.push(1u8 as i64); let e = match first(&a) { Some(p) => Vec::from([*p]), None => Vec::new() };\n"
+            ++ "  for i in 0..3 { let t = mk(i); if i == 1 { continue; } n = n + t.len(); } let s = mk(6); while s.len() > 2 { s.pop(); } for p in &s { *p = *p + 1; } a.push(a[0]); a.push(a.pop().unwrap());\n"
+            ++ "  b.len() == 4 && c[0] == 9 && c.len() == 2 && d[0] == 1 && e.len() == 1 && n == 2 && s == Vec::from([1, 2]) && early(1) == 1 && early(0) == 3 && pp(&s) == 20\n"
+            ++ "  && arr.get(1).is_some() && *arr.get(2).unwrap() == 7 && arr.get(3).is_none() && sl.get(0).is_some() && (&arr).get(1..).unwrap().len() == 2 && arr.get(1..=2).unwrap()[1] == 7 && arr.get(2..4).is_none() && s.get(1..2).unwrap()[0] == 2 && s.get(3..).is_none() && arr[1..].get(0).unwrap() == &arr[1]\n"
+            ++ "  && mk(3).get(1).is_some() && *mk(3).get(1).unwrap() == 1 && mk(3).get(0..2).unwrap().len() == 2 && mk(4).len() == 4 && mk(2) == mk(2) && mk(2) != mk(3) && Vec::from(&arr).len() == 3 && Vec::from(&arr[1..])[0] == 6 && x.is_some() && { let g = [0, 1]; mk(2).as_slice() == &g } }"
+        )
+        `shouldReturn` (ExitSuccess, "true\n")
+    it "別のソースの構造体を要素にする" $
+      withSources
+        [ ("lib.sl", "pub struct P { pub x: i64, pub y: u8 }\npub static ALL: Vec<P> = Vec::new();\npub fn mk(n: i64) -> Vec<P> { let v: Vec<P> = Vec::new(); for i in 0..n { v.push(P { x: i, y: 1 }); } ALL = v; v }\npub fn last(v: &Vec<P>) -> &P { &v[v.len() - 1] }"),
+          ("main.sl", "import \"lib.sl\";\nfn main() -> i64 { let v = mk(5); v.push(P { x: 30, y: 7 }); ALL.push(v[1]); last(&v).x + last(&ALL).x + v.len() as i64 + ALL.len() as i64 - 1 }")
+        ]
+        ( \dir -> do
+            r <- build (BuildOpts [dir </> "main.sl", dir </> "lib.sl"] (dir </> "prog") Link Nothing)
+            r `shouldBe` Right ()
+            readProcess (dir </> "prog") [] ""
+        )
+        `shouldReturn` "42\n"
+    it "実行時エラー" $ do
+      let fails body = withSources [("main.sl", "fn main() { let v = Vec::from([1]); let n = 2usize; " ++ body ++ " }")] $ \dir -> do
+            r <- build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing)
+            r `shouldBe` Right ()
+            (\(code, out, _) -> (code, out)) <$> readProcessWithExitCode (dir </> "prog") [] ""
+      fails "v[1];" `shouldReturn` (ExitFailure 1, "index out of bounds\n")
+      fails "v.pop(); v[0] = 1;" `shouldReturn` (ExitFailure 1, "index out of bounds\n")
+      fails "&v[0..n];" `shouldReturn` (ExitFailure 1, "slice range out of bounds\n")
+      fails "v.pop(); v.pop().unwrap();" `shouldReturn` (ExitFailure 1, "called unwrap() on a None value\n")
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String

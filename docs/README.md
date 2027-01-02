@@ -103,3 +103,4 @@
 | [step084](step084.md) | 値を持つ enum と、`match` での取り出し |
 | [step085](step085.md) | 組み込みの `Option<T>`（`Some`・`None`） |
 | [step086](step086.md) | `Option` のメソッドと、`Option` を返す文字列のメソッド（`pop`・`find`・`get`） |
+| [step087](step087.md) | 可変長の配列 `Vec<T>`（ヒープを持たない要素）と、配列・スライスの `get` |

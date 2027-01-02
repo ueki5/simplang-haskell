@@ -68,6 +68,7 @@ data TypeOf n = TyInt Signedness Width      -- i32 / i64 / u8 / u32 / u64
           | TEnum String [String]           -- enum（名前と、宣言順の列挙子。パース時は TStruct で、型の解決のときにこれになる）
           | TDataEnum String [String]       -- 値を持つ列挙子のある enum（中身は TEnum と同じ。メモリ上で扱い、配置は Structs で引く）
           | TOption (TypeOf n)              -- Option<T>（中の型を直接持ち、配置は中の型から計算する）
+          | TVec (TypeOf n)                 -- Vec<T>（TOption と同じく中の型を直接持つ。メモリ上で扱う）
 type Type     = TypeOf Int                  -- 長さを解決済みの型（コンパイラの内部・キャスト・サフィックス付きリテラル）
 type TypeExpr = TypeOf Expr                 -- ソース上の型（長さが定数式。AST の型注釈）
 
@@ -98,7 +99,7 @@ data Instr   = Push Int | IAdd Width | ... | ISext32 | IZext32 | IZext8 | ... | 
 - 左再帰を除去した反復ループで左結合を実現する：`parseExpr` → `parseEquality` → `parseComparison` → `parseAdditive` → `parseMultiplicative` → `parseCast` → `parseFactor`（前置の単項演算子）→ `parsePostfixRest`（添字・範囲 `e[b..e]`・メソッド呼び出し `e.name(args)`・フィールドの参照 `e.name`）→ `parsePrimary`
 - `parseEquality` から `parsePrimary` までは、構造体リテラルを許すか（`StructLits`）を引数に持つ。if・while の条件式と for の範囲の端（`parseCond`）では許さず、`名前 {` の `{` を本体の始まりとして残す。括弧・添字・実引数・ブロックの中は `parseExpr` で読むので許す
 - 組み込みの型名でない型名は `TStruct 名前` にする（`parseType`）。定義の有無は compile 側の `checkKnownTypes` が検査する（`unsupported type: Foo`）
-- 型引数を取る組み込みの型は `genericType` の表で引く（今は `Option` だけ）。`closeTypeArg` は、`>>`・`>=` から `>` を1つだけ読み、残りを戻す
+- 型引数を取る組み込みの型は `genericType` の表で引く（`Option`・`Vec`）。`closeTypeArg` は、`>>`・`>=` から `>` を1つだけ読み、残りを戻す
 - `Some`・`None` は予約語ではなく、`qualifyOption` が `Option::` を補ってから読む。AST では `PathCall "Option" "Some" [e]`・`PathVar "Option" "None"`・`PVariant "Option" ..` になる。名前の定義では `expectNewName` がこの2つを拒否する
 - `parseCast` は `as` の後の型が整数型でなければパース時にエラーにする
 - 型（`parseTypeAnnotation`）：`&` の直後が `[` なら要素型を読み、`]` が続けばスライス `TSlice`、`;` が続けば配列へのポインタ。`&` のない `[T]` はパース時にエラーにする。`&` の直後の識別子 `str` は `TStr` にする（`str` は予約語にせず、`str` 単独はエラー）
@@ -194,7 +195,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - 配列リテラル（`compileArrayLit`）は要素ごとに書き込み先へ書き込む。要素が配列なら、書き込み先を `shiftDest` でずらして `compileAggregateInto` を呼ぶ。`[e; N]` は e を1回だけ評価して要素0へ格納し、残りは1要素ずらした位置への `IMemCopy` で埋める（前から順に写すので、写した要素が次のコピー元になる。docs/step075.md 1.2）
 - 添字の基底は `arrayBase` が解決する：配列（変数・`*p`・`a[i]`・`s.x`・一時値）なら `aggregateAddr` で求めた先頭アドレス、`&[T; N]` 型の式（`p[i]` の自動参照外し）ならその値を先頭アドレスとする。`N` は型から得られる
 - 要素アドレスは `indexAddr` が `基底 + 添字（期待型 usize）+ IBoundsCheck N + Push size; IMul W64; IAdd W64` で計算する（size は `stackBytes 要素の型`）。添字がリテラルならコンパイル時にも範囲を検査する
-- `arrayBase` は長さを `BaseLen`（`StaticLen N` / `DynLen`）で返す。スライスの基底は (先頭ポインタ, 長さ) の2スロットを積み、`indexAddr` は `IBoundsCheckDyn`（積まれた長さと添字を比べ、添字だけを積み直す）で検査する
+- `arrayBase` は長さを `BaseLen`（`StaticLen N` / `DynLen` / `VecLen`）で返す。スライスの基底は (先頭ポインタ, 長さ) の2スロットを積み、`indexAddr` は `IBoundsCheckDyn`（積まれた長さと添字を比べ、添字だけを積み直す）で検査する
 - 部分スライス `&a[1..3]` は `AddrOf (SliceRange 基底 開始 終了)`（省略した端は `Nothing`）で、2スロットの値になる。`arrayBase` で基底を、`usize` で両端をコンパイルし、`ISliceRange`（操作スタックの [先頭アドレス, 長さ, 開始, 終了] を [新しい先頭アドレス, 新しい長さ] に置き換える。終了を省略した形では終了を積まない）を続ける。基底が配列なら長さを定数で積むので、配列とスライスを同じ命令で扱える。`ISliceRange` は添字の単位（`SliceUnit`）を持ち、要素なら `SliceElems 大きさ`、`&str` なら `SliceStr`。`&str` は添字の基底にならない（`arrayBase` は受け付けない）ので、値の2スロットを直接積む。リテラルの端は `checkLiteralSliceRange` でコンパイル時にも検査する。`&` の無い `SliceRange` は、パーサ（`autoRef`）が後に添字・範囲・メソッドの続くものに `AddrOf` を補い、残りは `inferTyOf`・`placeType` でエラーにする
 - 配列どうしの `==`・`!=`（`compileArrayCompare`）は、両辺のアドレスを積んで `IMemEq 大きさ` で比べ、最後に `Push 1; ICmpEq`（`!=` は `ICmpNe`）で bool にする。比較できる型にはパディングが無く、等しい値は同じバイト列になるので、バイトで比べてよい（docs/step075.md 1.3）。アドレスは `aggregateOperand` が作る：配列変数は `LoadAddr`・`LoadGlobalAddr`、場所の式（`*e`・要素が配列の `a[i]`）は `addressOf` で1回だけ計算し、配列リテラル・ブロック・if・関数呼び出しは cursor の下の一時領域へ格納してそのアドレスとする。右辺は左辺の一時領域の下の cursor でコンパイルする。大小比較は `compileCompare` でエラー
 - 配列のコピー（`compileAggregateCopy`）は、コピー元の型を検査し（配列リテラル・ブロック・if 以外は `inferMaybeType` で求めてコピー先と比べる）、コピー元のアドレス（`aggregateOperand`）、コピー先のアドレス（`aggregateDest`）の順に積んで、`IMemCopy 大きさ` で写す。`aggregateDest` は、ローカルなら `LoadAddr`、static なら `LoadGlobalAddr`、場所の式（`*p`・`a[i]`。`DestPlace`）ならコピー元の一時領域の下の cursor で計算したアドレス、戻り先（`DestIndirect`）なら戻り先スロットの値とオフセットの和を積む。let の初期化（`compileLetInit`）は `compileAggregateInto` で変数の領域へ直接書き込む。配列全体への代入（`SAssign`、左辺の型が配列の `SAssignPlace`）は常に `compileAggregateCopy` で、右辺の配列リテラルは一時領域へ格納してから写す。左辺の型は `placeType` で求め、アドレスの計算は右辺の後に置く。左辺に関数呼び出し・ブロックなどを含む（`mayHaveEffects`）なら、左辺の評価が右辺の変数を書き換えうるので、`aggregateTemp` で右辺を一時領域へ写し終えてから左辺を評価する
@@ -215,10 +216,10 @@ main の有無は `compile` では検査しない（main の無いソースも�
   - 推論の途中の型（`InferTy`）に、中の型の決まらない `ITOption` と、`None` の中の型 `ITUnknown`（どの型とも合う）がある。最後まで決まらなければ `inferType` がエラーにする
   - 書き込み先の型に合わせて値を作るので、`compileAggregateCopy` は配列リテラルと同じく、先に型を比べない（`isOptionValue`）
   - ダングリングの検査（`refTarget`）は、`Some(e)` の e と、`unwrap()`・`unwrap_or(v)` の受け手・v をたどる
-  - **メソッド**（docs/step086.md）：`o.unwrap()` などと、`Option` を返す `s.pop()`・`s.find(t)` は、`lowerMethod` が隠し変数（`$recv`・`$else`・`$found`）と if の式に置き換えてからコンパイルする（`compileLowered`）。型の推論は置き換えずに `methodResultType` で行う。`unwrap_or(v)` の v は、`isInert`（評価しても何も起きないと形で分かる）なら else の分岐に直接置き、そうでなければ受け手の値に続けて `$else` に入れる
+  - **メソッド**（docs/step086.md）：`o.unwrap()` などと、`Option` を返す `s.pop()`・`s.find(t)` は、`lowerMethod` が隠し変数（`$recv`・`$else`・`$found` など）と if の式に置き換えてからコンパイルする（`compileLowered`）。型の推論は置き換えずに `methodResultType` で行う。`unwrap_or(v)` の v は、`isInert`（評価しても何も起きないと形で分かる）なら else の分岐に直接置き、そうでなければ受け手の値に続けて `$else` に入れる
   - 置き換えた式だけが使うものに、型を決めた式 `Typed`、発散型の `UnwrapFailed`（`.Lunwrap_error` への `Jmp`）、内部のメソッド `$pop`・`$find`（無いことを表す値を返すランタイムの関数を呼ぶ）がある
   - 名前が `$` で始まる隠し変数（`$match` を含む）の初期化式で作った一時値は、そこでは解放せず、外側の文の終わりまで残す（`compileStmtsFrom`）。`f(mk().as_str()).unwrap().len()` の途中で、中身を指す値が無効にならない
-  - `s.get(a..b)` は専用の式 `GetRange` で、`IStrGet` が範囲と文字の境界を検査し、タグと `&str` を積む。それを書き込み先に格納する
+  - `s.get(a..b)` は専用の式 `GetRange` で、`ISliceGet` が範囲（`&str` なら文字の境界も。`ISliceRange` と同じ `SliceUnit` で区別する）を検査し、タグと `&str`・スライスを積む。それを書き込み先に格納する
 - 構造体リテラルは `compileStructLit` が、フィールドを書いた順に「書き込み先 + オフセット」へ書き込む。要素・フィールドの書き込みは `writeValue` で配列リテラルと共用する
 - フィールドの (オフセット, 型) は `fieldOfType` が引く。値の読み出し（`compileExprTyped` の `Field`）は、アドレスが `LoadAddr off` だけならローカル変数と同じ `Load`、それ以外は `LoadInd`
 - 値渡し・値返しも配列と同じ仕組み（→ 5.7）で、構造体は大きさによらず先頭アドレスの1スロットで渡し、sret で返す。16 バイト以下の構造体をレジスタで受け渡す SysV ABI とは異なるので、extern の宣言ではエラーにする（docs/step054.md 1.1）
@@ -242,7 +243,7 @@ main の有無は `compile` では検査しない（main の無いソースも�
 - バイト文字列リテラル `ByteStrLit` の型は `&[u8; N]`（`byteStrType`）で、`PushStr バイト列` の1スロットにする。`&[u8]` への変換や添字は、配列へのポインタの仕組みのまま
 - `e.as_ptr()` の戻り値の型は `&u8`（`methodResultType`）。変数なら先頭のスロットを `Load`、それ以外は評価して長さを `IPop` で捨てる
 - **`String`**（`TOwnedStr`）は、配列・構造体と同じ「メモリ上で扱う型」（`isAggregate`）で、先頭アドレス・長さ・容量の 24 バイト。一時領域・値渡し・sret・ブロックや if の値は、配列・構造体の仕組みをそのまま使う（docs/step078.md）
-  - 作成（`compileNewString`。`String::new()`・`String::from(e)` の `PathCall` と `e.to_string()`）は、文字列の2スロット・書き込み先のアドレス・要素の大きさ 1 を積んで、ランタイムの関数 `.Lbuf_clone`（`bufCloneSym`）を `ICall` で呼ぶ（`cloneBytes`）
+  - 作成（`compileNewString`。`String::new()`・`String::from(e)` の `PathCall` と `e.to_string()`）は、文字列の2スロット・書き込み先のアドレス・要素の大きさ 1 を積んで、ランタイムの関数 `.Lbuf_clone`（`bufCloneSym`）を `ICall` で呼ぶ（`cloneElems`）
   - コピー（`compileAggregateCopy`）は、コピー元が場所の式なら中身を `.Lbuf_clone` で複製し、一時値なら 24 バイトを `IMemCopy` で写す。値渡しの呼ばれる側も、呼び出し側が作った写しを `IMemCopy` で受け取る
   - 中身を `&str` として読む箇所（比較・メソッドの受け手・部分文字列の基底・`chars()`）は `compileStrValue` が、`String`・`&String`・`&&str`・`&str` のどれでも2スロットにする。期待型が `&str` の箇所での `&String` からの変換は、`compileExprTyped` の入口で行う
   - 追記（`compileModify`）は、受け手のアドレス・引数を積んで `.Lbuf_append`（`bufAppendSym`。要素の大きさも渡す）か `.Lstr_push`（`strPushSym`。UTF-8 にして `.Lbuf_append` を呼ぶ）を `ICall` で呼び、返る 0 を `()` の値とする。容量が足りなければ2倍（足りなければ必要な長さ）を確保し、写し終えてから元の領域を解放する。長さ 0 の追記は何も書き込まない（static の初期値は読み取り専用の領域を指すため）
@@ -265,6 +266,13 @@ main の有無は `compile` では検査しない（main の無いソースも�
     - 一時値の領域は型の大きさで割り当てる。内側の文などが使った場所には、同じ文の一時値を後から置かない（`csReached`）。始めに 0 にした容量の位置に、別の型の値の残りが重なるのを防ぐため
     - 値を順に作るもの（連結・配列リテラル・構造体リテラル）で、2つ目以降が抜けうるときは、`viaTempIfExits` が一時値の領域で作ってから写す
 - `&str` だけが持つメソッドは `strMethodArity` に引数の個数とともに並べる。`s.as_bytes()` は、`&str` と `&[u8]` の表現が同じなので、受け手の2スロットをそのまま `&[u8]` の値とする。`s.is_char_boundary(i)` は受け手・引数を積んで `IStrBoundary` を続ける（位置が長さ以上なら、バイトを読まずに長さと等しいかどうかを結果とする）。`s.find(t)` は `.Lstr_find`（`strFindSym`）を呼ぶ（見つからなければ usize の最大値。`Option` にするのは `lowerMethod`）
+- **`Vec<T>`**（`TVec`。docs/step087.md）は、`String` と同じ 24 バイト（長さと容量は要素の個数）で、`ownsHeap` の型としてコピー・代入・引数・一時値・解放の経路を共用する。`isHeapBuf` が、この2つに共通の処理を選ぶ
+  - ランタイムの関数は `String` のものに要素の大きさを渡して使う：作成（`compileNewVec`）と複製は `cloneElems` が `.Lbuf_clone` を、`push` は1要素を一時領域に作って `.Lbuf_append` を呼ぶ。要素がヒープを持たないこと（`checkVecElem`）が前提
+  - 先頭の2つの値（アドレスと長さ）がスライスと同じ表現なので、中身は `loadHeapView` でスライスとして読む（`&Vec<T>` から `&[T]` への変換・比較・`for`・`as_slice()`）
+  - 添字・部分スライスの基底では、`arrayBase` は `Vec` のアドレスだけを積んで `VecLen` を返し、`compileBounds` が、添字・範囲の端を評価した後で先頭アドレスと長さを読む。添字の中の追記で領域が移ってもよい
+  - `pop()`・`get(i)` は `lowerMethod` が隠し変数（`$vec`・`$index`・`$slice`）と if に置き換える。`pop()` は内部のメソッド `$shrink`（長さを1減らす）・`$end`（末尾の次を指すポインタ）を使う。`get(i)` は配列・スライスにも共通
+  - 要素の型の決まらない `Vec::new()` は、推論の途中の型 `ITVec ITUnknown` とし、`ITOption` と同じように期待型・ほかの分岐と単一化する
+  - ダングリングの検査（`refTarget`）は、場所の途中で `Vec` を通る `&v[i]` なども、その `Vec` を指すものとして扱う
 
 ### 5.8 整数の表現と命令選択
 
