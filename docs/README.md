@@ -101,3 +101,4 @@
 | [step082](step082.md) | 発散型（`return` などで必ず抜けるブロック・if を、どの型の場所にも書けるようにする） |
 | [step083](step083.md) | 値を持たない enum と `match`（網羅性の検査） |
 | [step084](step084.md) | 値を持つ enum と、`match` での取り出し |
+| [step085](step085.md) | 組み込みの `Option<T>`（`Some`・`None`） |

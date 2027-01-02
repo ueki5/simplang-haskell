@@ -11,7 +11,7 @@ import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
 import Data.Word (Word32, Word64)
-import Parser (Body, EnumDecl (..), Expr (..), ExternFn (..), FnDecl (..), ForIter (..), GlobalDecl (..), GlobalKind (..), Pattern (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), emptyParens, intRepr)
+import Parser (Body, EnumDecl (..), Expr (..), ExternFn (..), FnDecl (..), ForIter (..), GlobalDecl (..), GlobalKind (..), Pattern (..), Program (..), RangeEnd (..), Signedness (..), Stmt (..), StructDecl (..), Type, TypeExpr, TypeOf (..), Visibility (..), Width (..), emptyParens, intRepr, variantLabel)
 
 -- -- Debug Printサンプル（pTraceShow: 純粋関数内, pTraceShowM: モナド内）
 -- import Debug.Pretty.Simple (pTraceShow, pTraceShowM)
@@ -217,6 +217,7 @@ storageWidth TStr = W64
 storageWidth TOwnedStr = W64
 storageWidth (TStruct name) = error ("storageWidth: struct has no single width: " ++ name)
 storageWidth (TDataEnum name _) = error ("storageWidth: enum has no single width: " ++ name)
+storageWidth (TOption _) = error "storageWidth: Option has no single width"
 
 -- 構造体の配置: フィールドの (名前, 先頭からのオフセット, 型)（宣言順）、全体の大きさ、アラインメント。
 -- 値を持つ enum では、タグ（tagField）と、すべての列挙子の値（valueField）をフィールドとして入れる（docs/step084.md 1.1）
@@ -301,12 +302,26 @@ enumType owner (EnumDecl _ name variants)
 enumVariants :: Type -> Maybe [String]
 enumVariants (TEnum _ variants) = Just variants
 enumVariants (TDataEnum _ variants) = Just variants
+enumVariants (TOption _) = Just ["None", "Some"]
 enumVariants _ = Nothing
+
+-- メモリ上で扱う enum（値を持つ enum と Option）の、列挙子ごとの (名前, 値の (オフセット, 型) の列)（位置がタグ）。ほかの型では空。
+-- Option は None をタグ 0 とする（0 で埋めた一時値の領域が、解放するものの無い None になる。docs/step085.md 1.3）
+memoryVariants :: Structs -> Type -> [(String, [(Int, Type)])]
+memoryVariants structs ty = case ty of
+  TDataEnum name _ -> maybe [] sdVariants (Map.lookup name structs)
+  TOption t -> [("None", []), ("Some", [(optionAlign structs t, t)])]
+  _ -> []
+
+-- Option<t> のアラインメント（タグと値の大きいほう）。タグの直後をこれに揃えた位置が、値のオフセットになる
+optionAlign :: Structs -> Type -> Int
+optionAlign structs t = max (alignOf structs tagType) (alignOf structs t)
 
 -- エラーメッセージ用の、名前を持つ型の種類
 typeKind :: Type -> String
 typeKind (TEnum _ _) = "enum"
 typeKind (TDataEnum _ _) = "enum"
+typeKind (TOption _) = "enum"
 typeKind _ = "struct"
 
 -- 変数がスタック上に占有するバイト数（配列は 要素数 × 要素の占有バイト数。構造体はパディングを含む）。
@@ -316,6 +331,7 @@ stackBytes structs (TArray elemTy n) = n * stackBytes structs elemTy
 stackBytes _ TOwnedStr = 24
 stackBytes structs (TStruct name) = maybe 0 sdSize (Map.lookup name structs)
 stackBytes structs (TDataEnum name _) = maybe 0 sdSize (Map.lookup name structs)
+stackBytes structs ty@(TOption _) = fromInteger (typeSize structs ty)
 stackBytes _ ty = slotCount ty * widthBytes (storageWidth ty)
 
 -- 型の大きさの上限（バイト）。Rust の isize::MAX と同じ（docs/step076.md 1.1）。配列の長さの上限でもある
@@ -331,13 +347,19 @@ maxStaticSize = 2 ^ (31 :: Int) - 1
 -- stackBytes を、上限を超える型でも一周しないように求める
 typeSize :: Structs -> Type -> Integer
 typeSize structs (TArray elemTy n) = toInteger n * typeSize structs elemTy
+typeSize structs (TOption t) = alignUp (optionAlign structs t) (toInteger (optionAlign structs t) + typeSize structs t)
 typeSize structs ty = toInteger (stackBytes structs ty)
+
+-- n を a の倍数に切り上げる
+alignUp :: Int -> Integer -> Integer
+alignUp a n = (n + toInteger a - 1) `div` toInteger a * toInteger a
 
 -- 型の大きさが上限以下か検査する。ポインタ・スライスの指す先も、添字・フィールドのアドレスの計算に大きさを使うので
 -- 対象にする（docs/step076.md 1.2）。構造体そのものは layoutStructs が検査済み
 checkTypeSize :: Structs -> Type -> Either String ()
 checkTypeSize structs ty = case ty of
   TArray elemTy _ -> checkTypeSize structs elemTy >> checkSize ty (typeSize structs ty)
+  TOption t -> checkTypeSize structs t >> checkSize ty (typeSize structs ty)
   TPtr t -> checkTypeSize structs t
   TSlice t -> checkTypeSize structs t
   _ -> Right ()
@@ -352,6 +374,7 @@ alignOf :: Structs -> Type -> Int
 alignOf structs (TArray elemTy _) = alignOf structs elemTy
 alignOf structs (TStruct name) = maybe 1 sdAlign (Map.lookup name structs)
 alignOf structs (TDataEnum name _) = maybe 1 sdAlign (Map.lookup name structs)
+alignOf structs (TOption t) = optionAlign structs t
 alignOf _ ty = widthBytes (storageWidth ty)
 
 -- ヒープを持つ型（String と、String を値として含む配列・構造体・enum）か。コピーで中身を複製し、使い終わると解放する（docs/step081.md）
@@ -361,6 +384,7 @@ ownsHeap structs ty = case ty of
   TArray elemTy _ -> ownsHeap structs elemTy
   TStruct name -> maybe False sdOwnsHeap (Map.lookup name structs)
   TDataEnum name _ -> maybe False sdOwnsHeap (Map.lookup name structs)
+  TOption t -> ownsHeap structs t
   _ -> False
 
 -- 操作スタックに載せず、メモリ上の場所として扱う型（配列・構造体・値を持つ enum・String）か
@@ -368,14 +392,23 @@ isAggregate :: Type -> Bool
 isAggregate (TArray _ _) = True
 isAggregate (TStruct _) = True
 isAggregate (TDataEnum _ _) = True
+isAggregate (TOption _) = True
 isAggregate TOwnedStr = True
 isAggregate _ = False
 
--- 値として構造体・値を持つ enum を含む型か（それらと、それらを要素に持つ配列。ポインタ・スライスの先は含まない）
+-- 構造体か、メモリ上で扱う enum か
+isStructLike :: Type -> Bool
+isStructLike (TStruct _) = True
+isStructLike (TDataEnum _ _) = True
+isStructLike (TOption _) = True
+isStructLike _ = False
+
+-- 値として構造体・値を持つ enum を含む型か（それらと、それらの配列・Option。ポインタ・スライスの先は含まない）
 containsStruct :: Type -> Bool
 containsStruct (TStruct _) = True
 containsStruct (TDataEnum _ _) = True
 containsStruct (TArray elemTy _) = containsStruct elemTy
+containsStruct (TOption t) = containsStruct t
 containsStruct _ = False
 
 -- 型に現れる構造体名（ポインタ・スライスの先を含む）
@@ -386,6 +419,7 @@ structNamesIn ty = case ty of
   TPtr t -> structNamesIn t
   TSlice t -> structNamesIn t
   TArray t _ -> structNamesIn t
+  TOption t -> structNamesIn t
   _ -> []
 
 -- 型に現れる構造体・enum の名前（パース時はどちらも TStruct）を、解決済みの型に置き換える
@@ -395,6 +429,7 @@ renameTypes names ty = case ty of
   TPtr t -> TPtr (renameTypes names t)
   TSlice t -> TSlice (renameTypes names t)
   TArray t n -> TArray (renameTypes names t) n
+  TOption t -> TOption (renameTypes names t)
   _ -> ty
 
 -- ソース上の型に現れる構造体・enum の名前がすべて見えているか検査する
@@ -445,6 +480,7 @@ typeName :: Type -> String
 typeName (TStruct name) = name
 typeName (TEnum name _) = name
 typeName (TDataEnum name _) = name
+typeName (TOption t) = "Option<" ++ typeName t ++ ">"
 typeName (TyInt Unsigned W8) = "u8"
 typeName (TyInt Signed W8) = "i8"
 typeName (TyInt Signed W32) = "i32"
@@ -675,8 +711,6 @@ layoutStructs owner resolved = do
       Just (FieldsOfEnum _) -> "enum"
       _ -> "struct"
     ownStruct name = maybe (not ("::" `isInfixOf` name)) (\m -> (m ++ "::") `isPrefixOf` name) owner
-    alignUp :: Int -> Integer -> Integer
-    alignUp a n = (n + toInteger a - 1) `div` toInteger a * toInteger a
 
 -- import したソースから使える（pub を付けた）fn・const・static の名前
 publicNames :: Program -> [String]
@@ -853,9 +887,8 @@ glueBody structs kind ty =
           whole = if kind == GlueClone then [Load W64 src, Load W64 dst, IMemCopy (stackBytes structs ty)] else []
       (whole ++) . concat <$> sequence [each fieldTy off | (_, off, fieldTy) <- fields, ownsHeap structs fieldTy]
     -- タグの示す列挙子の値だけを処理する（docs/step084.md 1.5）
-    TDataEnum name _ -> do
-      let variants = maybe [] sdVariants (Map.lookup name structs)
-          whole = if kind == GlueClone then [Load W64 src, Load W64 dst, IMemCopy (stackBytes structs ty)] else []
+    _ | variants@(_ : _) <- memoryVariants structs ty -> do
+      let whole = if kind == GlueClone then [Load W64 src, Load W64 dst, IMemCopy (stackBytes structs ty)] else []
       endLabel <- freshLabel "variant_end"
       branches <- forM [(tag, parts) | (tag, (_, values)) <- zip [0 ..] variants, parts@(_ : _) <- [filter (ownsHeap structs . snd) values]] $ \(tag, parts) -> do
         nextLabel <- freshLabel "variant_next"
@@ -1517,6 +1550,8 @@ refTarget decls env expr = case expr of
   If branches maybeElse ->
     listToMaybe (mapMaybe (refTarget decls env . Block) (map snd branches ++ maybeToList maybeElse))
   Match scrutinee arms -> either (const Nothing) (refTarget decls env) (lowerMatch decls env scrutinee arms)
+  -- Some(&x) は、&x と同じものを指す（docs/step085.md 1.5）
+  PathCall "Option" "Some" [e] -> refTarget decls env e
   _ -> Nothing
   where
     firstJust a b = maybe b Just a
@@ -1569,7 +1604,9 @@ unifyType t1 t2
 --   ITIntLit    … 型の決まらない整数リテラル
 --   ITArray e n … 要素の型の決まらない配列（[3, 4] など。要素の型が決まれば ITKnown (TArray t n) にする）
 --   ITNever     … 発散型 !（必ず抜けて値を返さないブロック・if。どの型とも合う。docs/step082.md）
-data InferTy = ITKnown Type | ITIntLit | ITArray InferTy Int | ITNever
+--   ITOption e  … 中の型の決まらない Option（Some(1)・None など。中の型が決まれば ITKnown (TOption t) にする。docs/step085.md 1.4）
+--   ITUnknown   … まったく分からない型（None の中の型。どの型とも合う）
+data InferTy = ITKnown Type | ITIntLit | ITArray InferTy Int | ITNever | ITOption InferTy | ITUnknown
   deriving (Show, Eq)
 
 -- 未確定の部分に既定の型（整数リテラルは i64、発散型は ()）を当てはめる
@@ -1578,6 +1615,12 @@ defaultInferTy (ITKnown t) = t
 defaultInferTy ITIntLit = TyInt Signed W64
 defaultInferTy (ITArray e n) = TArray (defaultInferTy e) n
 defaultInferTy ITNever = TUnit
+defaultInferTy (ITOption e) = TOption (defaultInferTy e)
+defaultInferTy ITUnknown = unknownTy
+
+-- 分からない型の、エラーメッセージ用の仮の型（`Option<_>` と表示する。名前 _ の構造体は定義できない）
+unknownTy :: Type
+unknownTy = TStruct "_"
 
 -- 推論の途中の型を Maybe Type へ変換する（整数リテラルは Nothing、それ以外は既定の型を当てはめる）
 inferTyToMaybe :: InferTy -> Maybe Type
@@ -1591,6 +1634,9 @@ fitsType ty ITIntLit = isIntType ty
 fitsType (TArray ty n) (ITArray e m) = n == m && fitsType ty e
 fitsType _ (ITArray _ _) = False
 fitsType _ ITNever = True
+fitsType (TOption ty) (ITOption e) = fitsType ty e
+fitsType _ (ITOption _) = False
+fitsType _ ITUnknown = True
 
 -- 推論の途中の型の単一化。発散型は何と合わせても相手の型になり、整数リテラルは他方に合わせ（整数型かどうかの検査は命令列を作るときに行う）、
 -- 要素の型の決まらない配列は、長さが等しい配列と要素どうしを単一化する。
@@ -1599,22 +1645,33 @@ unifyInferTy :: InferTy -> InferTy -> Either String InferTy
 unifyInferTy t1 t2 = case (t1, t2) of
   (ITNever, _) -> Right t2
   (_, ITNever) -> Right t1
+  (ITUnknown, _) -> Right t2
+  (_, ITUnknown) -> Right t1
   (ITIntLit, _) -> Right t2
   (_, ITIntLit) -> Right t1
   (ITKnown a, ITKnown b) -> ITKnown <$> unifyType a b
   (ITArray e1 n1, ITArray e2 n2) | n1 == n2 -> elems n1 e1 e2
   (ITArray e n1, ITKnown (TArray elemTy n2)) | n1 == n2 -> elems n1 e (ITKnown elemTy)
   (ITKnown (TArray elemTy n1), ITArray e n2) | n1 == n2 -> elems n1 (ITKnown elemTy) e
+  (ITOption e1, ITOption e2) -> inner e1 e2
+  (ITOption e, ITKnown (TOption t)) -> inner e (ITKnown t)
+  (ITKnown (TOption t), ITOption e) -> inner (ITKnown t) e
   _ -> mismatch
   where
     -- 要素どうしが合わなければ、配列全体の型エラーにする
     elems n e1 e2 = either (const mismatch) (Right . arrayInferTy n) (unifyInferTy e1 e2)
+    inner e1 e2 = either (const mismatch) (Right . optionInferTy) (unifyInferTy e1 e2)
     mismatch = Left ("type mismatch: " ++ typeName (defaultInferTy t1) ++ " and " ++ typeName (defaultInferTy t2))
 
 -- 長さ n の配列の推論の途中の型（要素の型が決まれば確定した配列、決まらなければ要素の型の決まらない配列）
 arrayInferTy :: Int -> InferTy -> InferTy
 arrayInferTy n (ITKnown elemTy) = ITKnown (TArray elemTy n)
 arrayInferTy n elemTy = ITArray elemTy n
+
+-- 中の型の推論から、Option の推論の途中の型を作る
+optionInferTy :: InferTy -> InferTy
+optionInferTy (ITKnown t) = ITKnown (TOption t)
+optionInferTy t = ITOption t
 
 -- 式中の変数参照・関数呼び出しから型を推論する（整数リテラルのみの部分木は Nothing = 未確定のまま単一化する）。
 -- bool リテラルは曖昧さがないため常に Just TBool。要素の型の決まらない配列は既定の型（[i64; N]）にする
@@ -1635,7 +1692,8 @@ inferTyOf decls env expr = go expr
     go UnitLit = Right (ITKnown TUnit)
     go (Var name) =
       maybe (Left ("undeclared variable: " ++ name)) (Right . ITKnown . snd) (lookupVar name env)
-    go (PathVar enumName variant) = (\(_, ty, _) -> ITKnown ty) <$> variantValue decls env enumName variant []
+    go (PathVar "Option" variant) = ITOption ITUnknown <$ variantValue decls env Nothing "Option" variant []
+    go (PathVar enumName variant) = (\(_, ty, _) -> ITKnown ty) <$> variantValue decls env Nothing enumName variant []
     go (Neg e) = go e
     go (Not e) = do
       t <- go e
@@ -1690,7 +1748,7 @@ inferTyOf decls env expr = go expr
         ITArray elemTy _ -> Right elemTy
         ITKnown other -> Left ("cannot index into a value of type " ++ typeName other)
         ITIntLit -> Left "cannot index into a value of type integer literal"
-        ITNever -> Left ("cannot index into a value of type " ++ typeName (defaultInferTy t))
+        _ -> Left ("cannot index into a value of type " ++ typeName (defaultInferTy t))
     -- s.x の型はフィールドの型（p.x のように構造体へのポインタも自動デリファレンスする）
     go (Field base field) = do
       t <- go base
@@ -1699,6 +1757,9 @@ inferTyOf decls env expr = go expr
     -- 構造体リテラルの型は書かれた名前で決まる（フィールドの検査は命令列を作るときに行う）
     go (StructLit name _) = ITKnown . TStruct <$> structLitKey decls name
     -- String::new()・String::from(e) の型は String（実引数の型は命令列を作るときに検査する）
+    go (PathCall "Option" variant args) = do
+      _ <- pathCallType decls env "Option" variant args
+      optionInferTy <$> foldM (\_ arg -> go arg) ITUnknown args
     go (PathCall tyName name args) = ITKnown <$> pathCallType decls env tyName name args
     -- &a[1..3] の型は &[T]（配列でもスライスでも。&[T; N] にはならない）、&str なら &str
     go (AddrOf e@(SliceRange base _ _)) = do
@@ -1790,7 +1851,7 @@ slicedType t = case t of
   ITKnown ty -> maybe (cannotSlice ty) Right (sliceOf ty)
   ITArray elemTy _ -> Right (TSlice (defaultInferTy elemTy))
   ITIntLit -> Left "cannot slice a value of type integer literal"
-  ITNever -> cannotSlice (defaultInferTy t)
+  _ -> cannotSlice (defaultInferTy t)
   where
     sliceOf (TArray elemTy _) = Just (TSlice elemTy)
     sliceOf (TSlice elemTy) = Just (TSlice elemTy)
@@ -1826,9 +1887,12 @@ fieldOfType decls mty field = case mty of
   -- enum のフィールドは match の置き換え（lowerMatch）だけが使う。ソースに書いた名前は見つからない
   Just (TDataEnum name _) -> find name
   Just (TPtr (TDataEnum name _)) -> find name
+  Just ty@(TOption _) | Just place <- lookup field (optionFields ty) -> Right place
+  Just (TPtr ty@(TOption _)) | Just place <- lookup field (optionFields ty) -> Right place
   Just ty -> Left ("no field named " ++ field ++ " for type " ++ typeName ty)
   Nothing -> Left ("no field named " ++ field ++ " for type integer literal")
   where
+    optionFields ty = (tagField, (0, tagType)) : [(valueField v i, place) | (v, places) <- memoryVariants (dclStructs decls) ty, (i, place) <- zip [0 ..] places]
     find name = do
       def <- lookupStruct decls name
       when (field `elem` sdPrivate def) $ Left ("field " ++ field ++ " of struct " ++ name ++ " is private")
@@ -1881,12 +1945,12 @@ pathCallType _ _ "String" name args = case lookup name [("new", 0), ("from", 1)]
     | length args == arity -> Right TOwnedStr
     | otherwise -> Left (wrongArity ("String::" ++ name) arity args)
   Nothing -> Left ("no function named " ++ name ++ " for type String")
-pathCallType decls env tyName name args = case Map.lookup tyName (dclTypeNames decls) of
-  Just ty | isJust (enumVariants ty) -> do
-    (_, valueTy, _) <- variantValue decls env tyName name args
-    when (null args) $ Left (emptyParens (variantKey tyName name))
-    Right valueTy
-  _ -> Left ("no associated function: " ++ tyName ++ "::" ++ name)
+pathCallType decls env tyName name args
+  | tyName == "Option" || isJust (Map.lookup tyName (dclTypeNames decls) >>= enumVariants) = do
+      (_, valueTy, _) <- variantValue decls env Nothing tyName name args
+      when (null args) $ Left (emptyParens (variantLabel tyName name))
+      Right valueTy
+  | otherwise = Left ("no associated function: " ++ tyName ++ "::" ++ name)
 
 -- &str だけが持つメソッドの引数の個数
 strMethodArity :: String -> Maybe Int
@@ -1924,7 +1988,10 @@ isLenType _ = False
 
 -- 最後まで未確定なら i64 をデフォルトとする。
 inferType :: Decls -> Env -> Expr -> Either String Type
-inferType decls env expr = defaultInferTy <$> inferTyOf decls env expr
+inferType decls env expr = do
+  ty <- defaultInferTy <$> inferTyOf decls env expr
+  when (typeName unknownTy `elem` structNamesIn ty) $ Left "cannot infer type of None (add a type annotation)"
+  Right ty
 
 -- 比較演算の被演算子同士の共通の型を決定する（外側の expected とは独立に推論する）。
 -- 片方が配列リテラルなら、リテラルの要素の型は他方の型に合わせる（無型の配列リテラルを [i64; N] と推論しないため）。
@@ -2239,7 +2306,7 @@ evalStatic decls lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs
         Right [(0, len * stackBytes structs elemTy, SRepeat len (layoutItems elemTy items))]
       _ -> Left "array must be initialized with an array literal"
     -- 値を持つ enum は、タグと、その列挙子の値（残りはパディングになる）
-    evalInit enumTy@(TDataEnum _ _) e1 = case e1 of
+    evalInit enumTy e1 | _ : _ <- memoryVariants structs enumTy = case e1 of
       PathVar enumName variant -> variantItems enumTy enumName variant []
       PathCall enumName variant args -> pathCallType decls lenEnv enumName variant args >> variantItems enumTy enumName variant args
       _ -> Left ("initializer of " ++ name ++ " is not a constant expression")
@@ -2265,7 +2332,7 @@ evalStatic decls lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs
       Right (slots addr len)
     evalInit elemTy e1 = (\v -> [(0, stackBytes structs elemTy, SVal (storageWidth elemTy) v)]) <$> evalElem elemTy e1
     variantItems enumTy enumName variant args = do
-      (tag, valueTy, places) <- variantValue decls lenEnv enumName variant args
+      (tag, valueTy, places) <- variantValue decls lenEnv (Just enumTy) enumName variant args
       when (valueTy /= enumTy) $ Left ("type mismatch: expected " ++ typeName enumTy ++ ", found " ++ typeName valueTy)
       values <- zipWithM (\(off, argTy) arg -> shift off <$> evalInit argTy arg) places args
       Right (evalTag tag : concat values)
@@ -2350,20 +2417,24 @@ lookupVariant env enumName variant = case lookupVar key env of
   where
     key = variantKey enumName variant
 
--- 列挙子の (タグ, enum の型, 値を置く (オフセット, 型) の列)。値を持つ enum は構造体の表から、ほかは Env から引く
-lookupVariantDef :: Decls -> Env -> String -> String -> Either String (Int, Type, [(Int, Type)])
-lookupVariantDef decls env enumName variant = case Map.lookup enumName (dclTypeNames decls) of
-  Just ty@(TDataEnum key _) -> do
-    def <- lookupStruct decls key
-    case [(tag, ty, places) | (tag, (v, places)) <- zip [0 ..] (sdVariants def), v == variant] of
+-- 列挙子の (タグ, enum の型, 値を置く (オフセット, 型) の列)。値を持つ enum は構造体の表から、ほかは Env から引く。
+-- Option の中の型は名前からは決まらないので、期待型 expected から得る（Option でなければ、分からない型の Option とする）
+lookupVariantDef :: Decls -> Env -> Maybe Type -> String -> String -> Either String (Int, Type, [(Int, Type)])
+lookupVariantDef decls env expected enumName variant
+  | enumName == "Option" = find $ case expected of
+      Just ty@(TOption _) -> ty
+      _ -> TOption unknownTy
+  | Just ty@(TDataEnum _ _) <- Map.lookup enumName (dclTypeNames decls) = find ty
+  | otherwise = (\(tag, ty) -> (tag, ty, [])) <$> lookupVariant env enumName variant
+  where
+    find ty = case [(tag, ty, places) | (tag, (v, places)) <- zip [0 ..] (memoryVariants (dclStructs decls) ty), v == variant] of
       (hit : _) -> Right hit
       [] -> Left (noVariantError enumName variant)
-  _ -> (\(tag, ty) -> (tag, ty, [])) <$> lookupVariant env enumName variant
 
 -- lookupVariantDef と同じ。列挙子の値を作る式の、値の個数も検査する
-variantValue :: Decls -> Env -> String -> String -> [Expr] -> Either String (Int, Type, [(Int, Type)])
-variantValue decls env enumName variant args = do
-  def@(_, _, places) <- lookupVariantDef decls env enumName variant
+variantValue :: Decls -> Env -> Maybe Type -> String -> String -> [Expr] -> Either String (Int, Type, [(Int, Type)])
+variantValue decls env expected enumName variant args = do
+  def@(_, _, places) <- lookupVariantDef decls env expected enumName variant
   when (length places /= length args) $
     Left (wrongValues "for" enumName variant (length places) (length args))
   Right def
@@ -2371,7 +2442,7 @@ variantValue decls env enumName variant args = do
 -- 列挙子の値の個数のエラー（place は for か in pattern）
 wrongValues :: String -> String -> String -> Int -> Int -> String
 wrongValues place enumName variant expected found =
-  "wrong number of values " ++ place ++ " " ++ variantKey enumName variant ++ ": expected " ++ show expected ++ ", found " ++ show found
+  "wrong number of values " ++ place ++ " " ++ variantLabel enumName variant ++ ": expected " ++ show expected ++ ", found " ++ show found
 
 noVariantError :: String -> String -> String
 noVariantError enumName variant = "no variant named " ++ variant ++ " for enum " ++ enumName
@@ -2484,7 +2555,9 @@ evalArrayLen env e = do
     lookupConst v = case lookupVar v env of
       Just (LConst c, ty) -> Right (v, (c, ty))
       Just _ -> notConst
-      Nothing -> Left (undeclaredError env v)
+      Nothing
+        | "Option::" `isPrefixOf` v -> notConst
+        | otherwise -> Left (undeclaredError env v)
     notConst = Left "array length must be a constant expression"
 
 -- ソース上の型の配列の長さを評価し、解決済みの型にする（Env の意味は evalArrayLen と同じ）
@@ -2571,9 +2644,9 @@ compileExprTyped ctx expected (Var name) =
           LConst v -> [Push v]
 -- Color::Red（値はタグ。値を持つ enum は compileAggregateInto でのみ使える）
 compileExprTyped ctx expected (PathVar enumName variant) = do
-  (tag, ty, _) <- lift (variantValue (ctxDecls ctx) (ctxEnv ctx) enumName variant [])
+  (tag, ty, _) <- lift (variantValue (ctxDecls ctx) (ctxEnv ctx) (Just expected) enumName variant [])
   when (ty /= expected) $ failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
-  when (isAggregate ty) $ failC ("enum cannot be used as a value: " ++ variantKey enumName variant)
+  when (isAggregate ty) $ failC ("enum cannot be used as a value: " ++ variantLabel enumName variant)
   pure [Push tag]
 -- [let ]xxx = expr + expr; / - / *（加減乗は符号の有無で下位ビットが変わらないため命令を共用し、u32のみ正規化し直す）
 compileExprTyped ctx expected (Add l r) = do
@@ -2691,7 +2764,7 @@ compileExprTyped ctx expected (Call name args) =
             )
       -- 配列・構造体を返す fn の呼び出しは、戻り先を渡す compileAggregateInto（compileAggregateCall）だけが扱う
       | TArray _ _ <- retTy -> failC "array cannot be used as a value: function call"
-      | containsStruct retTy -> failC (typeKind retTy ++ " cannot be used as a value: function call")
+      | isStructLike retTy -> failC (typeKind retTy ++ " cannot be used as a value: function call")
       | TOwnedStr <- retTy -> failC "String cannot be used as a value: function call"
       | otherwise -> do
           (argInstrs, afterCall) <- compileCallArgs ctx paramTys args
@@ -2735,7 +2808,7 @@ compileExprTyped ctx expected (AddrOf e) = do
     else failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName (TPtr pointeeTy))
 -- [let ]xxx = *ptr;（expectedをそのまま子へ TPtr expected として伝播する。Castと異なり一様伝播を崩さない）
 compileExprTyped _ (TArray _ _) (Deref _) = failC "array cannot be used as a value: dereferenced array pointer"
-compileExprTyped _ ty (Deref _) | containsStruct ty = failC (typeKind ty ++ " cannot be used as a value: dereferenced pointer")
+compileExprTyped _ ty (Deref _) | isStructLike ty = failC (typeKind ty ++ " cannot be used as a value: dereferenced pointer")
 compileExprTyped _ TOwnedStr (Deref _) = failC "String cannot be used as a value: dereferenced pointer"
 compileExprTyped ctx expected (Deref e) = do
   ei <- compileExprTyped ctx (TPtr expected) e
@@ -2747,7 +2820,7 @@ compileExprTyped ctx expected (Index base idx) = do
     failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName elemTy)
   case elemTy of
     TArray _ _ -> failC "array cannot be used as a value: array element"
-    _ | containsStruct elemTy -> failC (typeKind elemTy ++ " cannot be used as a value: array element")
+    _ | isStructLike elemTy -> failC (typeKind elemTy ++ " cannot be used as a value: array element")
     _ -> pure (addrInstrs ++ loadInd elemTy)
 -- [let ]xxx = s.x;（フィールドのアドレスを計算し、その型の幅でロードする）
 compileExprTyped ctx expected (Field base field) = do
@@ -2767,9 +2840,9 @@ compileExprTyped ctx expected e@(StructLit name _) = do
     else failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
 -- String::new()・String::from(e)・値を持つ列挙子は、書き込み（compileAggregateInto）でのみ使える
 compileExprTyped ctx expected e@(PathCall tyName name _) = do
-  ty <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
+  ty <- defaultInferTy <$> lift (inferTyOf (ctxDecls ctx) (ctxEnv ctx) e)
   if ty == expected
-    then failC ((if ty == TOwnedStr then "String" else typeKind ty) ++ " cannot be used as a value: " ++ tyName ++ "::" ++ name)
+    then failC ((if ty == TOwnedStr then "String" else typeKind ty) ++ " cannot be used as a value: " ++ variantLabel tyName name)
     else failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
 -- [let ]xxx = e.len();（配列・配列へのポインタは型の要素数 N、スライスは2スロット目の長さ）
 compileExprTyped ctx expected (MethodCall recvExpr name args) = do
@@ -2932,7 +3005,8 @@ compileCompare ctx expected l r allowBool cmp
         -- Rust で #[derive(PartialEq)] を付けない構造体と同じく比べられない（構造体を要素に持つ配列も）
         _
           | leafTy <- fromMaybe opTy (comparedElemType opTy),
-            containsStruct leafTy -> failC $ case leafTy of
+            isStructLike leafTy -> failC $ case leafTy of
+              TOption _ -> "cannot compare " ++ typeName leafTy
               TDataEnum name _ -> "cannot compare enums with values: " ++ name
               _ -> "cannot compare structs"
         -- 配列は要素ごとに比べる（== と != だけ。Rust の辞書式の大小比較は扱わない）
@@ -3106,6 +3180,10 @@ compileAggregateMoving movable ctx ty dest e = case e of
   Block body@(stmts, _) | isNeverBody body -> compileNeverBody ctx stmts
   Block (stmts, tailExpr) -> do
     (env', cursor', instrs) <- compileStmtsFrom ctx {ctxEnv = Map.empty : ctxEnv ctx} stmts
+    -- Some(&s) のように、ブロックの中の String を指す値を外へ出す形（compileBlock の検査と同じ）
+    case ty of
+      TOption _ -> lift (checkNoBlockRef (ctxDecls ctx) env' tailExpr)
+      _ -> pure ()
     tailInstrs <- withTemps (compileAggregateMoving (movable ++ concatMap (ownedVars ctx) (take 1 env')) ctx {ctxEnv = env', ctxCursor = cursor'} ty dest tailExpr)
     (\drops -> instrs ++ tailInstrs ++ drops) <$> dropScope ctx env'
   If branches maybeElse -> compileIf ctx (compileAggregateMoving movable ctx ty dest . Block) branches maybeElse
@@ -3268,8 +3346,10 @@ compileStructLit ctx ty dest name inits = do
 -- 作りかけの値を正しく解放できるよう、タグを先に書く（docs/step084.md 1.5）
 compileVariant :: Ctx -> Type -> AggregateDest -> String -> String -> [Expr] -> CompileM [Instr]
 compileVariant ctx ty dest enumName variant args = do
-  (tag, valueTy, places) <- lift (variantValue (ctxDecls ctx) (ctxEnv ctx) enumName variant args)
-  when (valueTy /= ty) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName valueTy)
+  (tag, valueTy, places) <- lift (variantValue (ctxDecls ctx) (ctxEnv ctx) (Just ty) enumName variant args)
+  when (valueTy /= ty) $ do
+    found <- lift (inferTyOf (ctxDecls ctx) (ctxEnv ctx) (if null args then PathVar enumName variant else PathCall enumName variant args))
+    failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName (defaultInferTy found))
   tagInstrs <- writeValue ctx dest 0 tagType (LitTyped (toInteger tag) tagType)
   (tagInstrs ++) . concat <$> zipWithM (\(off, valTy) -> writeValue ctx dest off valTy) places args
 
@@ -3327,6 +3407,12 @@ isCall (PathCall {}) = True
 isCall (MethodCall _ "to_string" _) = True
 isCall _ = False
 
+-- Some(e)・None か（中の型は、配列リテラルの要素の型と同じく、書き込み先の型に合わせる）
+isOptionValue :: Expr -> Bool
+isOptionValue (PathCall "Option" _ _) = True
+isOptionValue (PathVar "Option" _) = True
+isOptionValue _ = False
+
 -- 積まれたアドレスにバイト数 n を足す命令列（0 なら何もしない）
 addOffset :: Int -> [Instr]
 addOffset 0 = []
@@ -3368,30 +3454,30 @@ lowerMatch decls env scrutinee arms = do
     TEnum _ vs -> Right (scrutTy, vs, scrutinee)
     -- enum へのポインタは、s.x と同じく1段だけ自動で参照外しする
     TPtr ty@(TEnum _ vs) -> Right (ty, vs, Deref scrutinee)
-    TDataEnum _ vs
-      | isPlaceExpr scrutinee, not (isTemporaryPart decls env scrutinee) -> Right (scrutTy, vs, AddrOf scrutinee)
-      | otherwise -> Right (scrutTy, vs, scrutinee)
-    TPtr ty@(TDataEnum _ vs) -> Right (ty, vs, scrutinee)
+    _
+      | Just vs <- enumVariants scrutTy ->
+          Right (scrutTy, vs, if isPlaceExpr scrutinee && not (isTemporaryPart decls env scrutinee) then AddrOf scrutinee else scrutinee)
+    TPtr ty | isStructLike ty, Just vs <- enumVariants ty -> Right (ty, vs, scrutinee)
     _ -> Left ("cannot match on a value of type " ++ typeName scrutTy ++ " (only enums are supported)")
   remaining <- foldM (foldM (cover enumTy)) variants (map fst arms)
   unless (null remaining) $
-    Left ("non-exhaustive patterns: " ++ intercalate ", " [variantKey (typeName enumTy) v | v <- remaining] ++ " not covered")
-  branches <- mapM (arm (scrutTy /= enumTy)) arms
+    Left ("non-exhaustive patterns: " ++ intercalate ", " [variantLabel (enumLabel enumTy) v | v <- remaining] ++ " not covered")
+  branches <- mapM (arm enumTy (scrutTy /= enumTy)) arms
   Right (Block ([SLetInferred matchVar value], chain branches))
   where
     -- まだ一致していない列挙子から、パターンが一致するものを除く
     cover _ [] PWild = Left "unreachable pattern: _"
     cover _ _ PWild = Right []
     cover enumTy remaining (PVariant enumName variant bindings) = do
-      (_, ty, places) <- lookupVariantDef decls env enumName variant
+      (_, ty, places) <- lookupVariantDef decls env (Just enumTy) enumName variant
       when (ty /= enumTy) $ Left ("type mismatch: expected " ++ typeName enumTy ++ ", found " ++ typeName ty)
       when (length places /= length bindings) $
         Left (wrongValues "in pattern" enumName variant (length places) (length bindings))
-      when (variant `notElem` remaining) $ Left ("unreachable pattern: " ++ variantKey enumName variant)
+      when (variant `notElem` remaining) $ Left ("unreachable pattern: " ++ variantLabel enumName variant)
       Right (filter (/= variant) remaining)
     -- 腕の (条件の列, 取り出す変数の宣言を加えた本体)
-    arm byRef (pats, body) = do
-      tests <- mapM test pats
+    arm enumTy byRef (pats, body) = do
+      tests <- mapM (test enumTy) pats
       let bound = [(name, Field (Var matchVar) (valueField variant i)) | PVariant _ variant bindings <- pats, (i, Just name) <- zip [0 ..] bindings]
           names = map fst bound
           lets = [SLetInferred name (if byRef then AddrOf place else place) | (name, place) <- bound]
@@ -3404,12 +3490,12 @@ lowerMatch decls env scrutinee arms = do
     chain branches = case (init branches, last branches) of
       ([], (_, body)) -> Block body
       (tested, (_, body)) -> If [(foldr1 Or tests, b) | (tests, b) <- tested] (Just body)
-    test (PVariant enumName variant _) = do
-      (tag, ty, _) <- lookupVariantDef decls env enumName variant
-      Right $ case ty of
-        TDataEnum _ _ -> Eq (Field (Var matchVar) tagField) (LitTyped (toInteger tag) tagType)
-        _ -> Eq (Var matchVar) (PathVar enumName variant)
-    test PWild = Right (BoolLit True)
+    test enumTy (PVariant enumName variant _) = do
+      (tag, ty, _) <- lookupVariantDef decls env (Just enumTy) enumName variant
+      Right $ if isStructLike ty then Eq (Field (Var matchVar) tagField) (LitTyped (toInteger tag) tagType) else Eq (Var matchVar) (PathVar enumName variant)
+    test _ PWild = Right (BoolLit True)
+    enumLabel (TOption _) = "Option"
+    enumLabel ty = typeName ty
     -- 識別子に '$' は使えないので、ソース上の名前とは重ならない（入れ子の match では、内側のものが外側のものを隠す）
     matchVar = "$match"
 
@@ -3527,7 +3613,7 @@ compileAggregateCopy :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
 compileAggregateCopy ctx ty dest src = do
   -- 配列リテラルは格納するとき（compileArrayLit）に、ブロック・if は末尾式ごとに（compileAggregateInto）、
   -- コピー先の型で検査する（ブロックの中のリテラルを [i64; N] と推論しないため。docs/step048.md 1.3）
-  unless (isArrayLiteral src || isBlockOrIf src) $ do
+  unless (isArrayLiteral src || isBlockOrIf src || isOptionValue src) $ do
     srcTy <- lift (inferTyOf (ctxDecls ctx) (ctxEnv ctx) src)
     case inferTyToMaybe srcTy of
       -- 型の決まらない配列リテラルの要素（[[1, 2], [3, 4]][0]）は、コピー先の型に合わせる

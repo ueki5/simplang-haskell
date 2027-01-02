@@ -7526,6 +7526,163 @@ main = (setUtf8Encoding >>) . hspec $ do
         `shouldReturn` Right "3123456\n"
       buildIn [lib, ("main.sl", "import \"a.sl\";\nenum S { A }\nfn main() {}")] `shouldReturn` Left "main.sl: enum already declared in imported file: S"
 
+  describe "Option・enum・match（字句・構文）" $ do
+    let parseSrc src = tokenize src >>= parse
+        mainBody src = (\p -> [b | FnDecl _ "main" _ _ b <- progFns p]) <$> parseSrc ("fn main() {\n" ++ src ++ "\n}")
+        opt = TOption
+        i64 = TyInt Signed W64
+    it "型（>> と >= の読み分け）" $ do
+      mainBody "let x: Option<Option<i64>>= e; let y: &Option<&[Option<u8>]> = e;"
+        `shouldBe` Right [([SLet "x" (opt (opt i64)) (Var "e"), SLet "y" (TPtr (opt (TSlice (opt (TyInt Unsigned W8))))) (Var "e")], UnitLit)]
+      mainBody "let x: Option<Option<Option<i64>>>= e;" `shouldBe` Right [([SLet "x" (opt (opt (opt i64))) (Var "e")], UnitLit)]
+    it "値とパターン（Option:: は省ける）" $
+      mainBody "match Some(1) { Some(x) => None, None => Option::Some(x), Option::Some(_) | Option::None => E::None }"
+        `shouldBe` Right
+          [ ( [],
+              Match
+                (PathCall "Option" "Some" [Lit 1])
+                [ ([PVariant "Option" "Some" [Just "x"]], ([], PathVar "Option" "None")),
+                  ([PVariant "Option" "None" []], ([], PathCall "Option" "Some" [Var "x"])),
+                  ([PVariant "Option" "Some" [Nothing], PVariant "Option" "None" []], ([], PathVar "E" "None"))
+                ]
+            )
+          ]
+    it "誤った構文" $
+      mapM_
+        (\(src, msg) -> mainBody src `shouldBe` Left msg)
+        [ ("let x: Option = e;", "missing type argument: Option<T>"),
+          ("let x: Option<i64 = e;", "expected TGt, got: TAssign"),
+          ("let x: Option<[i64]> = e;", "slice type must be used behind a reference: &[T]"),
+          ("let x = match o { Some() => 1 };", "empty parentheses after variant: Some"),
+          ("let x = match o { Some(None) => 1 };", "nested patterns are not supported"),
+          ("let x = match o { Some(Some(y)) => 1 };", "nested patterns are not supported"),
+          ("let None = 1;", "cannot redefine built-in name: None"),
+          ("for Some in 0..1 { }", "cannot redefine built-in name: Some")
+        ]
+    it "組み込みの名前は定義できない" $ do
+      parseSrc "fn Some(x: i64) {}" `shouldBe` Left "cannot redefine built-in name: Some"
+      parseSrc "fn f(None: i64) {}" `shouldBe` Left "cannot redefine built-in name: None"
+      parseSrc "static None: i64 = 1;" `shouldBe` Left "cannot redefine built-in name: None"
+      parseSrc "struct Option { x: i64 }" `shouldBe` Left "cannot redefine built-in type: Option"
+      parseSrc "enum Option { A }" `shouldBe` Left "cannot redefine built-in type: Option"
+
+  describe "Option・enum・match（compile）" $ do
+    it "static の配置（None はタグ 0、値は型のアラインメントに揃える）" $
+      (cmStatics <$> (tokenize "static A: [Option<u8>; 2] = [None, Some(7)];\nstatic B: Option<&[Option<u8>; 2]> = Some(&A);\nstatic C: Option<Option<String>> = Some(None);" >>= parse >>= compile testModule noImports))
+        `shouldBe` Right
+          [ ("_SL4main1A", 4, [SVal W32 (SInt 0), SPad 4, SVal W32 (SInt 1), SVal W8 (SInt 7), SPad 3]),
+            ("_SL4main1B", 8, [SVal W32 (SInt 1), SPad 4, SVal W64 (SAddr "_SL4main1A" 0)]),
+            ("_SL4main1C", 8, [SVal W32 (SInt 1), SPad 4, SVal W32 (SInt 0), SPad 28])
+          ]
+
+  describe "Option・enum・match（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+        decls = "struct H { a: i64 }\nenum S { C(i64), E }\nstatic G: Option<&i64> = None;\n"
+        body `failsWith` msg = compileSource (decls ++ "fn f(o: Option<i64>, p: &Option<i64>) -> i64 {\n" ++ body ++ "\n}\nfn main() {}") `shouldBe` Left msg
+        item `declFails` msg = compileSource (decls ++ item ++ "\nfn main() {}") `shouldBe` Left msg
+    it "None の型が決まらない" $
+      mapM_
+        (`failsWith` "cannot infer type of None (add a type annotation)")
+        ["let x = None; 0", "let x = [None, None]; 0", "let x = Some(None); 0", "None; 0", "match None { _ => 1 }", "let x = if true { None } else { None }; 0"]
+    it "中の型" $ do
+      "let x: Option<u8> = Some(true); 0" `failsWith` "type mismatch: expected u8, found bool"
+      "let x: Option<u8> = Some(300); 0" `failsWith` "literal out of range for u8: 300"
+      "let x: Option<u8> = o; 0" `failsWith` "type mismatch: expected Option<u8>, found Option<i64>"
+      "let x = if true { Some(1u8) } else { Some(2i64) }; 0" `failsWith` "type mismatch: Option<u8> and Option<i64>"
+      "let x: Option<Foo> = None; 0" `failsWith` "unsupported type: Foo"
+    it "Option とほかの型" $ do
+      "Some(1)" `failsWith` "type mismatch: expected i64, found Option<i64>"
+      "None" `failsWith` "type mismatch: expected i64, found Option<_>"
+      "let x: S = Some(1); 0" `failsWith` "type mismatch: expected S, found Option<i64>"
+      "let x: H = None; 0" `failsWith` "type mismatch: expected H, found Option<_>"
+      "let x: Option<i64> = S::E; 0" `failsWith` "type mismatch: expected Option<i64>, found S"
+      "let x: Option<i64> = 1; 0" `failsWith` "type mismatch: expected Option<i64>, found integer literal"
+    it "値の個数と列挙子" $ do
+      "let x = Some(); 0" `failsWith` "wrong number of values for Some: expected 1, found 0"
+      "let x = Some; 0" `failsWith` "wrong number of values for Some: expected 1, found 0"
+      "let x = Some(1, 2); 0" `failsWith` "wrong number of values for Some: expected 1, found 2"
+      "let x = None(1); 0" `failsWith` "wrong number of values for None: expected 0, found 1"
+      "let x = None(); 0" `failsWith` "empty parentheses after variant: None"
+      "let x = Option::Foo; 0" `failsWith` "no variant named Foo for enum Option"
+    it "パターン" $ do
+      "match o { Some(x) => x }" `failsWith` "non-exhaustive patterns: None not covered"
+      "match o { Option::None => 1 }" `failsWith` "non-exhaustive patterns: Some not covered"
+      "match o { None => 1, None => 2, _ => 3 }" `failsWith` "unreachable pattern: None"
+      "match o { Some => 1, _ => 2 }" `failsWith` "wrong number of values in pattern Some: expected 1, found 0"
+      "match o { S::E => 1, _ => 2 }" `failsWith` "type mismatch: expected Option<i64>, found S"
+      "match S::E { None => 1, _ => 2 }" `failsWith` "type mismatch: expected S, found Option<_>"
+      "match p { Some(x) => x, None => 0 }" `failsWith` "type mismatch: expected i64, found &i64"
+    it "比較・変換・フィールド・メソッド" $ do
+      "if o == None { } 0" `failsWith` "cannot compare Option<i64>"
+      "if [o] == [o] { } 0" `failsWith` "cannot compare Option<i64>"
+      "o as i64" `failsWith` "invalid cast: cannot cast Option<i64> to i64"
+      "o.x" `failsWith` "no field named x for type Option<i64>"
+      "o.unwrap()" `failsWith` "no method named unwrap for type Option<i64>"
+      "let x = [0; None]; 0" `failsWith` "array length must be a constant expression"
+    it "Some の中の、先に無くなる値を指すポインタ" $ do
+      "fn g() -> Option<&i64> { let x = 1; Some(&x) }" `declFails` "cannot return reference to local variable: x"
+      "fn g() -> Option<Option<&i64>> { let x = 1; if true { return Some(Some(&x)); } None }" `declFails` "cannot return reference to local variable: x"
+      "let y = 1; G = Some(&y); 0" `failsWith` "cannot store reference to local variable in static: G"
+      "let x = { let s = \"a\".to_string(); Some(&s) }; 0" `failsWith` "cannot keep reference to local variable outside its block: s"
+      "let x: Option<&str> = None; { let s = \"a\".to_string(); x = Some(&s); } 0" `failsWith` "cannot keep reference to local variable outside its block: s"
+      "let x = Some(\"a\".to_string().as_str()); 0" `failsWith` "cannot keep reference to a temporary value"
+    it "定義・書けない場所" $ do
+      "struct A { x: Option<A> }" `declFails` "recursive struct has infinite size: A"
+      "pub fn g(x: Option<H>) {}" `declFails` "private struct in public interface: H (g)"
+      "const C: Option<i64> = None;" `declFails` "invalid type for constant: C"
+      "const C: i64 = None;" `declFails` "type mismatch: expected i64, found Option<_>"
+      "static C: Option<i64> = Some(f());\nfn f() -> i64 { 1 }" `declFails` "initializer of C is not a constant expression"
+      "static C: Option<[u8; 9223372036854775807]> = None;" `declFails` "type too large: Option<[u8; 9223372036854775807]> is 9223372036854775812 bytes (maximum is 9223372036854775807)"
+      "extern \"C\" { fn g(x: Option<&u8>); }" `declFails` "type not allowed in extern function signature: Option<&u8> (g)"
+      compileSource "fn main() -> Option<i64> { None }" `shouldBe` Left "invalid return type for main: Option<i64>"
+
+  describe "compile + codegen + gcc（Option・enum・match の結合テスト）" $ do
+    it "sample/samp085-0.sl" $
+      (readFile "sample/samp085-0.sl" >>= compileSourceAndRun) `shouldReturn` "42"
+    it "いろいろな中の型・入れ子・期待型による型の決定" $
+      compileSourceAndRun
+        ( "struct P { a: u8, o: Option<u8>, b: Option<Option<i64>>, s: Option<&str> }\nstatic SP: P = P { a: 1, o: Some(2), b: Some(Some(-3)), s: Some(\"xy\") };\n"
+            ++ "fn nest(o: Option<Option<i64>>) -> i64 { match &o { Some(i) => match i { Some(v) => *v, None => 50 }, None => 60 } }\n"
+            ++ "fn g(o: Option<&[i64]>) -> usize { match o { Some(s) => s.len(), None => 99 } }\nfn big(o: Option<[u8; 3]>) -> i64 { match o { Option::Some(a) => a[2] as i64, Option::None => 0 } }\n"
+            ++ "fn u(o: Option<u8>) -> u8 { match o { Some(v) => v, None => 0 } }\n"
+            ++ "fn main() -> bool { let arr = [1, 2, 3]; let x: Option<u8>= Some(7); let y = if true { Some(1u8) } else { None }; let z: [Option<u8>; 3] = [None, Some(4), None]; let w = [None, Some(5u8)];\n"
+            ++ "let sl: Option<&[i64]> = None; sl = Some(&arr); let e: Option<()> = Some(()); let st = \"abc\".to_string(); let sr: Option<&str> = Some(&st); let p = SP; match &p.o { Some(v) => { *v = 9; } _ => { } }\n"
+            ++ "let k: Option<&Option<u8>> = Some(&x); let d = match k { Some(q) => match q { Some(v) => *v, None => 0 }, None => 0 }; let c = Some(1); c = None; let c1 = c; c = Some(8); z[0] = w[1]; p.b = Some(None);\n"
+            ++ "g(sl) == 3 && g(Some(&arr)) == 3 && g(Some(&arr[1..])) == 2 && g(None) == 99 && d == 7 && nest(SP.b) == -3 && nest(p.b) == 50 && nest(None) == 60 && nest(Some(Some(4))) == 4\n"
+            ++ "&& big(Some([1, 2, 3])) == 3 && big(None) == 0 && u(p.o) == 9 && u(SP.o) == 2 && u(z[0]) == 5 && u(z[2]) == 0 && u(y) == 1 && (match c1 { Some(_) => 1, None => 2 }) == 2\n"
+            ++ "&& (match sr { Some(s) => s == \"abc\", None => false }) && (match SP.s { Some(s) => s.len(), None => 0 }) == 2 && (match c { Some(v) => v, None => 0 }) == 8 && (match Some(3) { Some(v) => v, None => 0 }) == 3 && (match e { Some(_) => true, None => false }) }"
+        )
+        `shouldReturn` "true"
+    it "Option<&T> で指す static と、途中で抜ける match、enum の列挙子 None" $
+      compileSourceAndRun
+        ( "enum L { None, Low(i64) }\nstruct N { v: i64, next: Option<&N> }\nstatic H: N = N { v: 3, next: None };\nstatic ST: [Option<&N>; 2] = [Some(&H), None];\n"
+            ++ "fn half(n: i64) -> Option<i64> { if n % 2 == 0 { Some(n / 2) } else { None } }\nfn quarter(n: i64) -> Option<i64> { let h = match half(n) { Some(v) => v, None => { return None; } }; half(h) }\n"
+            ++ "fn num(o: Option<i64>) -> i64 { match o { Some(v) => v, None => -1 } }\nfn low(l: L) -> i64 { match l { L::None => 0, L::Low(n) => n } }\n"
+            ++ "fn main() -> bool { match ST[0] { Some(n) => { n.v = 4; n.next = Some(n); } None => { } } ST[1] = ST[0]; let t = match ST[1] { Some(n) => match n.next { Some(m) => m.v, None => 0 }, None => 0 };\n"
+            ++ "t == 4 && num(quarter(12)) == 3 && num(quarter(6)) == -1 && num(quarter(5)) == -1 && low(L::None) + low(L::Low(2)) == 2 }"
+        )
+        `shouldReturn` "true"
+    it "String を含む Option に、誤りも解放漏れも無い" $
+      runValgrind
+        ( "struct P { k: i64, s: Option<String> }\nfn mk(s: &str) -> String { s.to_string() }\nfn show(o: &Option<String>) -> String { match o { Some(s) => *s, None => mk(\"-\") } }\n"
+            ++ "fn get(n: i64) -> Option<String> { if n == 0 { return None; } let x = Some(mk(\"x\")); if n == 1 { return x; } let y = Some({ if n == 2 { return Some(mk(\"two\")); } mk(\"y\") }); x = y; x = x; x }\n"
+            ++ "fn eat(o: Option<P>) -> String { match o { Some(p) => show(&p.s), None => mk(\"none\") } }\n"
+            ++ "fn main() -> String { let o = mk(\"\"); for i in 0..4 { let g = get(i); let h = g; match &h { Some(s) => { s.push('!'); } None => { if i == 9 { break; } } } o.push_str((show(&g) + show(&h).as_str()).as_str()); }\n"
+            ++ "let a = [get(1); 2]; a[0] = None; let n: Option<Option<String>> = Some(a[1]); n = Some(None); n = Some(get(2)); get(3); Some(mk(\"z\"));\n"
+            ++ "o.push_str(eat(Some(P { k: 1, s: a[1] })).as_str()); o.push_str(eat(None).as_str()); o.push_str((match n { Some(i) => show(&i), None => mk(\"?\") }).as_str()); o + show(&a[0]).as_str() }"
+        )
+        `shouldReturn` (ExitSuccess, "--xx!twotwo!yy!xnonetwo-\n")
+    it "別のソースの型の Option" $ do
+      let lib = ("a.sl", "pub struct P { pub v: i64, pub next: Option<&P> }\npub enum C { A, B(i64) }\npub static Z: P = P { v: 5, next: None };\npub fn find(k: i64) -> Option<C> { if k == 0 { None } else { Some(C::B(k)) } }\n")
+          buildIn srcs = withSources srcs $ \dir -> do
+            r <- build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing)
+            case r of
+              Left e -> pure (Left (drop (length dir + 1) e))
+              Right () -> Right <$> readProcess (dir </> "prog") [] ""
+      buildIn [lib, ("main.sl", "import \"a.sl\";\nfn n(o: Option<C>) -> i64 { match o { Some(c) => match c { C::B(k) => k, C::A => 1 }, None => 0 } }\nfn main() -> i64 { let p = P { v: 2, next: Some(&Z) }; let q = match p.next { Some(z) => z.v, None => 0 }; q * 100 + n(find(7)) * 10 + n(find(0)) + n(Some(C::A)) }")]
+        `shouldReturn` Right "571\n"
+      buildIn [lib, ("main.sl", "import \"a.sl\";\nfn main() { let x: Option<i64> = find(1); }")] `shouldReturn` Left "main.sl: type mismatch: expected Option<i64>, found Option<a::C>"
+
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
 testModule = "main"
