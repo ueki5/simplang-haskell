@@ -121,9 +121,9 @@ data Instr
   | -- 操作スタックの [先頭アドレス, 長さ, 位置]（先頭が位置）をpopし、文字列のその位置が文字の境界なら 1、
     -- そうでなければ（長さより大きいときも）0 をpushする（s.is_char_boundary(i) 用。docs/step071.md 1.3）
     IStrBoundary
-  | -- ISliceRange の &str と同じ値をpopし、範囲が正しければ [先頭アドレス, 長さ, 1]、範囲外か端が文字の途中なら [0, 0, 0] を
+  | -- ISliceRange と同じ値をpopし、範囲が正しければ [先頭アドレス, 長さ, 1]、範囲外か端が文字の途中なら [0, 0, 0] を
     -- pushする（先頭が Option のタグになる。s.get(a..b) 用。docs/step086.md 1.7）
-    IStrGet (Maybe RangeEnd)
+    ISliceGet (Maybe RangeEnd) SliceUnit
   | -- 操作スタックの [アドレス] をpopし、そこから始まる UTF-8 の1文字を復号して [次の文字のアドレス, 文字]（先頭が文字）をpushする
     -- （for c in s.chars() 用。&str は必ず正しい UTF-8 なので検査はしない。docs/step074.md 1.4）
     IDecodeChar
@@ -218,6 +218,7 @@ storageWidth TStr = W64
 -- 構造体は幅の異なる値の集まりなので、1つの格納幅を持たない
 -- String は3つの値とも64bit（先頭ポインタ・長さ・容量）
 storageWidth TOwnedStr = W64
+storageWidth (TVec _) = W64
 storageWidth (TStruct name) = error ("storageWidth: struct has no single width: " ++ name)
 storageWidth (TDataEnum name _) = error ("storageWidth: enum has no single width: " ++ name)
 storageWidth (TOption _) = error "storageWidth: Option has no single width"
@@ -325,6 +326,7 @@ typeKind :: Type -> String
 typeKind (TEnum _ _) = "enum"
 typeKind (TDataEnum _ _) = "enum"
 typeKind (TOption _) = "enum"
+typeKind (TVec _) = "Vec"
 typeKind _ = "struct"
 
 -- 変数がスタック上に占有するバイト数（配列は 要素数 × 要素の占有バイト数。構造体はパディングを含む）。
@@ -332,6 +334,7 @@ typeKind _ = "struct"
 stackBytes :: Structs -> Type -> Int
 stackBytes structs (TArray elemTy n) = n * stackBytes structs elemTy
 stackBytes _ TOwnedStr = 24
+stackBytes _ (TVec _) = 24
 stackBytes structs (TStruct name) = maybe 0 sdSize (Map.lookup name structs)
 stackBytes structs (TDataEnum name _) = maybe 0 sdSize (Map.lookup name structs)
 stackBytes structs ty@(TOption _) = fromInteger (typeSize structs ty)
@@ -365,7 +368,12 @@ checkTypeSize structs ty = case ty of
   TOption t -> checkTypeSize structs t >> checkSize ty (typeSize structs ty)
   TPtr t -> checkTypeSize structs t
   TSlice t -> checkTypeSize structs t
+  TVec t -> checkTypeSize structs t >> checkVecElem structs t
   _ -> Right ()
+
+-- Vec の要素にはヒープを持つ型を置けない（複製・解放を領域ごとまとめて行うため。docs/step087.md 1.1）
+checkVecElem :: Structs -> Type -> Either String ()
+checkVecElem structs t = when (ownsHeap structs t) $ Left ("Vec of heap-owning type is not supported: " ++ typeName (TVec t))
 
 checkSize :: Type -> Integer -> Either String ()
 checkSize ty size =
@@ -384,6 +392,7 @@ alignOf _ ty = widthBytes (storageWidth ty)
 ownsHeap :: Structs -> Type -> Bool
 ownsHeap structs ty = case ty of
   TOwnedStr -> True
+  TVec _ -> True
   TArray elemTy _ -> ownsHeap structs elemTy
   TStruct name -> maybe False sdOwnsHeap (Map.lookup name structs)
   TDataEnum name _ -> maybe False sdOwnsHeap (Map.lookup name structs)
@@ -397,6 +406,7 @@ isAggregate (TStruct _) = True
 isAggregate (TDataEnum _ _) = True
 isAggregate (TOption _) = True
 isAggregate TOwnedStr = True
+isAggregate (TVec _) = True
 isAggregate _ = False
 
 -- 構造体か、メモリ上で扱う enum か
@@ -423,6 +433,7 @@ structNamesIn ty = case ty of
   TSlice t -> structNamesIn t
   TArray t _ -> structNamesIn t
   TOption t -> structNamesIn t
+  TVec t -> structNamesIn t
   _ -> []
 
 -- 型に現れる構造体・enum の名前（パース時はどちらも TStruct）を、解決済みの型に置き換える
@@ -433,6 +444,7 @@ renameTypes names ty = case ty of
   TSlice t -> TSlice (renameTypes names t)
   TArray t n -> TArray (renameTypes names t) n
   TOption t -> TOption (renameTypes names t)
+  TVec t -> TVec (renameTypes names t)
   _ -> ty
 
 -- ソース上の型に現れる構造体・enum の名前がすべて見えているか検査する
@@ -484,6 +496,7 @@ typeName (TStruct name) = name
 typeName (TEnum name _) = name
 typeName (TDataEnum name _) = name
 typeName (TOption t) = "Option<" ++ typeName t ++ ">"
+typeName (TVec t) = "Vec<" ++ typeName t ++ ">"
 typeName (TyInt Unsigned W8) = "u8"
 typeName (TyInt Signed W8) = "i8"
 typeName (TyInt Signed W32) = "i32"
@@ -822,6 +835,7 @@ withTemps act = (\(instrs, clears, drops) -> clears ++ instrs ++ drops) <$> open
 -- String のほかは、先頭の8バイトを 0 にし、8バイトずらした位置へ重ねて写して、全体を 0 で埋める
 clearTemp :: Temp -> [Instr]
 clearTemp (off, TOwnedStr, _) = [Push 0, Store W64 (off + 16)]
+clearTemp (off, TVec _, _) = [Push 0, Store W64 (off + 16)]
 clearTemp (off, _, size) = [Push 0, Store W64 off, LoadAddr off, LoadAddr (off + 8), IMemCopy (size - 8)]
 
 clearLocal :: Ctx -> Type -> Int -> [Instr]
@@ -837,12 +851,14 @@ dropLocals vars = concat <$> mapM (\(off, ty) -> (\drop' -> LoadAddr off : drop'
 -- 操作スタック先頭のアドレスにある、型 ty の値を解放する（アドレスは残す）
 dropValue :: Type -> CompileM [Instr]
 dropValue TOwnedStr = pure [ICall bufDropSym 1 1]
+dropValue (TVec _) = pure [ICall bufDropSym 1 1]
 dropValue ty = (\sym -> [ICall sym 1 1]) <$> useGlue GlueDrop ty
 
 -- srcAddr にある型 ty の値を複製し、dstAddr に作る（どちらもアドレスを積む命令列）
-cloneValue :: Type -> [Instr] -> [Instr] -> CompileM [Instr]
-cloneValue TOwnedStr srcAddr dstAddr = pure (loadStrView srcAddr ++ dstAddr ++ cloneBytes)
-cloneValue ty srcAddr dstAddr = (\sym -> srcAddr ++ dstAddr ++ [ICall sym 2 1, IPop]) <$> useGlue GlueClone ty
+cloneValue :: Structs -> Type -> [Instr] -> [Instr] -> CompileM [Instr]
+cloneValue _ TOwnedStr srcAddr dstAddr = pure (loadHeapView srcAddr ++ dstAddr ++ cloneElems 1)
+cloneValue structs (TVec t) srcAddr dstAddr = pure (loadHeapView srcAddr ++ dstAddr ++ cloneElems (stackBytes structs t))
+cloneValue _ ty srcAddr dstAddr = (\sym -> srcAddr ++ dstAddr ++ [ICall sym 2 1, IPop]) <$> useGlue GlueClone ty
 
 -- 型 ty の複製・解放の関数を使うことを記録し、その名前を返す
 useGlue :: GlueKind -> Type -> CompileM String
@@ -908,7 +924,7 @@ glueBody structs kind ty =
       GlueClone -> ([StoreArg 0 W64 src, StoreArg 1 W64 dst], [src, dst], [Push 0])
       GlueDrop -> ([StoreArg 0 W64 self, Load W64 self, Store W64 src], [src], [Load W64 self])
     each partTy off = case kind of
-      GlueClone -> cloneValue partTy (Load W64 src : addOffset off) (Load W64 dst : addOffset off)
+      GlueClone -> cloneValue structs partTy (Load W64 src : addOffset off) (Load W64 dst : addOffset off)
       GlueDrop -> (\drop' -> (Load W64 src : addOffset off) ++ drop' ++ [IPop]) <$> dropValue partTy
 
 -- スコープで宣言した、ヒープを持つ型の変数の (オフセット, 型)（後に宣言したものから）
@@ -1237,9 +1253,9 @@ data PlacePath = PlacePath Loc String [Maybe String]
 -- 文字列の中身を指す式（s.chars()・s.as_bytes()・&s.as_bytes()[1..] など）が指す String の場所
 viewedString :: Ctx -> Expr -> Maybe PlacePath
 viewedString ctx e
-  | Right (Just ty) <- inferMaybeType (ctxDecls ctx) (ctxEnv ctx) e, isStringRecv ty = placePath ctx e
+  | Right (Just ty) <- inferMaybeType (ctxDecls ctx) (ctxEnv ctx) e, isStringRecv ty || isVecRecv ty = placePath ctx e
   | otherwise = case e of
-      MethodCall recv name _ | name `elem` ["chars", "as_bytes", "as_str"] -> viewedString ctx recv
+      MethodCall recv name _ | name `elem` ["chars", "as_bytes", "as_str", "as_slice"] -> viewedString ctx recv
       AddrOf (SliceRange base _ _) -> viewedString ctx base
       GetRange base _ _ -> viewedString ctx base
       MethodCall recv name _ | isUnwrapMethod name -> viewedString ctx recv
@@ -1321,9 +1337,11 @@ elementSteps ctx e = do
   elemTy <- case iterTy of
     ITKnown (TPtr (TArray elemTy _)) -> pure elemTy
     ITKnown (TSlice elemTy) -> pure elemTy
+    ITKnown (TPtr (TVec elemTy)) -> pure elemTy
     ITIntLit -> failC "cannot iterate over a value of type integer literal"
     _ -> case defaultInferTy iterTy of
-      ty@(TArray _ _) -> failC ("cannot iterate over " ++ typeName ty ++ " by value (use & to iterate over references)")
+      ty
+        | isArrayOrVec ty -> failC ("cannot iterate over " ++ typeName ty ++ " by value (use & to iterate over references)")
       TStr -> failC "cannot iterate over a value of type &str (use .chars() to iterate over characters)"
       ty -> failC ("cannot iterate over a value of type " ++ typeName ty)
   let sliceTy = TSlice elemTy
@@ -1344,6 +1362,11 @@ elementSteps ctx e = do
         fsVarType = varTy,
         fsCursor = var
       }
+  where
+    isArrayOrVec ty = case ty of
+      TArray _ _ -> True
+      TVec _ -> True
+      _ -> False
 
 -- 文字列 recv の文字（for c in recv.chars()）。次の文字のアドレスと、終わりのアドレスを置く。
 -- 文字は1〜4バイトなので、残りの個数は数えない（docs/step074.md 1.3）
@@ -1549,14 +1572,16 @@ refTarget :: Decls -> Env -> Expr -> Maybe RefTarget
 refTarget decls env expr = case expr of
   AddrOf place -> case place of
     Var name | Just (LLocal _, ty) <- lookupVar name env -> Just (RefLocal name ty (scopeDepth name env))
-    _ | Just base <- placeBase place -> firstJust (ofAggregate pointee base) (ofView base)
+    _ | Just base <- placeBase place -> firstJust (ofAggregate (fromMaybe pointee (vecOnPath place)) base) (ofView base)
     _ -> Nothing
   -- s.get(a..b).unwrap() は、受け手の Option の中の値と同じものを指す（docs/step086.md 1.7）
   MethodCall recv name args
     | isUnwrapMethod name ->
         if maybe False isOption (either (const Nothing) id (inferMaybeType decls env recv)) then listToMaybe (mapMaybe (refTarget decls env) (recv : args)) else Nothing
+  -- v.get(i) は &v[i] と同じ場所を指す
+  MethodCall recv "get" [idx] -> firstJust (refTarget decls env (AddrOf (Index recv idx))) (ofView (MethodCall recv "as_str" []))
   MethodCall {} -> ofView expr
-  GetRange base _ _ -> ofView (MethodCall base "as_str" [])
+  GetRange base start end -> firstJust (refTarget decls env (AddrOf (SliceRange base start end))) (ofView (MethodCall base "as_str" []))
   Block (stmts, tailExpr) ->
     either (const Nothing) (\env' -> refTarget decls env' tailExpr) (blockEnv decls env stmts)
   -- if は各分岐の本体をブロックと同じくたどる
@@ -1583,15 +1608,21 @@ refTarget decls env expr = case expr of
       | otherwise = Nothing
     -- String の中身を指す値（s.as_str()・s.as_bytes()・s.as_ptr() と、その部分 s.as_str()[1..]・s.as_bytes()[1..]）
     ofView (MethodCall recv name _)
-      | name `elem` ["as_str", "as_bytes", "as_ptr"] =
+      | name `elem` ["as_str", "as_bytes", "as_ptr", "as_slice"] =
           case inferMaybeType decls env recv of
-            Right (Just TOwnedStr)
-              | isPlaceExpr recv, not (isTemporaryPart decls env recv) -> ofAggregate TOwnedStr recv
-              | otherwise -> Just RefTemp
+            Right (Just ty)
+              | isHeapBuf ty ->
+                  if isPlaceExpr recv && not (isTemporaryPart decls env recv) then ofAggregate ty recv else Just RefTemp
             Right (Just TStr) -> ofView recv
+            Right (Just (TSlice _)) -> ofView recv
             _ -> Nothing
-    ofView (AddrOf (SliceRange base _ _)) = firstJust (ofAggregate TOwnedStr base) (ofView base)
+    ofView e@(AddrOf (SliceRange _ _ _)) = refTarget decls env e
     ofView _ = Nothing
+    -- 場所の途中で通る Vec（要素はその領域にあるので、Vec と一緒に無くなる）
+    vecOnPath place =
+      placeBase place >>= \base -> case inferMaybeType decls env base of
+        Right (Just ty@(TVec _)) -> Just ty
+        _ -> vecOnPath base
 
 -- ブロック内の宣言だけをたどった Env（型推論・ダングリングの検査用。場所はダミーのローカル変数とする）。
 -- 文の検査は行わない（コンパイル時に compileStmtsFrom が行う）
@@ -1618,8 +1649,9 @@ unifyType t1 t2
 --   ITArray e n … 要素の型の決まらない配列（[3, 4] など。要素の型が決まれば ITKnown (TArray t n) にする）
 --   ITNever     … 発散型 !（必ず抜けて値を返さないブロック・if。どの型とも合う。docs/step082.md）
 --   ITOption e  … 中の型の決まらない Option（Some(1)・None など。中の型が決まれば ITKnown (TOption t) にする。docs/step085.md 1.4）
---   ITUnknown   … まったく分からない型（None の中の型。どの型とも合う）
-data InferTy = ITKnown Type | ITIntLit | ITArray InferTy Int | ITNever | ITOption InferTy | ITUnknown
+--   ITVec e     … 要素の型の決まらない Vec（Vec::new()・Vec::from([1, 2]) など。docs/step087.md 1.2）
+--   ITUnknown   … まったく分からない型（None の中の型・Vec::new() の要素の型。どの型とも合う）
+data InferTy = ITKnown Type | ITIntLit | ITArray InferTy Int | ITNever | ITOption InferTy | ITVec InferTy | ITUnknown
   deriving (Show, Eq)
 
 -- 未確定の部分に既定の型（整数リテラルは i64、発散型は ()）を当てはめる
@@ -1629,6 +1661,7 @@ defaultInferTy ITIntLit = TyInt Signed W64
 defaultInferTy (ITArray e n) = TArray (defaultInferTy e) n
 defaultInferTy ITNever = TUnit
 defaultInferTy (ITOption e) = TOption (defaultInferTy e)
+defaultInferTy (ITVec e) = TVec (defaultInferTy e)
 defaultInferTy ITUnknown = unknownTy
 
 -- 分からない型の、エラーメッセージ用の仮の型（`Option<_>` と表示する。名前 _ の構造体は定義できない）
@@ -1649,6 +1682,8 @@ fitsType _ (ITArray _ _) = False
 fitsType _ ITNever = True
 fitsType (TOption ty) (ITOption e) = fitsType ty e
 fitsType _ (ITOption _) = False
+fitsType (TVec ty) (ITVec e) = fitsType ty e
+fitsType _ (ITVec _) = False
 fitsType _ ITUnknown = True
 
 -- 推論の途中の型の単一化。発散型は何と合わせても相手の型になり、整数リテラルは他方に合わせ（整数型かどうかの検査は命令列を作るときに行う）、
@@ -1666,14 +1701,17 @@ unifyInferTy t1 t2 = case (t1, t2) of
   (ITArray e1 n1, ITArray e2 n2) | n1 == n2 -> elems n1 e1 e2
   (ITArray e n1, ITKnown (TArray elemTy n2)) | n1 == n2 -> elems n1 e (ITKnown elemTy)
   (ITKnown (TArray elemTy n1), ITArray e n2) | n1 == n2 -> elems n1 (ITKnown elemTy) e
-  (ITOption e1, ITOption e2) -> inner e1 e2
-  (ITOption e, ITKnown (TOption t)) -> inner e (ITKnown t)
-  (ITKnown (TOption t), ITOption e) -> inner (ITKnown t) e
+  (ITOption e1, ITOption e2) -> inner optionInferTy e1 e2
+  (ITOption e, ITKnown (TOption t)) -> inner optionInferTy e (ITKnown t)
+  (ITKnown (TOption t), ITOption e) -> inner optionInferTy (ITKnown t) e
+  (ITVec e1, ITVec e2) -> inner vecInferTy e1 e2
+  (ITVec e, ITKnown (TVec t)) -> inner vecInferTy e (ITKnown t)
+  (ITKnown (TVec t), ITVec e) -> inner vecInferTy (ITKnown t) e
   _ -> mismatch
   where
     -- 要素どうしが合わなければ、配列全体の型エラーにする
     elems n e1 e2 = either (const mismatch) (Right . arrayInferTy n) (unifyInferTy e1 e2)
-    inner e1 e2 = either (const mismatch) (Right . optionInferTy) (unifyInferTy e1 e2)
+    inner wrap e1 e2 = either (const mismatch) (Right . wrap) (unifyInferTy e1 e2)
     mismatch = Left ("type mismatch: " ++ typeName (defaultInferTy t1) ++ " and " ++ typeName (defaultInferTy t2))
 
 -- 長さ n の配列の推論の途中の型（要素の型が決まれば確定した配列、決まらなければ要素の型の決まらない配列）
@@ -1685,6 +1723,11 @@ arrayInferTy n elemTy = ITArray elemTy n
 optionInferTy :: InferTy -> InferTy
 optionInferTy (ITKnown t) = ITKnown (TOption t)
 optionInferTy t = ITOption t
+
+-- 要素の型の推論から、Vec の推論の途中の型を作る
+vecInferTy :: InferTy -> InferTy
+vecInferTy (ITKnown t) = ITKnown (TVec t)
+vecInferTy t = ITVec t
 
 -- 式中の変数参照・関数呼び出しから型を推論する（整数リテラルのみの部分木は Nothing = 未確定のまま単一化する）。
 -- bool リテラルは曖昧さがないため常に Just TBool。要素の型の決まらない配列は既定の型（[i64; N]）にする
@@ -1758,7 +1801,10 @@ inferTyOf decls env expr = go expr
         ITKnown (TPtr (TArray elemTy _)) -> Right (ITKnown elemTy)
         ITKnown (TSlice elemTy) -> Right (ITKnown elemTy)
         ITKnown (TPtr (TSlice elemTy)) -> Right (ITKnown elemTy)
+        ITKnown (TVec elemTy) -> Right (ITKnown elemTy)
+        ITKnown (TPtr (TVec elemTy)) -> Right (ITKnown elemTy)
         ITArray elemTy _ -> Right elemTy
+        ITVec elemTy -> Right elemTy
         ITKnown other -> Left ("cannot index into a value of type " ++ typeName other)
         ITIntLit -> Left "cannot index into a value of type integer literal"
         _ -> Left ("cannot index into a value of type " ++ typeName (defaultInferTy t))
@@ -1773,6 +1819,16 @@ inferTyOf decls env expr = go expr
     go (PathCall "Option" variant args) = do
       _ <- pathCallType decls env "Option" variant args
       optionInferTy <$> foldM (\_ arg -> go arg) ITUnknown args
+    go (PathCall "Vec" "new" []) = Right (ITVec ITUnknown)
+    go (PathCall "Vec" "from" [arg]) = do
+      t <- go arg
+      case t of
+        ITArray elemTy _ -> Right (ITVec elemTy)
+        ITKnown ty | not (isVecRecv ty), Just elemTy <- sliceElemType ty -> Right (ITKnown (TVec elemTy))
+        _ -> Left ("type mismatch: expected array or slice, found " ++ maybe "integer literal" typeName (inferTyToMaybe t))
+    go (PathCall "Vec" name args) = Left $ case lookup name [("new", 0), ("from", 1)] of
+      Just arity -> wrongArity ("Vec::" ++ name) arity args
+      Nothing -> "no function named " ++ name ++ " for type Vec"
     go (PathCall tyName name args) = ITKnown <$> pathCallType decls env tyName name args
     -- &a[1..3] の型は &[T]（配列でもスライスでも。&[T; N] にはならない）、&str なら &str
     go (AddrOf e@(SliceRange base _ _)) = do
@@ -1789,12 +1845,15 @@ inferTyOf decls env expr = go expr
     go (MethodCall recv name args) = do
       t <- go recv
       recvTy <- methodValueRecvType (inferTyToMaybe t) name args
-      when (isOption recvTy) $ checkInferred recvTy
+      checkInferred recvTy
       Right (ITKnown (methodResultType name recvTy))
     go (GetRange base _ _) = do
       t <- go base
       case slicedType t of
-        Right TStr -> Right (ITKnown (TOption TStr))
+        Right ty -> do
+          -- 一時値の配列の中は指せない。String・Vec の一時値は、文の終わりまで残るので使える
+          unless (maybe False isHeapBuf (inferTyToMaybe t)) $ checkNotTemporaryPart decls env (SliceRange base Nothing Nothing)
+          ITKnown (TOption ty) <$ checkInferred ty
         _ -> Left ("no method named get for type " ++ maybe "integer literal" typeName (inferTyToMaybe t))
     go (Typed _ ty) = Right (ITKnown ty)
     go UnwrapFailed = Right ITNever
@@ -1871,6 +1930,7 @@ slicedType t = case t of
   ITKnown (TPtr ty) -> maybe (cannotSlice (TPtr ty)) Right (sliceOf ty)
   ITKnown ty -> maybe (cannotSlice ty) Right (sliceOf ty)
   ITArray elemTy _ -> Right (TSlice (defaultInferTy elemTy))
+  ITVec elemTy -> Right (TSlice (defaultInferTy elemTy))
   ITIntLit -> Left "cannot slice a value of type integer literal"
   _ -> cannotSlice (defaultInferTy t)
   where
@@ -1878,6 +1938,7 @@ slicedType t = case t of
     sliceOf (TSlice elemTy) = Just (TSlice elemTy)
     sliceOf TStr = Just TStr
     sliceOf TOwnedStr = Just TStr
+    sliceOf (TVec elemTy) = Just (TSlice elemTy)
     sliceOf _ = Nothing
     cannotSlice ty = Left ("cannot slice a value of type " ++ typeName ty)
 
@@ -1925,6 +1986,13 @@ fieldOfType decls mty field = case mty of
 -- &str のメソッド（strMethodArity）だけ
 methodRecvType :: Maybe Type -> String -> [Expr] -> Either String Type
 -- &&[T]・&&str は1段だけ自動で参照外しする
+methodRecvType (Just ty) name args
+  | Just vecTy <- vecOf ty, Just arity <- vecMethodArity name = if length args == arity then Right vecTy else Left (wrongArity name arity args)
+  | name == "get", not (isVecRecv ty), isJust (sliceElemType ty) = if length args == 1 then Right ty else Left (wrongArity name 1 args)
+  where
+    vecOf (TPtr t@(TVec _)) = Just t
+    vecOf t@(TVec _) = Just t
+    vecOf _ = Nothing
 methodRecvType (Just ty@(TPtr inner)) name args
   | isSlotsPtr ty, name == "len" || (inner == TStr && isJust (strMethodArity name)) = methodRecvType (Just inner) name args
 -- String・&String は、&str のメソッドを &str として受ける。as_str() は String だけ、to_string() は &str だけ（docs/step078.md 1.4）
@@ -1964,6 +2032,32 @@ wrongArity name arity args = "wrong number of arguments for " ++ name ++ ": expe
 isStringRecv :: Type -> Bool
 isStringRecv ty = ty == TOwnedStr || ty == TPtr TOwnedStr
 
+-- Vec<T>・&Vec<T> か
+isVecRecv :: Type -> Bool
+isVecRecv (TVec _) = True
+isVecRecv (TPtr (TVec _)) = True
+isVecRecv _ = False
+
+-- ヒープの領域を1つ持つ型（String・Vec）か。先頭の2つの値（アドレスと長さ）が、中身を指す &str・スライスと同じ表現になる
+isHeapBuf :: Type -> Bool
+isHeapBuf ty = ty == TOwnedStr || (case ty of TVec _ -> True; _ -> False)
+
+-- 添字を書ける型（配列・スライス・Vec と、それらへのポインタ）の要素の型
+sliceElemType :: Type -> Maybe Type
+sliceElemType (TPtr t) = direct t
+  where
+    direct (TPtr _) = Nothing
+    direct t' = sliceElemType t'
+sliceElemType (TArray t _) = Just t
+sliceElemType (TSlice t) = Just t
+sliceElemType (TVec t) = Just t
+sliceElemType _ = Nothing
+
+-- Vec のメソッドの引数の個数（docs/step087.md 1.4）。$shrink（長さを1減らす）・$end（末尾の要素の次を指すポインタ）は、
+-- pop() の置き換え（lowerMethod）が使う内部のメソッド
+vecMethodArity :: String -> Maybe Int
+vecMethodArity name = lookup name [("len", 0), ("as_slice", 0), ("push", 1), ("pop", 0), ("get", 1), ("$shrink", 0), ("$end", 0)]
+
 -- String の末尾を書き換えるメソッドの引数の個数。$pop は pop() の置き換え（lowerMethod）が使う内部のメソッドで、
 -- 取り除いた文字を返す（空なら文字にならない値 0xffffffff）
 stringModifyArity :: String -> Maybe Int
@@ -1985,7 +2079,7 @@ isOption _ = False
 
 -- ほかの式へ置き換えるメソッドか（lowerMethod）
 isLoweredMethod :: String -> Bool
-isLoweredMethod name = name `elem` ["pop", "find"] || isJust (optionMethodArity name)
+isLoweredMethod name = name `elem` ["pop", "find", "get"] || isJust (optionMethodArity name)
 
 -- lowerMethod の作る隠し変数か（$match は、ソースに書いた match の対象なので除く）
 isMethodVar :: String -> Bool
@@ -2026,6 +2120,13 @@ methodValueRecvType mty name args = do
 
 -- メソッドの戻り値の型（len() は usize、as_ptr() は先頭のバイトへのポインタ &u8、as_bytes() は &[u8]）
 methodResultType :: String -> Type -> Type
+methodResultType "get" ty | Just t <- sliceElemType ty = TOption (TPtr t)
+methodResultType name (TVec t) = case name of
+  "as_slice" -> TSlice t
+  "pop" -> TOption t
+  "$end" -> TPtr t
+  "len" -> TUsize
+  _ -> TUnit
 methodResultType "as_ptr" _ = TPtr (TyInt Unsigned W8)
 methodResultType "as_bytes" _ = TSlice (TyInt Unsigned W8)
 methodResultType "is_char_boundary" _ = TBool
@@ -2054,7 +2155,15 @@ inferType decls env expr = do
 
 -- 中の型の決まらない None が残っていればエラーとする
 checkInferred :: Type -> Either String ()
-checkInferred ty = when (typeName unknownTy `elem` structNamesIn ty) $ Left "cannot infer type of None (add a type annotation)"
+checkInferred ty = case ty of
+  TVec t | t == unknownTy -> Left "cannot infer element type of Vec (add a type annotation)"
+  TVec t -> checkInferred t
+  TOption t -> checkInferred t
+  TArray t _ -> checkInferred t
+  TSlice t | t == unknownTy -> checkInferred (TVec t)
+  TSlice t -> checkInferred t
+  TPtr t -> checkInferred t
+  _ -> when (ty == unknownTy) $ Left "cannot infer type of None (add a type annotation)"
 
 -- 比較演算の被演算子同士の共通の型を決定する（外側の expected とは独立に推論する）。
 -- 片方が配列リテラルなら、リテラルの要素の型は他方の型に合わせる（無型の配列リテラルを [i64; N] と推論しないため）。
@@ -2390,6 +2499,10 @@ evalStatic decls lenEnv consts staticTypes (name, ty, e) = (name,alignOf structs
         literal (StrLit str) = (++ [(16, 8, SVal W64 (SInt 0))]) <$> evalInit TStr (StrLit str)
         literal _ = notConst
         notConst = Left ("initializer of " ++ name ++ " is not a constant expression")
+    -- Vec の初期値は、容量 0 の空の値だけ（docs/step087.md 1.7）
+    evalInit (TVec _) e1 = case e1 of
+      PathCall "Vec" "new" [] -> Right (slots (SStr []) 0 ++ [(16, 8, SVal W64 (SInt 0))])
+      _ -> Left ("initializer of " ++ name ++ " is not a constant expression (only Vec::new() is allowed)")
     evalInit (TSlice elemTy) e1 = do
       (addr, len) <- evalSliceConst decls consts staticTypes name elemTy e1
       Right (slots addr len)
@@ -2652,10 +2765,13 @@ compileExprTyped ctx (TSlice elemTy) e
     elemTy' == elemTy = do
       instrs <- compileExprTyped ctx (TPtr (TArray elemTy n)) e
       pure (instrs ++ [Push n])
+-- &Vec<T> も、中身を指す &[T] へ変換する（docs/step087.md 1.5）
+compileExprTyped ctx (TSlice elemTy) e
+  | Right (Just ty@(TPtr (TVec elemTy'))) <- inferMaybeType (ctxDecls ctx) (ctxEnv ctx) e, elemTy' == elemTy = loadHeapView <$> compileExprTyped ctx ty e
 -- 期待型が &str の箇所では、&String 型の式を &str へ変換する（docs/step078.md 1.4）
 compileExprTyped ctx TStr e
   | Right (Just (TPtr TOwnedStr)) <- inferMaybeType (ctxDecls ctx) (ctxEnv ctx) e = compileStrValue ctx e
--- o.unwrap()・s.find(t) など、ほかの式へ置き換えるメソッド
+-- o.unwrap()・s.find(t)・v.get(i) など、ほかの式へ置き換えるメソッド
 compileExprTyped ctx expected e@(MethodCall recv name args) | isLoweredMethod name = compileLowered ctx expected recv name args e >>= compileExprTyped ctx expected
 compileExprTyped ctx expected (Typed e _) = compileExprTyped ctx expected e
 compileExprTyped _ _ UnwrapFailed = pure [Jmp unwrapErrorLabel]
@@ -2835,7 +2951,7 @@ compileExprTyped ctx expected (Call name args) =
       -- 配列・構造体を返す fn の呼び出しは、戻り先を渡す compileAggregateInto（compileAggregateCall）だけが扱う
       | TArray _ _ <- retTy -> failC "array cannot be used as a value: function call"
       | isStructLike retTy -> failC (typeKind retTy ++ " cannot be used as a value: function call")
-      | TOwnedStr <- retTy -> failC "String cannot be used as a value: function call"
+      | isHeapBuf retTy -> failC (typeName retTy ++ " cannot be used as a value: function call")
       | otherwise -> do
           (argInstrs, afterCall) <- compileCallArgs ctx paramTys args
           pure
@@ -2850,24 +2966,9 @@ compileExprTyped ctx expected e@(AddrOf (SliceRange base start end)) = do
   ty <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
   when (ty /= expected) $
     failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
-  (unit, baseLen, baseInstrs, cursor) <- case ty of
-    TStr -> strBase
-    _ -> do
-      (elemTy, len, instrs, cur) <- arrayBase ctx Nothing base
-      pure (SliceElems (stackBytes (ctxStructs ctx) elemTy), len, instrs, cur)
+  (unit, baseLen, instrs) <- rangeOperands ctx (ty == TStr) base start end
   lift (checkLiteralSliceRange baseLen start end)
-  let compileBound = compileExprTyped ctx {ctxCursor = cursor} TUsize
-      lenInstrs = case baseLen of
-        StaticLen len -> [Push len]
-        DynLen -> []
-  startInstrs <- maybe (pure [Push 0]) compileBound start
-  endInstrs <- maybe (pure []) (compileBound . snd) end
-  pure (baseInstrs ++ lenInstrs ++ startInstrs ++ endInstrs ++ [ISliceRange (fst <$> end) unit])
-  where
-    -- &str・String は添字の基底（arrayBase）にならないので、値の2スロットをここで積む（ポインタは1段だけ参照外しする）
-    strBase = do
-      instrs <- compileStrValue ctx base
-      pure (SliceStr, DynLen, instrs, ctxCursor ctx)
+  pure (instrs ++ [ISliceRange (fst <$> end) unit])
 compileExprTyped ctx _ (SliceRange base _ _) = lift (sliceNeedsRef (ctxDecls ctx) (ctxEnv ctx) base)
 -- [let ]xxx = &lvalue;（lvalueの実効アドレスを計算する。expectedはlvalue自身の型をTPtrで包んだものでなければならない）
 compileExprTyped ctx expected (AddrOf e) = do
@@ -2879,7 +2980,7 @@ compileExprTyped ctx expected (AddrOf e) = do
 -- [let ]xxx = *ptr;（expectedをそのまま子へ TPtr expected として伝播する。Castと異なり一様伝播を崩さない）
 compileExprTyped _ (TArray _ _) (Deref _) = failC "array cannot be used as a value: dereferenced array pointer"
 compileExprTyped _ ty (Deref _) | isStructLike ty = failC (typeKind ty ++ " cannot be used as a value: dereferenced pointer")
-compileExprTyped _ TOwnedStr (Deref _) = failC "String cannot be used as a value: dereferenced pointer"
+compileExprTyped _ ty (Deref _) | isHeapBuf ty = failC (typeName ty ++ " cannot be used as a value: dereferenced pointer")
 compileExprTyped ctx expected (Deref e) = do
   ei <- compileExprTyped ctx (TPtr expected) e
   pure (ei ++ loadInd expected)
@@ -2924,6 +3025,7 @@ compileExprTyped ctx expected (MethodCall recvExpr name args) = do
     failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName resultTy)
   let strValue = compileStrValue ctx recvExpr
   case (recv, recvTy) of
+    _ | TVec elemTy <- recvTy, name /= "push" -> compileVecMethod ctx recvExpr elemTy name
     _ | isModifyMethod name -> compileModify ctx recvExpr name args
     -- e.to_string() は String の書き込み（compileAggregateInto）でのみ使える
     _ | resultTy == TOwnedStr -> failC ("String cannot be used as a value: " ++ name)
@@ -3037,6 +3139,34 @@ compileBitwise ctx expected e l r instr = do
   when (expected == TBool) $ () <$ lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
   compileArith ctx expected l r (\_ _ -> [instr])
 
+-- 範囲 base[start..end] の、基底の先頭アドレス・長さ・開始・終了（省略なら無し）を積む命令列。
+-- &str・String は添字の基底（arrayBase）にならないので、値の2スロットを積む（ポインタは1段だけ参照外しする）
+rangeOperands :: Ctx -> Bool -> Expr -> Maybe Expr -> Maybe (RangeEnd, Expr) -> CompileM (SliceUnit, BaseLen, [Instr])
+rangeOperands ctx isStr base start end = do
+  (unit, baseLen, baseInstrs, cursor) <-
+    if isStr
+      then (SliceStr,DynLen,,ctxCursor ctx) <$> compileStrValue ctx base
+      else (\(elemTy, len, instrs, cur) -> (SliceElems (stackBytes (ctxStructs ctx) elemTy), len, instrs, cur)) <$> arrayBase ctx Nothing base
+  let lenInstrs = case baseLen of
+        StaticLen len -> [Push len]
+        _ -> []
+  (unit,baseLen,) <$> compileBounds ctx {ctxCursor = cursor} baseLen (baseInstrs ++ lenInstrs) (fromMaybe (Lit 0) start : maybeToList (snd <$> end))
+
+-- 基底（arrayBase の返す命令列）に続けて、添字・範囲の端（usize）を積む。Vec は、端の評価の中での追記で領域が移ることが
+-- あるので、先頭アドレスと長さを、端の評価の後で読む（docs/step087.md 1.5）
+compileBounds :: Ctx -> BaseLen -> [Instr] -> [Expr] -> CompileM [Instr]
+compileBounds ctx baseLen baseInstrs bounds = case baseLen of
+  VecLen
+    | any mayHaveEffects bounds -> do
+        let slots = take (length bounds) [ctxCursor ctx - 8, ctxCursor ctx - 16 ..]
+            ctx' = ctx {ctxCursor = ctxCursor ctx - 8 * length bounds}
+        stores <- zipWithM (\slot e -> (++ [Store W64 slot]) <$> compileExprTyped ctx' TUsize e) slots bounds
+        pure (baseInstrs ++ concat stores ++ loadInd TStr ++ map (Load W64) slots)
+    | otherwise -> (loadHeapView baseInstrs ++) <$> values
+  _ -> (baseInstrs ++) <$> values
+  where
+    values = concat <$> mapM (compileExprTyped ctx TUsize) bounds
+
 -- シフト << >> の共通処理。シフト量は左辺と違う整数型でもよい（型の決まらないリテラルは i64）。
 -- リテラルのシフト量が左辺の型の幅の範囲外なら、コンパイル時にエラーにする
 compileShift :: Ctx -> Type -> Expr -> Expr -> (Signedness -> Width -> [Instr]) -> CompileM [Instr]
@@ -3075,7 +3205,7 @@ compileCompare ctx expected l r allowBool cmp
         -- 要素の &str・スライス・String は、バイトで比べると中身でなくアドレスの比較になるので比べられない（docs/step077.md 1.3）
         _
           | Just elemTy <- comparedElemType opTy,
-            slotCount elemTy > 1 || elemTy == TOwnedStr ->
+            slotCount elemTy > 1 || isHeapBuf elemTy ->
               failC ("cannot compare " ++ typeName opTy ++ " (elements of type " ++ typeName elemTy ++ " cannot be compared)")
         -- Rust で #[derive(PartialEq)] を付けない構造体と同じく比べられない（構造体を要素に持つ配列も）
         _
@@ -3092,6 +3222,12 @@ compileCompare ctx expected l r allowBool cmp
         TSlice elemTy
           | not allowBool -> failC "slices can only be compared with == and !="
           | otherwise -> operands opTy [ISliceEq (stackBytes (ctxStructs ctx) elemTy), Push 1, cmp opTy]
+        TVec elemTy
+          | not allowBool -> failC "Vec can only be compared with == and !="
+          | otherwise -> do
+              li <- loadHeapView <$> vecAddr ctx opTy l
+              ri <- loadHeapView <$> vecAddr ctx opTy r
+              pure (li ++ ri ++ [ISliceEq (stackBytes (ctxStructs ctx) elemTy), Push 1, cmp opTy])
         -- &str の大小比較は、比べた結果（-1・0・1）と 0 を比べる
         TStr
           | allowBool -> strOperands [ISliceEq 1, Push 1, cmp opTy]
@@ -3122,15 +3258,21 @@ checkNotIterating ctx place = case placePath ctx place of
 compileModify :: Ctx -> Expr -> String -> [Expr] -> CompileM [Instr]
 compileModify ctx recv name args = do
   recvTy <- lift (inferType decls env recv)
-  when (recvTy == TOwnedStr && (not (isPlaceExpr recv) || isTemporaryPart decls env recv)) $
-    failC "cannot modify a temporary value"
-  checkNotIterating ctx recv
+  checkModifiable ctx recvTy recv
   (recvInstrs, cursor) <-
-    if recvTy == TOwnedStr
-      then aggregateAddr ctx TOwnedStr recv
+    if isHeapBuf recvTy
+      then aggregateAddr ctx recvTy recv
       else (,ctxCursor ctx) <$> compileExprTyped ctx recvTy recv
   let compileArg ty = concat <$> mapM (compileExprTyped ctx {ctxCursor = cursor} ty) args
   case name of
+    -- v.push(x) は、x を一時領域に作り、1要素の並びとして追記する（docs/step087.md 3）
+    _
+      | isVecRecv recvTy,
+        Just elemTy <- sliceElemType recvTy -> do
+          let size = stackBytes (ctxStructs ctx) elemTy
+              off = cursor - size
+          arg <- concat <$> mapM (writeValue ctx {ctxCursor = off} (DestLocal off) 0 elemTy) args
+          pure (recvInstrs ++ arg ++ [LoadAddr off, Push 1, Push size, ICall bufAppendSym 4 1])
     "$pop" -> pure (recvInstrs ++ [ICall strPopSym 1 1])
     "push" -> (\arg -> recvInstrs ++ arg ++ [ICall strPushSym 2 1]) <$> compileArg TChar
     _ -> (\arg -> recvInstrs ++ arg ++ appendBytes) <$> compileArg TStr
@@ -3138,26 +3280,60 @@ compileModify ctx recv name args = do
     decls = ctxDecls ctx
     env = ctxEnv ctx
 
+-- String・Vec を書き換えるメソッドの受け手 recv（型 recvTy）が、一時値でも、for でたどっているものでもないことを検査する
+checkModifiable :: Ctx -> Type -> Expr -> CompileM ()
+checkModifiable ctx recvTy recv = do
+  when (isHeapBuf recvTy && (not (isPlaceExpr recv) || isTemporaryPart (ctxDecls ctx) (ctxEnv ctx) recv)) $
+    failC "cannot modify a temporary value"
+  checkNotIterating ctx recv
+
+-- Vec（型 vecTy）か、そのポインタの式 e の、Vec のアドレスを積む命令列。一時値は一時領域へ作り、文などの終わりで解放する
+vecAddr :: Ctx -> Type -> Expr -> CompileM [Instr]
+vecAddr ctx vecTy e = do
+  ty <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) e)
+  case ty of
+    Just (TPtr _) -> compileExprTyped ctx (TPtr vecTy) e
+    _ -> fst <$> aggregateAddr ctx vecTy e
+
+-- push() 以外の、要素の型が elemTy の Vec のメソッド
+compileVecMethod :: Ctx -> Expr -> Type -> String -> CompileM [Instr]
+compileVecMethod ctx recv elemTy name = do
+  addr <- vecAddr ctx (TVec elemTy) recv
+  let lenAddr = case addr of
+        [LoadAddr off] -> [LoadAddr (off + 8)]
+        _ -> addr ++ addOffset 8
+      len = case lenAddr of
+        [LoadAddr off] -> [Load W64 off]
+        _ -> lenAddr ++ [LoadInd W64]
+  case name of
+    "len" -> pure len
+    "as_slice" -> pure (loadHeapView addr)
+    -- 受け手は隠し変数なので、2回評価してよい
+    "$shrink" -> pure (len ++ [Push 1, ISub W64] ++ lenAddr ++ [StoreInd W64, Push 0])
+    "$end" -> pure (addr ++ [LoadInd W64] ++ len ++ [Push (stackBytes (ctxStructs ctx) elemTy), IMul W64, IAdd W64])
+    _ -> failC ("no method named " ++ name ++ " for type " ++ typeName (TVec elemTy))
+
 -- &str・String・&String・&&str の式の中身を、&str の2スロットとして積む（比較・メソッドの受け手・部分文字列の基底 用）。
 -- 一時値の String は一時領域へ作り、文などの終わりで解放する
 compileStrValue :: Ctx -> Expr -> CompileM [Instr]
 compileStrValue ctx e = do
   ty <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) e)
   case ty of
-    Just TOwnedStr -> loadStrView . fst <$> aggregateAddr ctx TOwnedStr e
-    Just (TPtr TOwnedStr) -> loadStrView <$> compileExprTyped ctx (TPtr TOwnedStr) e
+    Just TOwnedStr -> loadHeapView . fst <$> aggregateAddr ctx TOwnedStr e
+    Just (TPtr TOwnedStr) -> loadHeapView <$> compileExprTyped ctx (TPtr TOwnedStr) e
     Just (TPtr TStr) -> compileExprTyped ctx TStr (Deref e)
     _ -> compileExprTyped ctx TStr e
 
--- String のアドレスを積む命令列を、中身を指す &str（先頭の2つの値）を積む命令列にする
-loadStrView :: [Instr] -> [Instr]
-loadStrView [LoadAddr off] = loadLocal TStr off
-loadStrView instrs = instrs ++ loadInd TStr
+-- String・Vec のアドレスを積む命令列を、中身を指す &str・スライス（先頭の2つの値）を積む命令列にする
+loadHeapView :: [Instr] -> [Instr]
+loadHeapView [LoadAddr off] = loadLocal TStr off
+loadHeapView instrs = instrs ++ loadInd TStr
 
--- 配列・スライスの比較で実際に比べる値の型（入れ子の配列なら最も内側の要素）。配列・スライスでなければ Nothing
+-- 配列・スライスの比較で実際に比べる値の型（入れ子の配列なら最も内側の要素）。配列・スライス・Vec でなければ Nothing
 comparedElemType :: Type -> Maybe Type
 comparedElemType (TArray elemTy _) = Just (arrayLeafType elemTy)
 comparedElemType (TSlice elemTy) = Just (arrayLeafType elemTy)
+comparedElemType (TVec elemTy) = Just (arrayLeafType elemTy)
 comparedElemType _ = Nothing
 
 -- 配列の（入れ子なら最も内側の）要素の型。配列でなければその型
@@ -3243,7 +3419,8 @@ compileCallArgs ctx paramTys args = (\(_, acc, after) -> (acc, after)) <$> foldM
 --   配列・構造体を返す fn の呼び出し → 書き込み先を戻り先として渡して呼ぶ（compileAggregateCall）
 --   String::new()・String::from(e)・e.to_string() → 書き込み先に String を作る（compileNewString）
 --   列挙子 E::V・E::V(a, b) → 書き込み先にタグと値を格納（compileVariant）
---   s.get(a..b)          → 書き込み先にタグと &str を格納（IStrGet）
+--   Vec::new()・Vec::from(e) → 書き込み先に Vec を作る（compileNewVec）
+--   s.get(a..b)          → 書き込み先にタグと &str・スライスを格納（ISliceGet）
 --   ほかの式へ置き換えるメソッド（o.unwrap() など） → 置き換えた式を書き込み先へ書き込む
 --   文字列の連結 a + b   → 書き込み先に a の String を作り、b を追記する（compileConcat）
 --   それ以外             → コピー（compileAggregateCopy）で書き込み先へ写す
@@ -3269,6 +3446,7 @@ compileAggregateMoving movable ctx ty dest e = case e of
   Match scrutinee arms -> lift (lowerMatch (ctxDecls ctx) (ctxEnv ctx) scrutinee arms) >>= compileAggregateMoving movable ctx ty dest
   Call name args -> compileAggregateCall ctx ty dest name args
   StructLit name inits -> viaTempIfExits ctx ty dest (map snd inits) (\dest' -> compileStructLit ctx ty dest' name inits)
+  PathCall "Vec" name args -> compileNewVec ctx ty dest name args
   PathCall tyName name args -> do
     valueTy <- lift (pathCallType (ctxDecls ctx) (ctxEnv ctx) tyName name args)
     if valueTy == TOwnedStr
@@ -3281,15 +3459,14 @@ compileAggregateMoving movable ctx ty dest e = case e of
     compileNewString ctx ty dest (Just (if recvTy == Just (TPtr TStr) then Deref recv else recv))
   MethodCall recv name args | isLoweredMethod name -> compileLowered ctx ty recv name args e >>= compileAggregateMoving movable ctx ty dest
   Typed e' _ -> compileAggregateMoving movable ctx ty dest e'
-  GetRange base start end | ty == TOption TStr -> do
-    _ <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
-    baseInstrs <- compileStrValue ctx base
-    startInstrs <- maybe (pure [Push 0]) (compileExprTyped ctx TUsize) start
-    endInstrs <- maybe (pure []) (compileExprTyped ctx TUsize . snd) end
-    -- タグ、&str の順に積まれているので、上から順に格納する
+  GetRange base start end | TOption viewTy <- ty -> do
+    found <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
+    when (found /= ty) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName found)
+    (unit, _, instrs) <- rangeOperands ctx (viewTy == TStr) base start end
+    -- タグ、&str・スライスの順に積まれているので、上から順に格納する
     tagAddr <- aggregateDest ctx ty dest
-    valueAddr <- aggregateDest ctx ty (shiftDest (optionAlign (ctxStructs ctx) TStr) dest)
-    pure (baseInstrs ++ startInstrs ++ endInstrs ++ [IStrGet (fst <$> end)] ++ tagAddr ++ [storeInd tagType] ++ valueAddr ++ [storeInd TStr])
+    valueAddr <- aggregateDest ctx ty (shiftDest (optionAlign (ctxStructs ctx) viewTy) dest)
+    pure (instrs ++ [ISliceGet (fst <$> end) unit] ++ tagAddr ++ [storeInd tagType] ++ valueAddr ++ [storeInd viewTy])
   Add l r | ty == TOwnedStr -> do
     concats <- lift (isStrConcat ctx l r)
     if concats then compileConcat ctx dest l r else compileAggregateCopy ctx ty dest e
@@ -3303,7 +3480,28 @@ compileNewString ctx ty dest e = do
   when (ty /= TOwnedStr) $ failC ("type mismatch: expected " ++ typeName ty ++ ", found String")
   strInstrs <- compileExprTyped ctx TStr (fromMaybe (StrLit "") e)
   destAddr <- aggregateDest ctx ty dest
-  pure (strInstrs ++ destAddr ++ cloneBytes)
+  pure (strInstrs ++ destAddr ++ cloneElems 1)
+
+-- Vec::new()・Vec::from(e)（e は配列・配列へのポインタ・スライス）の値を書き込み先に作る（docs/step087.md 1.2）
+compileNewVec :: Ctx -> Type -> AggregateDest -> String -> [Expr] -> CompileM [Instr]
+compileNewVec ctx ty dest name args = do
+  found <- lift (inferTyOf decls (ctxEnv ctx) (PathCall "Vec" name args))
+  elemTy <- case ty of
+    TVec t | fitsType ty found -> pure t
+    _ -> failC ("type mismatch: expected " ++ typeName ty ++ ", found " ++ typeName (defaultInferTy found))
+  lift (checkTypeSize (dclStructs decls) ty)
+  srcInstrs <- case args of
+    [] -> pure [PushStr [], Push 0]
+    (arg : _) -> do
+      argTy <- lift (inferTyOf decls (ctxEnv ctx) arg)
+      case defaultInferTy argTy of
+        TArray _ n -> (++ [Push n]) . fst <$> aggregateOperand ctx (TArray elemTy n) arg
+        TPtr (TSlice _) -> compileExprTyped ctx (TSlice elemTy) (Deref arg)
+        _ -> compileExprTyped ctx (TSlice elemTy) arg
+  destAddr <- aggregateDest ctx ty dest
+  pure (srcInstrs ++ destAddr ++ cloneElems (stackBytes (dclStructs decls) elemTy))
+  where
+    decls = ctxDecls ctx
 
 -- 文字列の連結 l + r（両辺は String・&String・&str）。書き込み先に l の String を作り、r を追記する。
 -- l が一時値（連結・関数の戻り値など）なら、書き込み先に直接作るので複製しない（docs/step079.md 1.5）
@@ -3357,9 +3555,10 @@ moveLocal ctx ty off dest = do
 appendBytes :: [Instr]
 appendBytes = [Push 1, ICall bufAppendSym 4 1]
 
--- 操作スタックの [先頭アドレス, 長さ, 書き込み先のアドレス] を取り、中身を複製した String を書き込み先に作る命令列
-cloneBytes :: [Instr]
-cloneBytes = [Push 1, ICall bufCloneSym 4 1, IPop]
+-- 操作スタックの [先頭アドレス, 長さ, 書き込み先のアドレス] を取り、中身を複製した String・Vec を書き込み先に作る命令列
+-- （size は要素の大きさ）
+cloneElems :: Int -> [Instr]
+cloneElems size = [Push size, ICall bufCloneSym 4 1, IPop]
 
 -- ヒープの領域を複製するランタイムの関数（CodeGen の bufClone）の名前。
 -- 引数は 元の先頭アドレス・要素数・書き込み先・要素の大きさ で、書き込み先のアドレスを返す（docs/step078.md 1.3）
@@ -3428,7 +3627,7 @@ compileArrayLit ctx ty dest initExpr = do
           else
             if ownsHeap (ctxStructs ctx) elemTy
               then -- 要素ごとに中身を複製する（docs/step081.md 1.2）
-                cloneValue (TArray elemTy (len - 1)) src dst
+                cloneValue (ctxStructs ctx) (TArray elemTy (len - 1)) src dst
               else pure (src ++ dst ++ [IMemCopy ((len - 1) * size)])
     _ -> failC "array must be initialized with an array literal"
   where
@@ -3561,7 +3760,7 @@ isInert e = ok && all isInert (subExprs e)
       Shr _ _ -> False
       Index _ _ -> False
       SliceRange {} -> False
-      MethodCall _ name _ -> name `elem` ["len", "as_str", "as_bytes", "as_ptr", "is_char_boundary", "to_string"]
+      MethodCall _ name _ -> name `elem` ["len", "as_str", "as_bytes", "as_ptr", "is_char_boundary", "to_string", "as_slice"]
       _ -> True
 
 -- lowerMethod で置き換えた式（型 expected の値が要る場所に書かれた e = recv.name(args)）
@@ -3569,39 +3768,62 @@ compileLowered :: Ctx -> Type -> Expr -> String -> [Expr] -> Expr -> CompileM Ex
 compileLowered ctx expected recv name args e = do
   ty <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
   when (ty /= expected) $ failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
-  lift (lowerMethod (ctxDecls ctx) (ctxEnv ctx) ty recv name args)
+  recvTy <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) recv)
+  when (name == "pop") $ checkModifiable ctx recvTy recv
+  lift (lowerMethod (ctxDecls ctx) (ctxEnv ctx) ty recvTy recv name args)
 
 -- Option のメソッドと、Option を返す pop()・find() を、隠し変数と if へ置き換える（docs/step086.md 3）。ty は recv.name(args) の型。
 --   o.unwrap()     →  { let $recv = &o; if $recv.$tag == 1 { $recv.Some.0 } else { （エラー） } }
 --   o.unwrap_or(v) →  { let $recv = &o; if $recv.$tag == 1 { $recv.Some.0 } else { v } }
 --   s.find(t)      →  { let $found = s.$find(t); if $found == 最大値 { None } else { Some($found) } }
 -- v は Some のときも評価する決まりなので、評価すると何かが起きうる式なら、受け手の値と v を先に隠し変数へ入れる（1.4）
-lowerMethod :: Decls -> Env -> Type -> Expr -> String -> [Expr] -> Either String Expr
-lowerMethod decls env ty recv name args = case (name, args) of
+--   v.pop()        →  { let $vec = &v; if $vec.len() == 0 { None } else { $vec.$shrink(); Some(*$vec.$end()) } }
+--   v.get(i)       →  { let $vec = &v; let $index = i; let $slice = $vec.as_slice(); if $index < $slice.len() { Some(&$slice[$index]) } else { None } }
+lowerMethod :: Decls -> Env -> Type -> Type -> Expr -> String -> [Expr] -> Either String Expr
+lowerMethod decls env ty recvTy recv name args = case (name, args) of
   ("is_some", _) -> withRecv (const isSome)
   ("is_none", _) -> withRecv (const (Not isSome))
   ("unwrap", _) -> withRecv (const (orElse ([SExpr UnwrapFailed], UnitLit)))
   ("unwrap_or", [v])
     | isInert v -> withRecv (const (orElse ([], v)))
     | otherwise -> do
-        recvTy <- inferType decls env recv
         let value = case recvTy of TPtr _ -> Deref recv; _ -> recv
         Right (Block ([SLetInferred recvVar value, SLetInferred elseVar (Typed v ty)], orElse ([], Var elseVar)))
+  ("pop", _) | isVecRecv recvTy -> Right (Block ([SLetInferred vecVar vecRef], If [(Eq (call vecVar "len") (LitTyped 0 TUsize), ([], none))] (Just ([SExpr (call vecVar "$shrink")], some (Deref (call vecVar "$end"))))))
   ("pop", _) -> Right (found "$pop" (\c -> Eq (Cast c tagType) (LitTyped 0xffffffff tagType)))
+  ("get", [idx]) -> do
+    let indexLet = SLetInferred "$index" (Typed idx TUsize)
+        sliceLet = SLetInferred "$slice"
+        pick = If [(Lt (Var "$index") (call "$slice" "len"), ([], some (AddrOf (Index (Var "$slice") (Var "$index")))))] (Just ([], none))
+    lets <- case recvTy of
+      -- 添字の中で追記して領域が移ってもよいように、中身は添字の後で読む
+      _ | isVecRecv recvTy, isPlace || recvTy /= TVec elemTy -> Right [SLetInferred vecVar vecRef, indexLet, sliceLet (call vecVar "as_slice")]
+      TVec _ -> Right [sliceLet (MethodCall recv "as_slice" []), indexLet]
+      TArray _ _ | not isPlace -> Left "cannot take address of a temporary value"
+      TArray _ _ -> Right [sliceLet (Typed (AddrOf recv) (TSlice elemTy)), indexLet]
+      TPtr (TSlice _) -> Right [sliceLet (Deref recv), indexLet]
+      _ -> Right [sliceLet (Typed recv (TSlice elemTy)), indexLet]
+    Right (Block (lets, pick))
   _ -> Right (found "$find" (\i -> Eq i (LitTyped 0xffffffffffffffff TUsize)))
   where
     recvVar = "$recv"
     elseVar = "$else"
+    vecVar = "$vec"
+    call var method = MethodCall (Var var) method []
+    none = PathVar "Option" "None"
+    some e = PathCall "Option" "Some" [e]
+    isPlace = isPlaceExpr recv && not (isTemporaryPart decls env recv)
+    elemTy = fromMaybe unknownTy (sliceElemType recvTy)
+    vecRef = case recvTy of TPtr _ -> recv; _ -> AddrOf recv
     isSome = Eq (Field (Var recvVar) tagField) (LitTyped 1 tagType)
-    orElse none = If [(isSome, ([], Field (Var recvVar) (valueField "Some" 0)))] (Just none)
+    orElse noneBody = If [(isSome, ([], Field (Var recvVar) (valueField "Some" 0)))] (Just noneBody)
     -- 受け手が場所なら写さずに指し、一時値なら隠し変数に入れる（lowerMatch と同じ）
     withRecv body = do
-      recvTy <- inferType decls env recv
-      let value = if isOption recvTy && isPlaceExpr recv && not (isTemporaryPart decls env recv) then AddrOf recv else recv
+      let value = if isOption recvTy && isPlace then AddrOf recv else recv
       Right (Block ([SLetInferred recvVar value], body recvTy))
     found method isMissing =
       let result = Var "$found"
-       in Block ([SLetInferred "$found" (MethodCall recv method args)], If [(isMissing result, ([], PathVar "Option" "None"))] (Just ([], PathCall "Option" "Some" [result])))
+       in Block ([SLetInferred "$found" (MethodCall recv method args)], If [(isMissing result, ([], none))] (Just ([], some result)))
 
 -- match を、対象を写した隠し変数と if へ置き換える（docs/step083.md 1.5）。if を扱う処理（期待型の伝播・解放・抜け道の検査など）が
 -- そのまま働く。腕の網羅性と到達しないパターンもここで検査し、残りの無い最後の腕は比べずに else とする。
@@ -3795,7 +4017,7 @@ compileAggregateCopy ctx ty dest src = do
   dstAddr <- aggregateDest ctx {ctxCursor = cursorSrc} ty dest
   if ownsHeap (ctxStructs ctx) ty && isPlaceExpr src && not viaTemp
     then -- 場所にある値は中身を複製する。一時値ならほかから使われないので、そのまま写す（docs/step078.md 1.1）
-      cloneValue ty srcAddr dstAddr
+      cloneValue (ctxStructs ctx) ty srcAddr dstAddr
     else pure (srcAddr ++ dstAddr ++ [IMemCopy (stackBytes (ctxStructs ctx) ty)])
 
 -- 配列・構造体のコピー先・書き込み先の先頭アドレスを積む命令列
@@ -3807,7 +4029,8 @@ aggregateDest ctx ty dest = case dest of
   DestIndirect slot off -> pure (Load W64 slot : addOffset off)
 
 -- 添字アクセスの基底の長さ。配列（へのポインタ）は型の要素数、スライスは操作スタック上の長さのスロット
-data BaseLen = StaticLen Int | DynLen
+-- （VecLen では Vec のアドレスだけが積まれていて、compileBounds が先頭アドレスと長さを読む）
+data BaseLen = StaticLen Int | DynLen | VecLen
 
 -- 配列要素 base[idx] の実効アドレスを計算する命令列と、その要素型を返す（読み出し・代入・&a[i] で共用）。
 -- 添字は usize 型で、実行時に範囲検査を行う。配列（へのポインタ）は要素数が型から得られるため IBoundsCheck、
@@ -3823,12 +4046,12 @@ indexAddr ctx hint base idx = do
           failC ("index out of bounds: the length is " ++ show len ++ " but the index is " ++ show (toU64 n))
     _ -> pure ()
   -- 基底が一時値なら、添字の式はその一時領域の下でコンパイルする
-  idxInstrs <- compileExprTyped ctx {ctxCursor = cursor} TUsize idx
+  instrs <- compileBounds ctx {ctxCursor = cursor} baseLen baseInstrs [idx]
   let elemSize = stackBytes (ctxStructs ctx) elemTy
       check = case baseLen of
         StaticLen len -> IBoundsCheck len
-        DynLen -> IBoundsCheckDyn
-  pure (elemTy, baseInstrs ++ idxInstrs ++ [check, Push elemSize, IMul W64, IAdd W64], cursor)
+        _ -> IBoundsCheckDyn
+  pure (elemTy, instrs ++ [check, Push elemSize, IMul W64, IAdd W64], cursor)
 
 -- 整数リテラルの添字・範囲の端の値（コンパイル時の範囲検査用）
 literalIndex :: Expr -> Maybe Int
@@ -3855,7 +4078,7 @@ checkLiteralSliceRange baseLen start end = do
       case startLit of
         Just s | s > len -> outOfBounds n "range start" s
         _ -> Right ()
-    DynLen -> Right ()
+    _ -> Right ()
   where
     startLit = toU64 <$> (start >>= literalIndex)
     endLit = end >>= \(rangeEnd, e) -> (rangeEnd,) . toU64 <$> literalIndex e
@@ -3865,6 +4088,7 @@ checkLiteralSliceRange baseLen start end = do
 -- 添字アクセス・部分スライスの基底の (要素型, 長さ, 先頭アドレス（スライスなら続けて長さ）を積む命令列, 後に使う cursor) を返す。
 --   配列（変数・*p・a[i]・s.x・一時値） → 先頭アドレス（aggregateAddr）
 --   p      （&[T; N] 型の任意の式）     → 自動デリファレンス（式の値がそのまま先頭アドレス）
+--   v      （Vec<T>・&Vec<T> 型の任意の式） → Vec のアドレス
 --   s      （&[T] 型の任意の式）        → 式の値（先頭ポインタと長さの2スロット。&&[T] なら *s の値）
 arrayBase :: Ctx -> Maybe Type -> Expr -> CompileM (Type, BaseLen, [Instr], Int)
 arrayBase ctx hint base = do
@@ -3880,6 +4104,8 @@ arrayBase ctx hint base = do
     Just ty@(TPtr (TArray elemTy len)) -> (elemTy,StaticLen len,,ctxCursor ctx) <$> compileExprTyped ctx ty base
     Just ty@(TSlice elemTy) -> (elemTy,DynLen,,ctxCursor ctx) <$> compileExprTyped ctx ty base
     Just (TPtr ty@(TSlice elemTy)) -> (elemTy,DynLen,,ctxCursor ctx) <$> compileExprTyped ctx ty (Deref base)
+    Just ty@(TVec elemTy) -> (elemTy,VecLen,,ctxCursor ctx) <$> vecAddr ctx ty base
+    Just (TPtr ty@(TVec elemTy)) -> (elemTy,VecLen,,ctxCursor ctx) <$> vecAddr ctx ty base
     Just ty -> failC ("cannot index into a value of type " ++ typeName ty)
     Nothing -> failC "cannot index into a value of type integer literal"
 

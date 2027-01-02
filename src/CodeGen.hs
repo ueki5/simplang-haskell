@@ -123,6 +123,7 @@ epilogue TOwnedStr =
 epilogue (TStruct _) = error "epilogue: struct type cannot be the return type of main"
 epilogue (TEnum _ _) = error "epilogue: enum type cannot be the return type of main"
 epilogue (TDataEnum _ _) = error "epilogue: enum type cannot be the return type of main"
+epilogue (TVec _) = error "epilogue: Vec type cannot be the return type of main"
 epilogue (TOption _) = error "epilogue: Option type cannot be the return type of main"
 -- main の戻り値にスライスは使えない（buildFnSigs でエラーになる）
 epilogue (TSlice _) = error "epilogue: slice type cannot be the return type of main"
@@ -700,7 +701,7 @@ stackDelta (ICall _ n r) = r - n
 stackDelta IBoundsCheckDyn = -1
 stackDelta (ISliceRange end _) = maybe (-1) (const (-2)) end
 stackDelta IStrBoundary = -2
-stackDelta (IStrGet end) = maybe 0 (const (-1)) end
+stackDelta (ISliceGet end _) = maybe 0 (const (-1)) end
 stackDelta IDecodeChar = 1
 stackDelta (LoadIndSlots n) = n - 1
 stackDelta (StoreIndSlots n) = -(n + 1)
@@ -1142,8 +1143,8 @@ genInstr IStrBoundary =
     "    movzbl %al, %eax",
     "    pushq %rax"
   ]
--- ISliceRange の &str と同じ検査をし、誤りならエラーにせず 0 を3つ積む（docs/step086.md 1.7）
-genInstr (IStrGet end) =
+-- ISliceRange と同じ検査をし、誤りならエラーにせず 0 を3つ積む（docs/step086.md 1.7）
+genInstr (ISliceGet end unit) =
   ["    popq  %rdx" | Just _ <- [end]]
     ++ [ "    popq  %rax",
          "    popq  %rcx",
@@ -1155,9 +1156,10 @@ genInstr (IStrGet end) =
            Nothing -> ["    movq  %rcx, %rdx"]
        )
     ++ ["    cmpq  %rdx, %rax", "    ja    2f"]
-    ++ concatMap checkBoundary ("%rax" : ["%rdx" | Just _ <- [end]])
-    ++ [ "    subq  %rax, %rdx",
-         "    addq  %rsi, %rax",
+    ++ concat [concatMap checkBoundary ("%rax" : ["%rdx" | Just _ <- [end]]) | SliceStr <- [unit]]
+    ++ ["    subq  %rax, %rdx"]
+    ++ concat [["    movabsq $" ++ show size ++ ", %rcx", "    imulq %rcx, %rax"] | SliceElems size <- [unit]]
+    ++ [ "    addq  %rsi, %rax",
          "    pushq %rax",
          "    pushq %rdx",
          "    pushq $1",
