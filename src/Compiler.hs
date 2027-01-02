@@ -1,6 +1,6 @@
 module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, TypeNames, structScope, structKey, enumType, typeKind, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, bufCloneSym, bufAppendSym, strPushSym, strPopSym, strFindSym, unwrapErrorLabel, bufDropSym, slotCount, widthBytes, frameSize, run) where
 
-import Control.Monad (foldM, forM, unless, when, zipWithM)
+import Control.Monad (foldM, forM, mplus, unless, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State (StateT, evalStateT, gets, modify)
 import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
@@ -1256,10 +1256,15 @@ viewedString ctx e
   | Right (Just ty) <- inferMaybeType (ctxDecls ctx) (ctxEnv ctx) e, isStringRecv ty || isVecRecv ty = placePath ctx e
   | otherwise = case e of
       MethodCall recv name _ | name `elem` ["chars", "as_bytes", "as_str", "as_slice"] -> viewedString ctx recv
-      AddrOf (SliceRange base _ _) -> viewedString ctx base
-      GetRange base _ _ -> viewedString ctx base
+      AddrOf (SliceRange base _ _) -> viewedString ctx base `mplus` viewedOwner (Index base (Lit 0))
+      AddrOf place -> viewedOwner place
+      GetRange base _ _ -> viewedString ctx (AddrOf (SliceRange base Nothing Nothing))
+      MethodCall recv "get" [idx] -> viewedOwner (Index recv idx)
       MethodCall recv name _ | isUnwrapMethod name -> viewedString ctx recv
       _ -> Nothing
+  where
+    -- Vec の領域の中の配列をたどる for x in &v[0] も、v が伸長すると続けられない
+    viewedOwner place = heapBufOf (ctxDecls ctx) (ctxEnv ctx) place >>= placePath ctx
 
 -- 場所の式か、そのアドレスの式（&s・変数 p など）の場所。ポインタの変数 p とその指す先 *p は区別しない
 placePath :: Ctx -> Expr -> Maybe PlacePath
@@ -3037,15 +3042,9 @@ compileExprTyped ctx expected (MethodCall recvExpr name args) = do
     -- s.as_bytes()（&str と &[u8] は同じ表現なので、2スロットの値をそのまま使う。docs/step071.md 1.2）
     (_, TStr) | name == "as_bytes" -> strValue
     -- s.is_char_boundary(i)（受け手 → 引数の順に評価する）
-    (_, TStr) | name == "is_char_boundary" -> do
-      recvInstrs <- strValue
-      argInstrs <- concat <$> mapM (compileExprTyped ctx TUsize) args
-      pure (recvInstrs ++ argInstrs ++ [IStrBoundary])
+    (_, TStr) | name == "is_char_boundary" -> (++ [IStrBoundary]) <$> compileStrAndArgs ctx recvExpr TUsize args
     -- s.find(t) の位置（受け手 → 引数の順に評価する）
-    (_, TStr) | name == "$find" -> do
-      recvInstrs <- strValue
-      argInstrs <- concat <$> mapM (compileExprTyped ctx TStr) args
-      pure (recvInstrs ++ argInstrs ++ [ICall strFindSym 4 1])
+    (_, TStr) | name == "$find" -> (++ [ICall strFindSym 4 1]) <$> compileStrAndArgs ctx recvExpr TStr args
     -- 変数なら評価の必要が無い（スライス・&str は長さのスロットだけを読む）
     (Var x, _) | slotCount recvTy == 2, Just (LLocal off, _) <- lookupVar x (ctxEnv ctx) -> pure [Load W64 (off + 8)]
     (Var _, TArray _ n) -> pure [Push n]
@@ -3142,6 +3141,16 @@ compileBitwise ctx expected e l r instr = do
 -- 範囲 base[start..end] の、基底の先頭アドレス・長さ・開始・終了（省略なら無し）を積む命令列。
 -- &str・String は添字の基底（arrayBase）にならないので、値の2スロットを積む（ポインタは1段だけ参照外しする）
 rangeOperands :: Ctx -> Bool -> Expr -> Maybe Expr -> Maybe (RangeEnd, Expr) -> CompileM (SliceUnit, BaseLen, [Instr])
+rangeOperands ctx isStr base start end
+  | any mayHaveEffects bounds && inHeapBuf (ctxDecls ctx) (ctxEnv ctx) place = do
+      (pinInstrs, ctx', place') <- pinPlace ctx place
+      (boundInstrs, ctx'') <- foldM bindPin (pinInstrs, ctx') ([("$start", TUsize, e) | Just e <- [start]] ++ [("$end", TUsize, e) | Just (_, e) <- [end]])
+      (unit, baseLen, instrs) <- rangeOperands ctx'' isStr (fromMaybe base (placeBase place')) (Var "$start" <$ start) ((Var "$end" <$) <$> end)
+      pure (unit, baseLen, boundInstrs ++ instrs)
+  where
+    bounds = maybeToList start ++ maybeToList (snd <$> end)
+    -- 基底の中の場所（添字のリテラルは隠し変数に取らない）
+    place = Index base (Lit 0)
 rangeOperands ctx isStr base start end = do
   (unit, baseLen, baseInstrs, cursor) <-
     if isStr
@@ -3152,20 +3161,64 @@ rangeOperands ctx isStr base start end = do
         _ -> []
   (unit,baseLen,) <$> compileBounds ctx {ctxCursor = cursor} baseLen (baseInstrs ++ lenInstrs) (fromMaybe (Lit 0) start : maybeToList (snd <$> end))
 
--- 基底（arrayBase の返す命令列）に続けて、添字・範囲の端（usize）を積む。Vec は、端の評価の中での追記で領域が移ることが
--- あるので、先頭アドレスと長さを、端の評価の後で読む（docs/step087.md 1.5）
+-- 基底（arrayBase の返す命令列）に続けて、添字・範囲の端（usize）を積む。Vec なら、先頭アドレスと長さを読んでから続ける
 compileBounds :: Ctx -> BaseLen -> [Instr] -> [Expr] -> CompileM [Instr]
-compileBounds ctx baseLen baseInstrs bounds = case baseLen of
-  VecLen
-    | any mayHaveEffects bounds -> do
-        let slots = take (length bounds) [ctxCursor ctx - 8, ctxCursor ctx - 16 ..]
-            ctx' = ctx {ctxCursor = ctxCursor ctx - 8 * length bounds}
-        stores <- zipWithM (\slot e -> (++ [Store W64 slot]) <$> compileExprTyped ctx' TUsize e) slots bounds
-        pure (baseInstrs ++ concat stores ++ loadInd TStr ++ map (Load W64) slots)
-    | otherwise -> (loadHeapView baseInstrs ++) <$> values
-  _ -> (baseInstrs ++) <$> values
+compileBounds ctx baseLen baseInstrs bounds = (base ++) . concat <$> mapM (compileExprTyped ctx TUsize) bounds
   where
-    values = concat <$> mapM (compileExprTyped ctx TUsize) bounds
+    base = case baseLen of
+      VecLen -> loadHeapView baseInstrs
+      _ -> baseInstrs
+
+-- 場所 place が、String・Vec の領域の中（v[i]・v[i].x・s.v[i][j] など）か。領域を持つのが一時値なら、ほかから伸長されないので除く。
+-- 途中でポインタ・スライスの値を読むなら、その先は領域の中ではない
+inHeapBuf :: Decls -> Env -> Expr -> Bool
+inHeapBuf decls env = isJust . heapBufOf decls env
+
+-- 場所 place を領域の中に持つ String・Vec（か、そのポインタ）の式
+heapBufOf :: Decls -> Env -> Expr -> Maybe Expr
+heapBufOf decls env place = do
+  base <- placeBase place
+  ty <- either (const Nothing) id (inferMaybeType decls env base)
+  case ty of
+    TPtr t | isHeapBuf t -> Just base
+    _
+      | isHeapBuf ty -> if isPlaceExpr base && not (isTemporaryPart decls env base) then Just base else Nothing
+      | isAggregate ty -> heapBufOf decls env base
+      | otherwise -> Nothing
+
+-- 場所 place の中の添字とポインタを、左から順に隠し変数へ取っておく。戻り値は (隠し変数の (名前, 型, 値) の列, 隠し変数で書き直した場所)。
+-- 領域の中の場所のアドレスは、同じ式の残り（添字・範囲の端・比較の右辺など）の中での追記で領域が移ると使えなくなる。
+-- 取っておいたものと残りをすべて評価してから、書き直した場所のアドレスを求める（docs/architecture.md の「式の途中で領域が移る場合」）
+pinnedPlace :: Decls -> Env -> Expr -> ([(String, Type, Expr)], Expr)
+pinnedPlace decls env = go 0
+  where
+    go n place = case place of
+      Index base idx ->
+        let (binds, base') = goBase n base
+            (bind, idx') = pinAs (n + length binds) TUsize idx
+         in (binds ++ bind, Index base' idx')
+      Field base field -> (`Field` field) <$> goBase n base
+      Deref e | Right (Just ty) <- inferMaybeType decls env e -> Deref <$> pinAs n ty e
+      _ -> ([], place)
+    goBase n base = case inferMaybeType decls env base of
+      Right (Just ty) | not (isAggregate ty) -> pinAs n ty base
+      _ -> go n base
+    pinAs :: Int -> Type -> Expr -> ([(String, Type, Expr)], Expr)
+    pinAs n ty e
+      | isJust (literalIndex e) = ([], e)
+      | otherwise = let name = "$pin" ++ show n in ([(name, ty, e)], Var name)
+
+-- pinnedPlace の隠し変数を cursor の下に置く。戻り値は (隠し変数へ格納する命令列, 後に使う Ctx, 書き直した場所)
+pinPlace :: Ctx -> Expr -> CompileM ([Instr], Ctx, Expr)
+pinPlace ctx place = (\(instrs, ctx') -> (instrs, ctx', place')) <$> foldM bindPin ([], ctx) binds
+  where
+    (binds, place') = pinnedPlace (ctxDecls ctx) (ctxEnv ctx) place
+
+bindPin :: ([Instr], Ctx) -> (String, Type, Expr) -> CompileM ([Instr], Ctx)
+bindPin (acc, ctx) (name, ty, e) = do
+  instrs <- compileExprTyped ctx ty e
+  let off = ctxCursor ctx - 8 * slotCount ty
+  pure (acc ++ instrs ++ storeLocal ty off, ctx {ctxCursor = off, ctxEnv = insertVar name (LLocal off, ty) (ctxEnv ctx)})
 
 -- シフト << >> の共通処理。シフト量は左辺と違う整数型でもよい（型の決まらないリテラルは i64）。
 -- リテラルのシフト量が左辺の型の幅の範囲外なら、コンパイル時にエラーにする
@@ -3225,13 +3278,20 @@ compileCompare ctx expected l r allowBool cmp
         TVec elemTy
           | not allowBool -> failC "Vec can only be compared with == and !="
           | otherwise -> do
-              li <- loadHeapView <$> vecAddr ctx opTy l
-              ri <- loadHeapView <$> vecAddr ctx opTy r
-              pure (li ++ ri ++ [ISliceEq (stackBytes (ctxStructs ctx) elemTy), Push 1, cmp opTy])
+              (pinInstrs, operandInstrs) <- viewOperands (\ctx' e -> loadHeapView <$> vecAddr ctx' opTy e)
+              pure (pinInstrs ++ operandInstrs ++ [ISliceEq (stackBytes (ctxStructs ctx) elemTy), Push 1, cmp opTy])
         -- &str の大小比較は、比べた結果（-1・0・1）と 0 を比べる
         TStr
-          | allowBool -> strOperands [ISliceEq 1, Push 1, cmp opTy]
-          | otherwise -> strOperands [IStrCmp, Push 0, cmp opTy]
+          | allowBool -> do
+              (pinInstrs, operandInstrs) <- viewOperands compileStrValue
+              pure (pinInstrs ++ operandInstrs ++ [ISliceEq 1, Push 1, cmp opTy])
+          | otherwise -> do
+              (pinInstrs, operandInstrs) <- viewOperands compileStrValue
+              -- 左右を入れ替えて積んだときは、0 との比較も左右を入れ替える
+              pure $
+                if mayMoveUnder ctx l r
+                  then pinInstrs ++ [Push 0] ++ operandInstrs ++ [IStrCmp, cmp opTy]
+                  else operandInstrs ++ [IStrCmp, Push 0, cmp opTy]
         _ -> operands opTy [cmp opTy]
   where
     -- 両辺の値を左から順に積み、比べる命令列を続ける
@@ -3239,10 +3299,29 @@ compileCompare ctx expected l r allowBool cmp
       li <- compileExprTyped ctx opTy l
       ri <- compileExprTyped ctx opTy r
       pure (li ++ ri ++ instrs)
-    strOperands instrs = do
-      li <- compileStrValue ctx l
-      ri <- compileStrValue ctx r
-      pure (li ++ ri ++ instrs)
+    -- 中身を指す2スロットを compileView で積む。左辺を後にするとき（mayMoveUnder）は、右辺・左辺の順に積む
+    viewOperands compileView
+      | mayMoveUnder ctx l r = do
+          (pinInstrs, ctx', l') <- pinPlace ctx l
+          ri <- compileView ctx' r
+          li <- compileView ctx' l'
+          pure (pinInstrs, ri ++ li)
+      | otherwise = do
+          li <- compileView ctx l
+          ri <- compileView ctx r
+          pure ([], li ++ ri)
+
+-- 場所 l が String・Vec（か、そのポインタ）か、その領域の中の配列で、後で評価する式 r の中で領域が移りうるか。
+-- そのときは、l のアドレスを r の後で求める
+mayMoveUnder :: Ctx -> Expr -> Expr -> Bool
+mayMoveUnder ctx l r = mayHaveEffects r && isPlaceExpr l && not (isTemporaryPart decls env l) && (isOwner || inHeapBuf decls env l)
+  where
+    decls = ctxDecls ctx
+    env = ctxEnv ctx
+    isOwner = case inferMaybeType decls env l of
+      Right (Just (TPtr ty)) -> isHeapBuf ty
+      Right (Just ty) -> isHeapBuf ty
+      _ -> False
 
 -- for でたどっている String を変更しようとしていればエラーとする（docs/step079.md 1.7・step081.md 1.5）。
 -- place は変更する値の場所か、そのアドレスの式。一方が他方と同じか、他方を含むときに当たる
@@ -3324,6 +3403,20 @@ compileStrValue ctx e = do
     Just (TPtr TStr) -> compileExprTyped ctx TStr (Deref e)
     _ -> compileExprTyped ctx TStr e
 
+-- 文字列のメソッドの受け手の2スロット、型 argTy の実引数の順に積む。受け手の領域が実引数の評価の中で移りうるときは、
+-- 実引数を隠し変数に取っておき、受け手を後で読む
+compileStrAndArgs :: Ctx -> Expr -> Type -> [Expr] -> CompileM [Instr]
+compileStrAndArgs ctx recv argTy args
+  | [arg] <- args,
+    mayMoveUnder ctx recv arg = do
+      (pinInstrs, ctx', recv') <- pinPlace ctx recv
+      (argInstrs, ctx'') <- bindPin (pinInstrs, ctx') ("$arg", argTy, arg)
+      (argInstrs ++) <$> compileStrAndArgs ctx'' recv' argTy [Var "$arg"]
+  | otherwise = do
+      recvInstrs <- compileStrValue ctx recv
+      argInstrs <- concat <$> mapM (compileExprTyped ctx argTy) args
+      pure (recvInstrs ++ argInstrs)
+
 -- String・Vec のアドレスを積む命令列を、中身を指す &str・スライス（先頭の2つの値）を積む命令列にする
 loadHeapView :: [Instr] -> [Instr]
 loadHeapView [LoadAddr off] = loadLocal TStr off
@@ -3344,11 +3437,19 @@ arrayLeafType ty = ty
 -- 配列どうしの比較（== / !=）。左辺・右辺のアドレスを積み、全体をまとめてバイトで比べる。最後に 1 と比べる（finalCmp）。
 -- 比較できる型の値にはパディングが無く、等しい値は同じバイト列になる（docs/step075.md 1.3）
 compileArrayCompare :: Ctx -> Type -> Expr -> Expr -> Instr -> CompileM [Instr]
-compileArrayCompare ctx arrTy l r finalCmp = do
-  (addrL, cursorL) <- aggregateOperand ctx arrTy l
-  -- 右辺は左辺の一時領域の下でコンパイルし、左辺の一時領域を壊さない
-  (addrR, _) <- aggregateOperand ctx {ctxCursor = cursorL} arrTy r
-  pure (addrL ++ addrR ++ [IMemEq (stackBytes (ctxStructs ctx) arrTy), Push 1, finalCmp])
+compileArrayCompare ctx arrTy l r finalCmp
+  | mayMoveUnder ctx l r = do
+      (pinInstrs, ctx', l') <- pinPlace ctx l
+      (addrR, cursorR) <- aggregateOperand ctx' arrTy r
+      (addrL, _) <- aggregateOperand ctx' {ctxCursor = cursorR} arrTy l'
+      pure (pinInstrs ++ addrR ++ addrL ++ compareInstrs)
+  | otherwise = do
+      (addrL, cursorL) <- aggregateOperand ctx arrTy l
+      -- 右辺は左辺の一時領域の下でコンパイルし、左辺の一時領域を壊さない
+      (addrR, _) <- aggregateOperand ctx {ctxCursor = cursorL} arrTy r
+      pure (addrL ++ addrR ++ compareInstrs)
+  where
+    compareInstrs = [IMemEq (stackBytes (ctxStructs ctx) arrTy), Push 1, finalCmp]
 
 -- 配列の比較のオペランド・コピー元の (先頭アドレスを積む命令列, 後に使う cursor) を返す。
 --   a・*e・a[i]・s.x（配列・構造体がある場所）→ その場所のアドレス（1回だけ計算する）
@@ -3800,6 +3901,11 @@ lowerMethod decls env ty recvTy recv name args = case (name, args) of
       _ | isVecRecv recvTy, isPlace || recvTy /= TVec elemTy -> Right [SLetInferred vecVar vecRef, indexLet, sliceLet (call vecVar "as_slice")]
       TVec _ -> Right [sliceLet (MethodCall recv "as_slice" []), indexLet]
       TArray _ _ | not isPlace -> Left "cannot take address of a temporary value"
+      -- 受け手が Vec の領域の中にあれば、添字の中での追記に備えて、アドレスは添字の後で求める
+      TArray _ _
+        | mayHaveEffects idx && inHeapBuf decls env recv ->
+            let (binds, recv') = pinnedPlace decls env recv
+             in Right ([SLetInferred pin (Typed e t) | (pin, t, e) <- binds] ++ [indexLet, sliceLet (Typed (AddrOf recv') (TSlice elemTy))])
       TArray _ _ -> Right [sliceLet (Typed (AddrOf recv) (TSlice elemTy)), indexLet]
       TPtr (TSlice _) -> Right [sliceLet (Deref recv), indexLet]
       _ -> Right [sliceLet (Typed recv (TSlice elemTy)), indexLet]
@@ -4038,7 +4144,18 @@ data BaseLen = StaticLen Int | DynLen | VecLen
 -- 添字が整数リテラルで要素数が型から得られれば、コンパイル時にも範囲検査する。
 -- hint（要素の期待型）と戻り値の cursor の意味は addressOf と同じ
 indexAddr :: Ctx -> Maybe Type -> Expr -> Expr -> CompileM (Type, [Instr], Int)
-indexAddr ctx hint base idx = do
+indexAddr ctx hint base idx
+  | mayHaveEffects idx && inHeapBuf (ctxDecls ctx) (ctxEnv ctx) place = do
+      (pinInstrs, ctx', place') <- pinPlace ctx place
+      (elemTy, instrs, cursor) <- addressOf ctx' hint place'
+      pure (elemTy, pinInstrs ++ instrs, cursor)
+  | otherwise = indexAddrNow ctx hint base idx
+  where
+    place = Index base idx
+
+-- 基底のアドレス → 添字の順に評価する indexAddr
+indexAddrNow :: Ctx -> Maybe Type -> Expr -> Expr -> CompileM (Type, [Instr], Int)
+indexAddrNow ctx hint base idx = do
   (elemTy, baseLen, baseInstrs, cursor) <- arrayBase ctx hint base
   case (baseLen, literalIndex idx) of
     (StaticLen len, Just n)
