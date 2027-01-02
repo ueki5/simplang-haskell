@@ -1,6 +1,6 @@
 module CodeGen (codegen) where
 
-import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), bufAppendSym, bufCloneSym, bufDropSym, frameSize, slotCount, strPushSym, widthBytes)
+import Compiler (Instr (..), SliceUnit (..), StaticData, StaticInit (..), StaticItem (..), bufAppendSym, bufCloneSym, bufDropSym, frameSize, slotCount, strFindSym, strPopSym, strPushSym, unwrapErrorLabel, widthBytes)
 import Data.List (elemIndex, groupBy, intercalate, mapAccumL, nub, union)
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -28,6 +28,7 @@ codegen public statics fns mainPart =
       ++ concatMap genFn fns
       ++ maybe [] genMain mainPart
       ++ runtimeErrors
+      ++ (if usesUnwrap then unwrapError else [])
       ++ bufRuntime
       ++ dataSection strLabel public statics
       ++ rodataSection
@@ -35,12 +36,13 @@ codegen public statics fns mainPart =
       ++ ["    .section .note.GNU-stack,\"\",@progbits"]
   where
     allInstrs = map (\(_, _, is) -> is) fns ++ maybe [] (pure . snd) mainPart
+    usesUnwrap = or [lbl == unwrapErrorLabel | instrs <- allInstrs, Jmp lbl <- instrs]
     calls name = or [callee == name | instrs <- allInstrs, ICall callee _ _ <- instrs]
     -- ヒープの領域を扱う関数（strPush は bufAppend を呼ぶ）。確保の失敗の処理は共用する
     bufRuntime =
-      concat [(name ++ ":") : body | (name, body) <- allocators ++ [(bufDropSym, bufDrop) | calls bufDropSym || (fst <$> mainPart) == Just TOwnedStr]]
+      concat [(name ++ ":") : body | (name, body) <- allocators ++ [(bufDropSym, bufDrop) | calls bufDropSym || (fst <$> mainPart) == Just TOwnedStr] ++ [(strFindSym, strFind) | calls strFindSym]]
         ++ (if null allocators then [] else allocError)
-    allocators = [(bufCloneSym, bufClone) | calls bufCloneSym] ++ [(bufAppendSym, bufAppend) | calls bufAppendSym || calls strPushSym] ++ [(strPushSym, strPush) | calls strPushSym]
+    allocators = [(bufCloneSym, bufClone) | calls bufCloneSym || calls strPopSym] ++ [(strPopSym, strPop) | calls strPopSym] ++ [(bufAppendSym, bufAppend) | calls bufAppendSym || calls strPushSym] ++ [(strPushSym, strPush) | calls strPushSym]
     -- ファイルに現れる文字列リテラル（fn の中、static の初期値の順。同じ内容は1つにまとめる）と、そのラベル
     strLits = nub [bytes | instrs <- allInstrs, PushStr bytes <- instrs] `union` nub [bytes | (_, _, items) <- statics, SStr bytes <- concatMap itemValues items]
     strLabel bytes = strLitLabel (fromMaybe 0 (elemIndex bytes strLits))
@@ -243,6 +245,21 @@ runtimeErrors =
     "    call  exit"
   ]
 
+-- None への unwrap() のエラー。unwrap() を使うファイルにだけ出力する（docs/step086.md 1.3）
+unwrapError :: [String]
+unwrapError =
+  [ unwrapErrorLabel ++ ":",
+    "    andq  $-16, %rsp",
+    "    leaq  .Lunwraperrmsg(%rip), %rdi",
+    "    call  puts",
+    "    movl  $1, %edi",
+    "    call  exit",
+    "    .section .rodata",
+    ".Lunwraperrmsg:",
+    "    .string \"called unwrap() on a None value\"",
+    "    .text"
+  ]
+
 -- ヒープの領域を複製する関数（元の先頭アドレス, 要素数, 書き込み先, 要素の大きさ）。書き込み先に 先頭アドレス・長さ・容量 を
 -- 入れ、書き込み先のアドレスを返す。中身の後に、C へ渡すときのための NUL を1バイト置く。要素数 0 なら確保せず、
 -- 空文字列のリテラルを指す容量 0 の値にする。String を使うファイルにだけ出力する（docs/step078.md 1.3）
@@ -387,6 +404,87 @@ strPush =
     "    movl  $1, %ecx",
     "    call  .Lbuf_append",
     "    addq  $24, %rsp",
+    "    ret"
+  ]
+
+-- String の末尾の文字を取り除く関数（対象のアドレス）。取り除いた文字を返す。空なら 0xffffffff を返す。
+-- 末尾から継続バイトを戻って文字の先頭を %rdx に求め、復号してから、長さを縮めて末尾の NUL を書く。容量 0 なら中身は
+-- 読み取り専用の領域（static の初期値）なので、書き込まずに、縮めた中身をヒープへ写す（docs/step086.md 1.5）
+strPop :: [String]
+strPop =
+  [ "    movq  8(%rdi), %rcx",
+    "    movl  $-1, %eax",
+    "    testq %rcx, %rcx",
+    "    je    5f",
+    "    movq  (%rdi), %rsi",
+    "    movq  %rcx, %rdx",
+    "1:",
+    "    decq  %rdx",
+    "    je    2f",
+    "    cmpb  $-64, (%rsi,%rdx)",
+    "    jl    1b",
+    "2:",
+    "    movzbl (%rsi,%rdx), %eax",
+    "    subq  %rdx, %rcx",
+    "    cmpl  $0x80, %eax",
+    "    jb    4f",
+    "    movl  $0x7f, %r9d",
+    "    shrl  %cl, %r9d",
+    "    andl  %r9d, %eax",
+    "    leaq  (%rsi,%rdx), %r8",
+    "    jmp   6f",
+    "3:",
+    "    incq  %r8",
+    "    movzbl (%r8), %r9d",
+    "    andl  $0x3f, %r9d",
+    "    shll  $6, %eax",
+    "    orl   %r9d, %eax",
+    "6:",
+    "    decq  %rcx",
+    "    jne   3b",
+    "4:",
+    "    cmpq  $0, 16(%rdi)",
+    "    je    7f",
+    "    movq  %rdx, 8(%rdi)",
+    "    movb  $0, (%rsi,%rdx)",
+    "5:",
+    "    ret",
+    "7:",
+    "    pushq %rax",
+    "    movq  %rdi, %rax",
+    "    movq  %rsi, %rdi",
+    "    movq  %rdx, %rsi",
+    "    movq  %rax, %rdx",
+    "    movl  $1, %ecx",
+    "    call  " ++ bufCloneSym,
+    "    popq  %rax",
+    "    ret"
+  ]
+
+-- 文字列を探す関数（探される側の先頭アドレス, 長さ, 探す側の先頭アドレス, 長さ）。最初に一致する位置を返し、無ければ -1
+-- （usize の最大値）を返す。先頭から1バイトずつずらして比べる（docs/step086.md 1.6）
+strFind :: [String]
+strFind =
+  [ "    movq  %rdi, %r8",
+    "    movq  %rdx, %r9",
+    "    movq  %rcx, %r10",
+    "    movq  %rsi, %r11",
+    "    subq  %rcx, %r11",
+    "    jb    2f",
+    "    xorl  %eax, %eax",
+    "1:",
+    "    leaq  (%r8,%rax), %rdi",
+    "    movq  %r9, %rsi",
+    "    movq  %r10, %rcx",
+    "    cmpq  %rcx, %rcx",
+    "    repe cmpsb",
+    "    je    3f",
+    "    incq  %rax",
+    "    cmpq  %r11, %rax",
+    "    jbe   1b",
+    "2:",
+    "    movq  $-1, %rax",
+    "3:",
     "    ret"
   ]
 
@@ -602,6 +700,7 @@ stackDelta (ICall _ n r) = r - n
 stackDelta IBoundsCheckDyn = -1
 stackDelta (ISliceRange end _) = maybe (-1) (const (-2)) end
 stackDelta IStrBoundary = -2
+stackDelta (IStrGet end) = maybe 0 (const (-1)) end
 stackDelta IDecodeChar = 1
 stackDelta (LoadIndSlots n) = n - 1
 stackDelta (StoreIndSlots n) = -(n + 1)
@@ -1043,6 +1142,40 @@ genInstr IStrBoundary =
     "    movzbl %al, %eax",
     "    pushq %rax"
   ]
+-- ISliceRange の &str と同じ検査をし、誤りならエラーにせず 0 を3つ積む（docs/step086.md 1.7）
+genInstr (IStrGet end) =
+  ["    popq  %rdx" | Just _ <- [end]]
+    ++ [ "    popq  %rax",
+         "    popq  %rcx",
+         "    popq  %rsi"
+       ]
+    ++ ( case end of
+           Just ExclusiveEnd -> ["    cmpq  %rcx, %rdx", "    ja    2f"]
+           Just InclusiveEnd -> ["    cmpq  %rcx, %rdx", "    jae   2f", "    incq  %rdx"]
+           Nothing -> ["    movq  %rcx, %rdx"]
+       )
+    ++ ["    cmpq  %rdx, %rax", "    ja    2f"]
+    ++ concatMap checkBoundary ("%rax" : ["%rdx" | Just _ <- [end]])
+    ++ [ "    subq  %rax, %rdx",
+         "    addq  %rsi, %rax",
+         "    pushq %rax",
+         "    pushq %rdx",
+         "    pushq $1",
+         "    jmp   3f",
+         "2:",
+         "    pushq $0",
+         "    pushq $0",
+         "    pushq $0",
+         "3:"
+       ]
+  where
+    checkBoundary pos =
+      [ "    cmpq  %rcx, " ++ pos,
+        "    je    1f",
+        "    cmpb  $-64, (%rsi," ++ pos ++ ")",
+        "    jl    2f",
+        "1:"
+      ]
 -- %rsi = 読む位置、%eax = 文字。先頭のバイトから続くバイトの数を %ecx に求め、1バイトにつき下位6bitをつなぐ（docs/step074.md 1.4）
 genInstr IDecodeChar =
   [ "    popq  %rsi",

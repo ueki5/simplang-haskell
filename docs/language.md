@@ -113,7 +113,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 | 10 | `*` `/` `%` | 同じ整数型どうし | 同じ整数型 |
 | 11 | `as` 型（後置） | 整数型・char・enum（値を持たないもの） | キャスト先の型（→ 4.5） |
 | 12 | `-` `!` `&` `*`（前置の単項演算子） | → 4.4 | |
-| 13（最強） | `a[i]`（後置の添字）、`&a[b..e]`（部分スライス。→ 6.1）、`e.len()` `e.as_ptr()` など（後置のメソッド呼び出し）、`s.x`（フィールドの参照。→ 6.3） | 配列 / 配列へのポインタ / スライス（`len` 以外のメソッドは `&str`。`s.x` は構造体 / 構造体へのポインタ） | 要素型 / メソッドの戻り値の型 / フィールドの型 |
+| 13（最強） | `a[i]`（後置の添字）、`&a[b..e]`（部分スライス。→ 6.1）、`e.len()` `e.as_ptr()` など（後置のメソッド呼び出し）、`s.x`（フィールドの参照。→ 6.3） | 配列 / 配列へのポインタ / スライス（`len` 以外のメソッドは `&str`・`String`・`Option`。`s.x` は構造体 / 構造体へのポインタ） | 要素型 / メソッドの戻り値の型 / フィールドの型 |
 
 - `-x as i32` は `(-x) as i32`、`-a[0]` は `-(a[0])`、`&a[i]` は `&(a[i])`、`&a.len()` は `&(a.len())`、`&s.x` は `&(s.x)`、`*s.p` は `*(s.p)`
 - `a < b < c` は `(a < b) < c` と解釈され、bool どうしの大小比較として型エラーになる
@@ -167,7 +167,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 
 - 関数呼び出し `f(a, b)`：実引数は仮引数の型と厳密に一致しなければならない
 - 配列リテラル `[e1, e2, ...]` / `[e; N]`：`let` の初期化式でのみ使える（→ 6）
-- 長さ `e.len()`：配列・配列へのポインタは要素数 `N`、スライスは長さ、`&str` はバイト数。型は `usize`。メソッド呼び出しの構文で使えるのは `len` と、`&str` の `as_ptr`・`as_bytes`・`is_char_boundary`・`chars`・`to_string`、`String` の `as_str`・`push_str`・`push`（→ 6.2）だけ
+- 長さ `e.len()`：配列・配列へのポインタは要素数 `N`、スライスは長さ、`&str` はバイト数。型は `usize`。メソッド呼び出しの構文で使えるのは `len` と、`&str` の `as_ptr`・`as_bytes`・`is_char_boundary`・`chars`・`to_string`・`find`・`get`、`String` の `as_str`・`push_str`・`push`・`pop`（→ 6.2）、`Option` の `is_some`・`is_none`・`unwrap`・`unwrap_or`（→ 6.6）だけ
 - 型に属する関数の呼び出し `型名::名前(a, b)`：使えるのは `String::new()` と `String::from(s)`（→ 6.2）だけ。enum の値を作る `Shape::Rect(3, 4)`（→ 6.5）も同じ形で書く（`no associated function: Foo::new`）
 - `()`：ユニット値
 - `(e)`：括弧
@@ -260,7 +260,7 @@ let t: &[i64] = if c { &a } else { &b };   // 分岐ごとに &[T; N] から &[T
 
 - スライス `&[T]`・配列 `[T; N]`・構造体・enum は main の戻り値型にできない（`&str`・`String` はできる。`invalid return type for main: [i64; 3]`）
 
-- プロセスの終了コードは正常終了なら 0、実行時エラー（ゼロ除算・添字の範囲外・部分スライスの範囲・文字の境界の誤り・メモリの確保の失敗）なら 1
+- プロセスの終了コードは正常終了なら 0、実行時エラー（ゼロ除算・添字の範囲外・部分スライスの範囲・文字の境界の誤り・`None` への `unwrap()`・メモリの確保の失敗）なら 1
 
 ## 6. 配列
 
@@ -397,6 +397,14 @@ s.len()                    // 15（UTF-8 のバイト数）
 - `s.as_ptr()` は先頭のバイトへのポインタ（`&u8`）。C の関数に渡すために使う
 - `s.as_bytes()` は文字列のバイト列を指すスライス（`&[u8]`）。写しは作らない。1バイトずつ調べるときに使う（`s.as_bytes()[0]`・`for b in s.as_bytes() { ... }`）。static の初期値には書けない
 - `s.is_char_boundary(i)` は、バイト位置 i（usize）が文字の境界かどうか（bool）。0 と `s.len()` は true、`s.len()` より大きければ false。部分文字列を切る前に確かめるときに使う
+- `s.find(t)` は、文字列 t（`&str`）が最初に現れるバイト位置（`Option<usize>`。→ 6.6）。無ければ `None`、t が空なら `Some(0)`。位置は必ず文字の境界なので、そのまま `&s[i..]` に使える。文字（`char`）は渡せない
+- `s.get(a..b)` は、部分文字列 `&s[a..b]` を `Option<&str>` で返す。範囲の書き方は部分文字列と同じで、`&s[a..b]` が実行時エラーになる範囲（開始 > 終了、終了 > 長さ、端が文字の途中）なら `None`。範囲でない引数は `get expects a range: s.get(a..b)`。配列・スライスには使えない
+  ```
+  let s = "k=あ";
+  s.find("=").unwrap()             // 1
+  s.get(2..5).unwrap()             // "あ"
+  s.get(2..3).is_none()            // 文字の途中なので true
+  ```
 - `s.chars()` は、文字を順に取り出す for（`for c in s.chars() { ... }`。→ 4.7）の `in` の直後だけで使える。値としては使えない（`chars() can only be used in a for loop: for c in s.chars()`）
 - ローカル変数・仮引数・戻り値・ブロックや if 式の値に使え、変数には別の文字列を代入できる。スライスと同じく、配列・スライスの要素（`["a", "bc"]`・`&[&str]`）、構造体のフィールド、ポインタの指す先（`&&str`）にも置ける
 - **部分文字列** `&s[0..3]` は、文字列の一部を指す `&str` を作る。範囲の書き方・`&` の省略・評価順・範囲の検査は部分スライス（→ 6.1）と同じ
@@ -428,13 +436,14 @@ s.len()                    // 15（UTF-8 のバイト数）
   - `as_str()` と、`&str` のメソッド（`to_string` を除く）・部分文字列 `&s[1..3]`（型は `&str`）・`for c in s.chars()` を、`String`・`&String` に直接使える。添字 `s[i]` は書けない
   - **比較**：`String` どうし・`String` と `&str`・`&String` と `&str` は、`&str` どうしと同じく中身を比べる。`&String` どうしはアドレスの比較。`String` と `&String` は型エラー
   - **追記**：`s.push_str(t)` は文字列 t（`&str`）を、`s.push(c)` は文字 c（`char`）を、s の末尾に加える。値は `()`。s は `String` のある場所（変数・static・`*p`）か `&String` で、一時値には使えない（`cannot modify a temporary value`）。`s.push_str(&s)` のように自分自身も追記できる
+  - **末尾の文字の取り除き**：`s.pop()` は、最後の文字を s から取り除いて返す（`Option<char>`。空なら `None`）。書ける受け手は `push` と同じ。容量は変わらない。`pop` の前に作った、s の中身を指す値は、末尾の部分が変わって見えることがある
   - **連結**：`a + b` は、a と b をつないだ新しい `String`。両辺は `String`・`&String`・`&str` のどの組み合わせでもよく（`"a" + "b"` も書ける）、変わらない。文字はつなげない（`cannot add char to String (use push)`）。結果は一時値なので、`&str` の仮引数には `f((a + b).as_str())` と書く。`s = s + "x";` は毎回 s 全体を複製するので、末尾に足していくときは `push_str` を使う
     ```
     let s = "「" + name + "」";
     s.push_str("様");
     s.push('！');
     ```
-  - **追記すると、それより前に作った中身を指す値（`&str`・`&[u8]`・`&u8`）は使えなくなることがある**（領域が足りなければ移し、元の領域を解放するため）。`let t = s.as_str(); s.push('a');` の後の t や、f の中で s に追記する `s == f(&s)` の左辺が当たり、検出しない。ただし、`for c in s.chars()`・`for b in s.as_bytes()` の本体に直接書いた s への追記はエラーにする（`cannot modify s while iterating over it`。直後に `break` する場合も）
+  - **追記すると、それより前に作った中身を指す値（`&str`・`&[u8]`・`&u8`）は使えなくなることがある**（領域が足りなければ移し、元の領域を解放するため）。`let t = s.as_str(); s.push('a');` の後の t や、f の中で s に追記する `s == f(&s)` の左辺が当たり、検出しない。ただし、`for c in s.chars()`・`for b in s.as_bytes()` の本体に直接書いた s への追記・`pop` はエラーにする（`cannot modify s while iterating over it`。直後に `break` する場合も）
   - 長さは `len()` で決まる（途中に `\0` を含んでもよい）。加えて、中身の後に必ず NUL が1バイト置かれるので、`puts(s.as_ptr())` のように C の関数へ渡せる
   - 置けるのは、ローカル変数・仮引数・戻り値・static（→ 7）・配列やスライスの要素・構造体のフィールド・enum の列挙子の値。const と、extern の仮引数・戻り値には使えない。`&String` はどこにでも置ける
   - **`String` を含む配列・構造体・enum**（入れ子を含む）も、`String` と同じ規則に従う。コピーでは含まれる `String` の中身をすべて複製し、使い終わると（フィールド・要素への代入では、その元の中身を）自動で解放する
@@ -449,7 +458,7 @@ s.len()                    // 15（UTF-8 のバイト数）
     ```
     - `[e; N]` は e を1回だけ評価し、残りの要素にはその複製を作る
     - 一時値の一部 `f().name` を変数などに入れると、その部分を複製し、一時値は文の終わりで丸ごと解放する
-  - `String` の中身を指す値（`&s`・`&s[1..]`・`s.as_str()`・`s.as_bytes()`・`s.as_ptr()`）は、元の `String` がある間だけ使える。ローカルの `String` を指すものを返す・static に入れるとエラー（`cannot return reference to local variable: s`。main が `&str` を返す場合も）。一時値を指すものを変数に入れる・返すのもエラー（`let t = f().as_str();` は `cannot keep reference to a temporary value`）。`f().len()`・`g(f().as_str())` のように式の途中で使い切るのはよい。中間変数や関数を経由した場合は検出しない
+  - `String` の中身を指す値（`&s`・`&s[1..]`・`s.as_str()`・`s.as_bytes()`・`s.as_ptr()`・`s.get(a..b)`）は、元の `String` がある間だけ使える。ローカルの `String` を指すものを返す・static に入れるとエラー（`cannot return reference to local variable: s`。main が `&str` を返す場合も）。一時値を指すものを変数に入れる・返すのもエラー（`let t = f().as_str();` は `cannot keep reference to a temporary value`）。`f().len()`・`g(f().as_str())` のように式の途中で使い切るのはよい。中間変数や関数を経由した場合は検出しない
   - `s.as_bytes()[0] = b'X';` は、文字列リテラルと違って実際に書き換わる（UTF-8 として正しいかは検査しない）
   - **自動解放**：確保した領域は、使い終わると自動で解放する（解放の書き方は無い）
     - ローカル変数・仮引数は、宣言したブロック・関数を抜けるとき（`return`・`break`・`continue` で抜けるときも）、宣言と逆の順に解放する
@@ -616,8 +625,18 @@ fn find(head: &Node, v: i64) -> Option<&Node> {
 - **型の決まり方**：型注釈・実引数・戻り値・フィールドなどの期待型か、if・match のほかの分岐から決まる（`let x: Option<u8> = Some(1);`・`if c { Some(1u8) } else { None }`）。`let x = Some(1);` は `Option<i64>`
   - `let x = None;` のように T が決まらなければエラー（`cannot infer type of None (add a type annotation)`）。後の代入からは決めない
   - 中の値にも期待型が伝わる。`Option<&str>` の箇所に `Some(&s)`（s は `String`）、`Option<&[i64]>` の箇所に `Some(&a)`（a は配列）と書ける
-- 比較はできない（`x == None` は `cannot compare Option<i64>`）。`match` で調べる。`unwrap()` などのメソッドは無い
-- `Some(&x)` を返す・static に入れるときは、`&x` と同じ検査をする（`cannot return reference to local variable: x`。→ 5）
+- 比較はできない（`x == None` は `cannot compare Option<i64>`）。`match` か `is_some()` で調べる
+- **メソッド**：受け手は `Option<T>` か `&Option<T>`
+
+  | メソッド | 値 |
+  |---|---|
+  | `o.is_some()`・`o.is_none()` | 値があるか・無いか（bool） |
+  | `o.unwrap()` | 中の値（T）。`None` なら、実行時に `called unwrap() on a None value` を出力して終了コード 1 で終わる |
+  | `o.unwrap_or(v)` | 中の値（T）。`None` なら v。v は `Some` のときも、受け手の後に必ず評価する |
+
+  - `unwrap()`・`unwrap_or(v)` は、受け手が `&Option<T>` でも T の値を返す。o は変わらないので、中の値は複製になる（`String` なら中身も）。複製を避けるには、`match &o { Some(v) => ... }`（`r: &Option<T>` なら `match r`）と書き、`&T` を取り出す
+  - 受け手の型は受け手だけから決まる。`None.unwrap()` はエラー（`cannot infer type of None (add a type annotation)`）
+- `Some(&x)` を返す・static に入れるときは、`&x` と同じ検査をする（`cannot return reference to local variable: x`。→ 5）。`s.get(a..b)` や、`s.get(a..b).unwrap()` も、`s.as_str()` と同じ検査をする
 - タグは `None` が 0、`Some` が 1。`Option<i64>`・`Option<&T>` は 16 バイト、`Option<String>` は 32 バイト
 
 ## 7. 定数（const）とグローバル変数（static）

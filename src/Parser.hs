@@ -137,6 +137,12 @@ data Expr
     SliceRange Expr (Maybe Expr) (Maybe (RangeEnd, Expr))
   | -- メソッド呼び出し `e.name(args)`（受け付けるメソッドと型の組み合わせはcompile側で検査する）
     MethodCall Expr String [Expr]
+  | -- `s.get(a..b)`（項目は SliceRange と同じ）。範囲が正しければ Some(&s[a..b])、そうでなければ None（docs/step086.md 1.7）
+    GetRange Expr (Maybe Expr) (Maybe (RangeEnd, Expr))
+  | -- 型を決めた式（メソッドの置き換え lowerMethod だけが作る。ソースには書けない）
+    Typed Expr Type
+  | -- None への unwrap() のエラーで終わる式（型は発散型 !。lowerMethod だけが作る）
+    UnwrapFailed
   | -- 型に属する関数の呼び出し `String::from(e)`（型名, 関数名, 実引数。受け付ける組み合わせは compile 側で検査する）
     PathCall String String [Expr]
   | -- enum の値 `Color::Red`（enum 名, 列挙子名）
@@ -962,9 +968,13 @@ parseAssignStmt name tokens = do
   Right (SAssign name expr, rest')
 
 -- '[' の直後から expr ']' か範囲 ']' を読み、基底 base の添字・部分スライスにする（'[' は呼び出し側で消費済み、']' はここで消費する）。
--- range ::= expr? '..' expr? | expr? '..=' expr
 parseSubscript :: Expr -> [Token] -> ParseResult Expr
-parseSubscript base tokens = case tokens of
+parseSubscript base = parseRangeOrExpr (SliceRange base) (Index base) TRBracket
+
+-- 範囲か式を、閉じる記号 closing まで読む（添字・部分スライスと s.get(a..b) で共用）。
+-- range ::= expr? '..' expr? | expr? '..=' expr
+parseRangeOrExpr :: (Maybe Expr -> Maybe (RangeEnd, Expr) -> Expr) -> (Expr -> Expr) -> Token -> [Token] -> ParseResult Expr
+parseRangeOrExpr mkRange mkExpr closing tokens = case tokens of
   (TDotDot : _) -> parseRange Nothing tokens
   (TDotDotEq : _) -> parseRange Nothing tokens
   _ -> do
@@ -972,17 +982,17 @@ parseSubscript base tokens = case tokens of
     case rest of
       (TDotDot : _) -> parseRange (Just idx) rest
       (TDotDotEq : _) -> parseRange (Just idx) rest
-      _ -> close (Index base idx) rest
+      _ -> close (mkExpr idx) rest
   where
     -- 開始より後（tokens は `..` か `..=` から始まる）
-    parseRange start (TDotDot : TRBracket : rest) = Right (SliceRange base start Nothing, rest)
+    parseRange start (TDotDot : t : rest) | t == closing = Right (mkRange start Nothing, rest)
     parseRange start (TDotDot : rest) = parseEnd start ExclusiveEnd rest
-    parseRange _ (TDotDotEq : TRBracket : _) = Left "inclusive range with no end"
+    parseRange _ (TDotDotEq : t : _) | t == closing = Left "inclusive range with no end"
     parseRange start rest = parseEnd start InclusiveEnd (drop 1 rest)
     parseEnd start rangeEnd ts = do
       (end, rest) <- parseExpr ts
-      close (SliceRange base start (Just (rangeEnd, end))) rest
-    close e ts = (e,) <$> expectToken TRBracket ts
+      close (mkRange start (Just (rangeEnd, end))) rest
+    close e ts = (e,) <$> expectToken closing ts
 
 -- place-assign-stmt ::= expr '=' expr ';'（左辺と '=' は呼び出し側で消費済み。左辺が場所式かどうかはcompile側で検査する）
 parsePlaceAssignStmt :: Expr -> [Token] -> ParseResult Stmt
@@ -1343,11 +1353,17 @@ parseFactor sl tokens = do
   (expr, rest) <- parsePrimary sl tokens
   parsePostfixRest expr rest
 
--- postfix ::= primary ('[' expr ']' | '[' range ']' | '.' IDENT '(' (expr (',' expr)*)? ')' | '.' IDENT)*
+-- postfix ::= primary ('[' expr ']' | '[' range ']' | '.' 'get' '(' range ')' | '.' IDENT '(' (expr (',' expr)*)? ')' | '.' IDENT)*
 parsePostfixRest :: Expr -> [Token] -> ParseResult Expr
 parsePostfixRest expr (TLBracket : rest) = do
   (expr', rest') <- parseSubscript (autoRef expr) rest
   parsePostfixRest expr' rest'
+parsePostfixRest expr (TDot : TIdent "get" : TLParen : rest) | not (startsWithRParen rest) = do
+  (arg, rest') <- parseRangeOrExpr (GetRange base) (\e -> MethodCall base "get" [e]) TRParen rest
+  parsePostfixRest arg rest'
+  where
+    base = autoRef expr
+    startsWithRParen ts = take 1 ts == [TRParen]
 parsePostfixRest expr (TDot : TIdent name : TLParen : rest) = do
   (args, rest') <- parseArgList rest
   parsePostfixRest (MethodCall (autoRef expr) name args) rest'

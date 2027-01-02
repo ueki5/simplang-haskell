@@ -1,4 +1,4 @@
-module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, TypeNames, structScope, structKey, enumType, typeKind, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, bufCloneSym, bufAppendSym, strPushSym, bufDropSym, slotCount, widthBytes, frameSize, run) where
+module Compiler (Instr (..), SliceUnit (..), FnSig (..), FnSigs, Loc (..), Globals, StaticInit (..), StaticItem (..), StaticData, CompiledModule (..), Imports (..), noImports, StructScope, StructFields, TypeNames, structScope, structKey, enumType, typeKind, resolveStructFields, layoutStructs, compile, buildFnSigs, buildGlobals, publicNames, mangle, moduleName, bufCloneSym, bufAppendSym, strPushSym, strPopSym, strFindSym, unwrapErrorLabel, bufDropSym, slotCount, widthBytes, frameSize, run) where
 
 import Control.Monad (foldM, forM, unless, when, zipWithM)
 import Control.Monad.Trans.Class (lift)
@@ -121,6 +121,9 @@ data Instr
   | -- 操作スタックの [先頭アドレス, 長さ, 位置]（先頭が位置）をpopし、文字列のその位置が文字の境界なら 1、
     -- そうでなければ（長さより大きいときも）0 をpushする（s.is_char_boundary(i) 用。docs/step071.md 1.3）
     IStrBoundary
+  | -- ISliceRange の &str と同じ値をpopし、範囲が正しければ [先頭アドレス, 長さ, 1]、範囲外か端が文字の途中なら [0, 0, 0] を
+    -- pushする（先頭が Option のタグになる。s.get(a..b) 用。docs/step086.md 1.7）
+    IStrGet (Maybe RangeEnd)
   | -- 操作スタックの [アドレス] をpopし、そこから始まる UTF-8 の1文字を復号して [次の文字のアドレス, 文字]（先頭が文字）をpushする
     -- （for c in s.chars() 用。&str は必ず正しい UTF-8 なので検査はしない。docs/step074.md 1.4）
     IDecodeChar
@@ -963,6 +966,8 @@ compileStmtsFrom :: Ctx -> [Stmt] -> CompileM (Env, Int, [Instr])
 compileStmtsFrom ctx0 stmts = foldM stmt (ctxEnv ctx0, ctxCursor ctx0, []) stmts
   where
     -- 文で作った String の一時値は、文の終わりで解放する（return は自分で解放してから抜ける）
+    -- 隠し変数（match の対象・メソッドの受け手）の初期化式の一時値は、それを含む元の文の終わりまで残す（docs/step086.md 3）
+    stmt (env, cursor, acc) s@(SLetInferred ('$' : _) _) = (\(env', cursor', instrs) -> (env', cursor', acc ++ instrs)) <$> step (env, cursor, []) s
     stmt (env, cursor, acc) s = do
       ((env', cursor', instrs), clears, drops) <- openTemps (step (env, cursor, []) s)
       pure (env', cursor', acc ++ clears ++ instrs ++ case s of SReturn _ -> []; _ -> drops)
@@ -990,7 +995,7 @@ compileStmtsFrom ctx0 stmts = foldM stmt (ctxEnv ctx0, ctxCursor ctx0, []) stmts
       when (declaredLocally name env) $ failC ("variable already declared: " ++ name)
       lift (checkNotGlobal name env)
       ty <- lift (inferType decls env expr)
-      lift (checkNoTempRef decls env expr)
+      unless (isMethodVar name) $ lift (checkNoTempRef decls env expr)
       let off = cursor - stackBytes structs ty
       instrs <- compileLetInit (at env off) ty off expr
       pure (insertVar name (LLocal off, ty) env, off, acc ++ instrs)
@@ -1122,6 +1127,7 @@ compileUnitBlock ctx (stmts, tailExpr) = do
 -- () リテラル・ブロック・if・while は値 0 を積んで捨てるだけの命令を出さず、それ以外は期待型 () でコンパイルして捨てる
 compileUnitExpr :: Ctx -> Expr -> CompileM [Instr]
 compileUnitExpr _ UnitLit = pure []
+compileUnitExpr _ UnwrapFailed = pure [Jmp unwrapErrorLabel]
 compileUnitExpr ctx (Block body) = compileUnitBlock ctx body
 compileUnitExpr ctx (If branches maybeElse) = compileIf ctx (compileUnitBlock ctx) branches maybeElse
 compileUnitExpr ctx (Match scrutinee arms) = lift (lowerMatch (ctxDecls ctx) (ctxEnv ctx) scrutinee arms) >>= compileUnitExpr ctx
@@ -1235,6 +1241,8 @@ viewedString ctx e
   | otherwise = case e of
       MethodCall recv name _ | name `elem` ["chars", "as_bytes", "as_str"] -> viewedString ctx recv
       AddrOf (SliceRange base _ _) -> viewedString ctx base
+      GetRange base _ _ -> viewedString ctx base
+      MethodCall recv name _ | isUnwrapMethod name -> viewedString ctx recv
       _ -> Nothing
 
 -- 場所の式か、そのアドレスの式（&s・変数 p など）の場所。ポインタの変数 p とその指す先 *p は区別しない
@@ -1543,7 +1551,12 @@ refTarget decls env expr = case expr of
     Var name | Just (LLocal _, ty) <- lookupVar name env -> Just (RefLocal name ty (scopeDepth name env))
     _ | Just base <- placeBase place -> firstJust (ofAggregate pointee base) (ofView base)
     _ -> Nothing
+  -- s.get(a..b).unwrap() は、受け手の Option の中の値と同じものを指す（docs/step086.md 1.7）
+  MethodCall recv name args
+    | isUnwrapMethod name ->
+        if maybe False isOption (either (const Nothing) id (inferMaybeType decls env recv)) then listToMaybe (mapMaybe (refTarget decls env) (recv : args)) else Nothing
   MethodCall {} -> ofView expr
+  GetRange base _ _ -> ofView (MethodCall base "as_str" [])
   Block (stmts, tailExpr) ->
     either (const Nothing) (\env' -> refTarget decls env' tailExpr) (blockEnv decls env stmts)
   -- if は各分岐の本体をブロックと同じくたどる
@@ -1776,7 +1789,15 @@ inferTyOf decls env expr = go expr
     go (MethodCall recv name args) = do
       t <- go recv
       recvTy <- methodValueRecvType (inferTyToMaybe t) name args
+      when (isOption recvTy) $ checkInferred recvTy
       Right (ITKnown (methodResultType name recvTy))
+    go (GetRange base _ _) = do
+      t <- go base
+      case slicedType t of
+        Right TStr -> Right (ITKnown (TOption TStr))
+        _ -> Left ("no method named get for type " ++ maybe "integer literal" typeName (inferTyToMaybe t))
+    go (Typed _ ty) = Right (ITKnown ty)
+    go UnwrapFailed = Right ITNever
     --  *ptr の型は ptr 自身の型からポインタを一枚剥がしたもの
     go (Deref e) = do
       t <- go e
@@ -1909,9 +1930,18 @@ methodRecvType (Just ty@(TPtr inner)) name args
 -- String・&String は、&str のメソッドを &str として受ける。as_str() は String だけ、to_string() は &str だけ（docs/step078.md 1.4）
 methodRecvType (Just ty) "as_str" args
   | isStringRecv ty = if null args then Right TStr else Left (wrongArity "as_str" 0 args)
--- push_str()・push() は String・&String だけ（docs/step079.md）
+-- push_str()・push()・pop() は String・&String だけ（docs/step079.md・step086.md 1.5）
 methodRecvType (Just ty) name args
-  | isStringRecv ty, isAppendMethod name = if length args == 1 then Right ty else Left (wrongArity name 1 args)
+  | isStringRecv ty, Just arity <- stringModifyArity name = if length args == arity then Right ty else Left (wrongArity name arity args)
+-- Option のメソッド。&Option<T> は1段だけ自動で参照外しする（docs/step086.md 1.2）
+methodRecvType (Just ty) name args
+  | Just arity <- optionMethodArity name, optTy <- pointeeOf ty, isOption optTy = if length args == arity then Right optTy else Left (wrongArity name arity args)
+  where
+    pointeeOf (TPtr t) = t
+    pointeeOf t = t
+-- 範囲を渡した s.get(a..b) は GetRange になるので、ここへは来ない
+methodRecvType (Just ty) "get" _
+  | ty == TStr || ty == TPtr TStr || isStringRecv ty = Left "get expects a range: s.get(a..b)"
 methodRecvType (Just ty) name args
   | isStringRecv ty, name == "len" || isJust (strMethodArity name), name /= "to_string" = methodRecvType (Just TStr) name args
 methodRecvType (Just ty) "len" []
@@ -1934,9 +1964,32 @@ wrongArity name arity args = "wrong number of arguments for " ++ name ++ ": expe
 isStringRecv :: Type -> Bool
 isStringRecv ty = ty == TOwnedStr || ty == TPtr TOwnedStr
 
--- String の末尾に追記するメソッドか
-isAppendMethod :: String -> Bool
-isAppendMethod name = name `elem` ["push_str", "push"]
+-- String の末尾を書き換えるメソッドの引数の個数。$pop は pop() の置き換え（lowerMethod）が使う内部のメソッドで、
+-- 取り除いた文字を返す（空なら文字にならない値 0xffffffff）
+stringModifyArity :: String -> Maybe Int
+stringModifyArity name = lookup name [("push_str", 1), ("push", 1), ("pop", 0), ("$pop", 0)]
+
+isModifyMethod :: String -> Bool
+isModifyMethod = isJust . stringModifyArity
+
+-- Option のメソッドの引数の個数（docs/step086.md 1.1）
+optionMethodArity :: String -> Maybe Int
+optionMethodArity name = lookup name [("is_some", 0), ("is_none", 0), ("unwrap", 0), ("unwrap_or", 1)]
+
+isUnwrapMethod :: String -> Bool
+isUnwrapMethod name = name `elem` ["unwrap", "unwrap_or"]
+
+isOption :: Type -> Bool
+isOption (TOption _) = True
+isOption _ = False
+
+-- ほかの式へ置き換えるメソッドか（lowerMethod）
+isLoweredMethod :: String -> Bool
+isLoweredMethod name = name `elem` ["pop", "find"] || isJust (optionMethodArity name)
+
+-- lowerMethod の作る隠し変数か（$match は、ソースに書いた match の対象なので除く）
+isMethodVar :: String -> Bool
+isMethodVar name = take 1 name == "$" && name /= "$match"
 
 -- `型名::名前(実引数)` の型（型に属する関数の戻り値か、値を持つ列挙子。名前と実引数の個数を検査する）
 pathCallType :: Decls -> Env -> String -> String -> [Expr] -> Either String Type
@@ -1959,6 +2012,9 @@ strMethodArity "as_bytes" = Just 0
 strMethodArity "is_char_boundary" = Just 1
 strMethodArity "chars" = Just 0
 strMethodArity "to_string" = Just 0
+strMethodArity "find" = Just 1
+-- find() の置き換え（lowerMethod）が使う内部のメソッド。見つけた位置（無ければ usize の最大値）を返す
+strMethodArity "$find" = Just 1
 strMethodArity _ = Nothing
 
 -- 値として使うメソッド呼び出しの受け手の検査。chars() は値にならず、for の in の直後（charSteps）だけで使える
@@ -1975,7 +2031,11 @@ methodResultType "as_bytes" _ = TSlice (TyInt Unsigned W8)
 methodResultType "is_char_boundary" _ = TBool
 methodResultType "as_str" _ = TStr
 methodResultType "to_string" _ = TOwnedStr
-methodResultType name _ | isAppendMethod name = TUnit
+methodResultType "pop" _ = TOption TChar
+methodResultType "$pop" _ = TChar
+methodResultType "find" _ = TOption TUsize
+methodResultType name (TOption ty) = if isUnwrapMethod name then ty else TBool
+methodResultType name _ | isModifyMethod name = TUnit
 methodResultType _ _ = TUsize
 
 -- len() を持つ型
@@ -1990,8 +2050,11 @@ isLenType _ = False
 inferType :: Decls -> Env -> Expr -> Either String Type
 inferType decls env expr = do
   ty <- defaultInferTy <$> inferTyOf decls env expr
-  when (typeName unknownTy `elem` structNamesIn ty) $ Left "cannot infer type of None (add a type annotation)"
-  Right ty
+  ty <$ checkInferred ty
+
+-- 中の型の決まらない None が残っていればエラーとする
+checkInferred :: Type -> Either String ()
+checkInferred ty = when (typeName unknownTy `elem` structNamesIn ty) $ Left "cannot infer type of None (add a type annotation)"
 
 -- 比較演算の被演算子同士の共通の型を決定する（外側の expected とは独立に推論する）。
 -- 片方が配列リテラルなら、リテラルの要素の型は他方の型に合わせる（無型の配列リテラルを [i64; N] と推論しないため）。
@@ -2592,6 +2655,13 @@ compileExprTyped ctx (TSlice elemTy) e
 -- 期待型が &str の箇所では、&String 型の式を &str へ変換する（docs/step078.md 1.4）
 compileExprTyped ctx TStr e
   | Right (Just (TPtr TOwnedStr)) <- inferMaybeType (ctxDecls ctx) (ctxEnv ctx) e = compileStrValue ctx e
+-- o.unwrap()・s.find(t) など、ほかの式へ置き換えるメソッド
+compileExprTyped ctx expected e@(MethodCall recv name args) | isLoweredMethod name = compileLowered ctx expected recv name args e >>= compileExprTyped ctx expected
+compileExprTyped ctx expected (Typed e _) = compileExprTyped ctx expected e
+compileExprTyped _ _ UnwrapFailed = pure [Jmp unwrapErrorLabel]
+compileExprTyped ctx expected e@(GetRange {}) = do
+  ty <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
+  failC (if ty == expected then "enum cannot be used as a value: get" else "type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
 -- [let ]xxx = 1234;（リテラルは無型なので expected をそのまま採用する。ただし整数型以外は不可）
 compileExprTyped _ expected (Lit n)
   | isIntType expected = do
@@ -2854,7 +2924,7 @@ compileExprTyped ctx expected (MethodCall recvExpr name args) = do
     failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName resultTy)
   let strValue = compileStrValue ctx recvExpr
   case (recv, recvTy) of
-    _ | isAppendMethod name -> compileAppend ctx recvExpr name args
+    _ | isModifyMethod name -> compileModify ctx recvExpr name args
     -- e.to_string() は String の書き込み（compileAggregateInto）でのみ使える
     _ | resultTy == TOwnedStr -> failC ("String cannot be used as a value: " ++ name)
     -- s.as_str()（String の先頭の2つの値が、中身を指す &str になる）
@@ -2869,6 +2939,11 @@ compileExprTyped ctx expected (MethodCall recvExpr name args) = do
       recvInstrs <- strValue
       argInstrs <- concat <$> mapM (compileExprTyped ctx TUsize) args
       pure (recvInstrs ++ argInstrs ++ [IStrBoundary])
+    -- s.find(t) の位置（受け手 → 引数の順に評価する）
+    (_, TStr) | name == "$find" -> do
+      recvInstrs <- strValue
+      argInstrs <- concat <$> mapM (compileExprTyped ctx TStr) args
+      pure (recvInstrs ++ argInstrs ++ [ICall strFindSym 4 1])
     -- 変数なら評価の必要が無い（スライス・&str は長さのスロットだけを読む）
     (Var x, _) | slotCount recvTy == 2, Just (LLocal off, _) <- lookupVar x (ctxEnv ctx) -> pure [Load W64 (off + 8)]
     (Var _, TArray _ n) -> pure [Push n]
@@ -3042,9 +3117,10 @@ checkNotIterating ctx place = case placePath ctx place of
   where
     overlaps (PlacePath loc _ steps) (PlacePath loc' _ steps') = loc == loc' && and (zipWith (==) steps steps')
 
--- s.push_str(t)・s.push(c)。受け手の String のアドレス → 引数の順に評価し、ランタイムの関数を呼ぶ。関数の返す 0 を () とする
-compileAppend :: Ctx -> Expr -> String -> [Expr] -> CompileM [Instr]
-compileAppend ctx recv name args = do
+-- s.push_str(t)・s.push(c)・s.pop() の末尾の文字。受け手の String のアドレス → 引数の順に評価し、ランタイムの関数を呼ぶ。
+-- 追記の関数の返す 0 を () とする
+compileModify :: Ctx -> Expr -> String -> [Expr] -> CompileM [Instr]
+compileModify ctx recv name args = do
   recvTy <- lift (inferType decls env recv)
   when (recvTy == TOwnedStr && (not (isPlaceExpr recv) || isTemporaryPart decls env recv)) $
     failC "cannot modify a temporary value"
@@ -3054,9 +3130,10 @@ compileAppend ctx recv name args = do
       then aggregateAddr ctx TOwnedStr recv
       else (,ctxCursor ctx) <$> compileExprTyped ctx recvTy recv
   let compileArg ty = concat <$> mapM (compileExprTyped ctx {ctxCursor = cursor} ty) args
-  if name == "push"
-    then (\arg -> recvInstrs ++ arg ++ [ICall strPushSym 2 1]) <$> compileArg TChar
-    else (\arg -> recvInstrs ++ arg ++ appendBytes) <$> compileArg TStr
+  case name of
+    "$pop" -> pure (recvInstrs ++ [ICall strPopSym 1 1])
+    "push" -> (\arg -> recvInstrs ++ arg ++ [ICall strPushSym 2 1]) <$> compileArg TChar
+    _ -> (\arg -> recvInstrs ++ arg ++ appendBytes) <$> compileArg TStr
   where
     decls = ctxDecls ctx
     env = ctxEnv ctx
@@ -3166,6 +3243,8 @@ compileCallArgs ctx paramTys args = (\(_, acc, after) -> (acc, after)) <$> foldM
 --   配列・構造体を返す fn の呼び出し → 書き込み先を戻り先として渡して呼ぶ（compileAggregateCall）
 --   String::new()・String::from(e)・e.to_string() → 書き込み先に String を作る（compileNewString）
 --   列挙子 E::V・E::V(a, b) → 書き込み先にタグと値を格納（compileVariant）
+--   s.get(a..b)          → 書き込み先にタグと &str を格納（IStrGet）
+--   ほかの式へ置き換えるメソッド（o.unwrap() など） → 置き換えた式を書き込み先へ書き込む
 --   文字列の連結 a + b   → 書き込み先に a の String を作り、b を追記する（compileConcat）
 --   それ以外             → コピー（compileAggregateCopy）で書き込み先へ写す
 compileAggregateInto :: Ctx -> Type -> AggregateDest -> Expr -> CompileM [Instr]
@@ -3200,6 +3279,17 @@ compileAggregateMoving movable ctx ty dest e = case e of
     recvTy <- lift (inferMaybeType (ctxDecls ctx) (ctxEnv ctx) recv)
     _ <- lift (methodRecvType recvTy "to_string" args)
     compileNewString ctx ty dest (Just (if recvTy == Just (TPtr TStr) then Deref recv else recv))
+  MethodCall recv name args | isLoweredMethod name -> compileLowered ctx ty recv name args e >>= compileAggregateMoving movable ctx ty dest
+  Typed e' _ -> compileAggregateMoving movable ctx ty dest e'
+  GetRange base start end | ty == TOption TStr -> do
+    _ <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
+    baseInstrs <- compileStrValue ctx base
+    startInstrs <- maybe (pure [Push 0]) (compileExprTyped ctx TUsize) start
+    endInstrs <- maybe (pure []) (compileExprTyped ctx TUsize . snd) end
+    -- タグ、&str の順に積まれているので、上から順に格納する
+    tagAddr <- aggregateDest ctx ty dest
+    valueAddr <- aggregateDest ctx ty (shiftDest (optionAlign (ctxStructs ctx) TStr) dest)
+    pure (baseInstrs ++ startInstrs ++ endInstrs ++ [IStrGet (fst <$> end)] ++ tagAddr ++ [storeInd tagType] ++ valueAddr ++ [storeInd TStr])
   Add l r | ty == TOwnedStr -> do
     concats <- lift (isStrConcat ctx l r)
     if concats then compileConcat ctx dest l r else compileAggregateCopy ctx ty dest e
@@ -3281,6 +3371,16 @@ bufCloneSym = ".Lbuf_clone"
 bufAppendSym, strPushSym :: String
 bufAppendSym = ".Lbuf_append"
 strPushSym = ".Lstr_push"
+
+-- String の末尾の文字を取り除くランタイムの関数（対象のアドレス → 文字。空なら 0xffffffff。docs/step086.md 1.5）と、
+-- 文字列を探す関数（探される側の先頭アドレス・長さ、探す側の先頭アドレス・長さ → 位置。無ければ usize の最大値。1.6）
+strPopSym, strFindSym :: String
+strPopSym = ".Lstr_pop"
+strFindSym = ".Lstr_find"
+
+-- None への unwrap() のエラーを出力して終わる処理（CodeGen の unwrapError）のラベル
+unwrapErrorLabel :: String
+unwrapErrorLabel = ".Lunwrap_error"
 
 -- 解放するランタイムの関数（CodeGen の bufDrop）の名前。引数は対象のアドレスで、同じアドレスを返す（docs/step080.md 1.1）
 bufDropSym :: String
@@ -3398,6 +3498,7 @@ isBlockOrIf :: Expr -> Bool
 isBlockOrIf (Block _) = True
 isBlockOrIf (If _ _) = True
 isBlockOrIf (Match _ _) = True
+isBlockOrIf (MethodCall _ name _) = isLoweredMethod name
 isBlockOrIf _ = False
 
 -- 関数呼び出しか（String を作るものを含む）
@@ -3405,6 +3506,7 @@ isCall :: Expr -> Bool
 isCall (Call _ _) = True
 isCall (PathCall {}) = True
 isCall (MethodCall _ "to_string" _) = True
+isCall (GetRange {}) = True
 isCall _ = False
 
 -- Some(e)・None か（中の型は、配列リテラルの要素の型と同じく、書き込み先の型に合わせる）
@@ -3438,8 +3540,68 @@ mayHaveEffects e = case e of
   Match _ _ -> True
   While _ _ -> True
   For {} -> True
-  MethodCall _ name _ | isAppendMethod name -> True
+  MethodCall _ name _ | isModifyMethod name -> True
   _ -> any mayHaveEffects (subExprs e)
+
+-- 評価しても何も起きない（副作用も実行時エラーも無い）と、形だけで分かる式か
+isInert :: Expr -> Bool
+isInert e = ok && all isInert (subExprs e)
+  where
+    ok = case e of
+      Call _ _ -> False
+      Block _ -> False
+      If _ _ -> False
+      Match _ _ -> False
+      While _ _ -> False
+      For {} -> False
+      -- ゼロ除算・シフト量の誤り・範囲外で止まりうる
+      Div _ _ -> False
+      Rem _ _ -> False
+      Shl _ _ -> False
+      Shr _ _ -> False
+      Index _ _ -> False
+      SliceRange {} -> False
+      MethodCall _ name _ -> name `elem` ["len", "as_str", "as_bytes", "as_ptr", "is_char_boundary", "to_string"]
+      _ -> True
+
+-- lowerMethod で置き換えた式（型 expected の値が要る場所に書かれた e = recv.name(args)）
+compileLowered :: Ctx -> Type -> Expr -> String -> [Expr] -> Expr -> CompileM Expr
+compileLowered ctx expected recv name args e = do
+  ty <- lift (inferType (ctxDecls ctx) (ctxEnv ctx) e)
+  when (ty /= expected) $ failC ("type mismatch: expected " ++ typeName expected ++ ", found " ++ typeName ty)
+  lift (lowerMethod (ctxDecls ctx) (ctxEnv ctx) ty recv name args)
+
+-- Option のメソッドと、Option を返す pop()・find() を、隠し変数と if へ置き換える（docs/step086.md 3）。ty は recv.name(args) の型。
+--   o.unwrap()     →  { let $recv = &o; if $recv.$tag == 1 { $recv.Some.0 } else { （エラー） } }
+--   o.unwrap_or(v) →  { let $recv = &o; if $recv.$tag == 1 { $recv.Some.0 } else { v } }
+--   s.find(t)      →  { let $found = s.$find(t); if $found == 最大値 { None } else { Some($found) } }
+-- v は Some のときも評価する決まりなので、評価すると何かが起きうる式なら、受け手の値と v を先に隠し変数へ入れる（1.4）
+lowerMethod :: Decls -> Env -> Type -> Expr -> String -> [Expr] -> Either String Expr
+lowerMethod decls env ty recv name args = case (name, args) of
+  ("is_some", _) -> withRecv (const isSome)
+  ("is_none", _) -> withRecv (const (Not isSome))
+  ("unwrap", _) -> withRecv (const (orElse ([SExpr UnwrapFailed], UnitLit)))
+  ("unwrap_or", [v])
+    | isInert v -> withRecv (const (orElse ([], v)))
+    | otherwise -> do
+        recvTy <- inferType decls env recv
+        let value = case recvTy of TPtr _ -> Deref recv; _ -> recv
+        Right (Block ([SLetInferred recvVar value, SLetInferred elseVar (Typed v ty)], orElse ([], Var elseVar)))
+  ("pop", _) -> Right (found "$pop" (\c -> Eq (Cast c tagType) (LitTyped 0xffffffff tagType)))
+  _ -> Right (found "$find" (\i -> Eq i (LitTyped 0xffffffffffffffff TUsize)))
+  where
+    recvVar = "$recv"
+    elseVar = "$else"
+    isSome = Eq (Field (Var recvVar) tagField) (LitTyped 1 tagType)
+    orElse none = If [(isSome, ([], Field (Var recvVar) (valueField "Some" 0)))] (Just none)
+    -- 受け手が場所なら写さずに指し、一時値なら隠し変数に入れる（lowerMatch と同じ）
+    withRecv body = do
+      recvTy <- inferType decls env recv
+      let value = if isOption recvTy && isPlaceExpr recv && not (isTemporaryPart decls env recv) then AddrOf recv else recv
+      Right (Block ([SLetInferred recvVar value], body recvTy))
+    found method isMissing =
+      let result = Var "$found"
+       in Block ([SLetInferred "$found" (MethodCall recv method args)], If [(isMissing result, ([], PathVar "Option" "None"))] (Just ([], PathCall "Option" "Some" [result])))
 
 -- match を、対象を写した隠し変数と if へ置き換える（docs/step083.md 1.5）。if を扱う処理（期待型の伝播・解放・抜け道の検査など）が
 -- そのまま働く。腕の網羅性と到達しないパターンもここで検査し、残りの無い最後の腕は比べずに else とする。
@@ -3526,6 +3688,7 @@ mayExit e = case e of
 -- mayExit と違い、実行されないことがある部分（while・for の本体、&&・|| の右辺など）は見ない（docs/step082.md 1.1）
 mustExit :: Expr -> Bool
 mustExit e = case e of
+  UnwrapFailed -> True
   Block body -> bodyExits body
   If branches maybeElse -> any (mustExit . fst) (take 1 branches) || all bodyExits (maybe ([], UnitLit) id maybeElse : map snd branches)
   -- 腕は網羅されているので、どれか1つが必ず実行される（網羅性は lowerMatch が検査する）
@@ -3585,6 +3748,9 @@ subExprs e = case e of
   Gt a b -> [a, b]
   Ge a b -> [a, b]
   SliceRange a start end -> a : maybeToList start ++ maybeToList (snd <$> end)
+  GetRange a start end -> a : maybeToList start ++ maybeToList (snd <$> end)
+  Typed a _ -> [a]
+  UnwrapFailed -> []
   StructLit _ inits -> map snd inits
   ArrayLit es -> es
   ArrayRepeat a _ -> [a]
