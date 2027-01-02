@@ -41,7 +41,8 @@ static-decl ::= 'static' IDENT ':' type '=' expr ';'
 extern-block ::= 'extern' STRING '{' extern-fn* '}'
 struct-decl ::= 'struct' IDENT '{' field (',' field)* ','? '}'
 field       ::= 'pub'? IDENT ':' type
-enum-decl   ::= 'enum' IDENT '{' IDENT (',' IDENT)* ','? '}'
+enum-decl   ::= 'enum' IDENT '{' variant (',' variant)* ','? '}'
+variant     ::= IDENT ('(' type (',' type)* ','? ')')?
 extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')' ('->' type)? ';'
 ```
 
@@ -84,7 +85,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 | `&str` | 文字列。UTF-8 のバイト列を指す（先頭ポインタとバイト長 `usize` の組。→ 6.2） | 16 バイト |
 | `String` | ヒープ上の文字列。コピーすると中身を複製する（→ 6.2） | 24 バイト |
 | 構造体名 | `struct` で定義した構造体（→ 6.3） | フィールドの並びで決まる |
-| enum 名 | `enum` で定義した、決まった選択肢のどれか1つを表す型（→ 6.5） | 4 バイト |
+| enum 名 | `enum` で定義した、決まった選択肢のどれか1つを表す型。選択肢ごとに値を持てる（→ 6.5） | 4 バイト（値を持つものは、値の並びで決まる） |
 
 - **暗黙の型変換は行わない**。整数型どうしでも符号・幅が違えば型エラーで、変換は `as` で明示する（→ 4.5）。唯一の例外は、期待型が `&[T]` の箇所と、`&[T]` との比較での `&[T; N]` から `&[T]` への変換（Rust と同じ。→ 6.1）と、同じく `&str` の箇所・`&str` との比較での `&String` から `&str` への変換（→ 6.2）
 - 配列・スライスの要素型はスカラー型（整数・bool・char・()・enum）、ポインタ型（配列へのポインタを含む）、配列型（→ 6 の「配列の配列」）、構造体（→ 6.3）、スライス・`&str`（`[&str; N]`・`&[&[T]]`）
@@ -101,7 +102,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 |---|---|---|---|
 | 1（最弱） | `\|\|` | bool どうし | bool |
 | 2 | `&&` | bool どうし | bool |
-| 3 | `==` `!=` | 同じ型どうし（整数・bool・char・()・enum・ポインタ・配列（→ 6）・スライス（→ 6.1。`&[T; N]` とも比べられる）・`&str`・`String`（→ 6.2。互いに比べられる）。構造体は不可） | bool |
+| 3 | `==` `!=` | 同じ型どうし（整数・bool・char・()・enum・ポインタ・配列（→ 6）・スライス（→ 6.1。`&[T; N]` とも比べられる）・`&str`・`String`（→ 6.2。互いに比べられる）。構造体と、値を持つ enum は不可） | bool |
 | 4 | `<` `<=` `>` `>=` | 同じ型どうし（整数・char（コードポイントの大小）・ポインタ・`&str`・`String`（→ 6.2）。bool・()・enum・配列・スライスは不可） | bool |
 | 5 | `\|` | 同じ整数型どうし | 同じ整数型 |
 | 6 | `^` | 同じ整数型どうし | 同じ整数型 |
@@ -109,7 +110,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 | 8 | `<<` `>>` | 整数（右辺のシフト量は、左辺と違う整数型でもよい） | 左辺の整数型 |
 | 9 | `+` `-` | 同じ整数型どうし。`+` は文字列（`String`・`&String`・`&str`）どうしの連結にも使う（→ 6.2） | 同じ整数型（連結は `String`） |
 | 10 | `*` `/` `%` | 同じ整数型どうし | 同じ整数型 |
-| 11 | `as` 型（後置） | 整数型・char・enum | キャスト先の型（→ 4.5） |
+| 11 | `as` 型（後置） | 整数型・char・enum（値を持たないもの） | キャスト先の型（→ 4.5） |
 | 12 | `-` `!` `&` `*`（前置の単項演算子） | → 4.4 | |
 | 13（最強） | `a[i]`（後置の添字）、`&a[b..e]`（部分スライス。→ 6.1）、`e.len()` `e.as_ptr()` など（後置のメソッド呼び出し）、`s.x`（フィールドの参照。→ 6.3） | 配列 / 配列へのポインタ / スライス（`len` 以外のメソッドは `&str`。`s.x` は構造体 / 構造体へのポインタ） | 要素型 / メソッドの戻り値の型 / フィールドの型 |
 
@@ -147,7 +148,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 ### 4.5 キャスト `e as T`
 
 - キャスト先 `T` は整数型（`i32` `i64` `u8` `u32` `u64` `usize`）と `char`。被演算子は整数型・`char`・enum（bool・ポインタからは不可）
-- enum からはすべての整数型へ変換でき、値は列挙子のタグになる（→ 6.5）。enum へは変換できない
+- 値を持たない enum からはすべての整数型へ変換でき、値は列挙子のタグになる（→ 6.5）。enum へは変換できない
 - `char` からはすべての整数型へ変換できる（`'あ' as u32` は `0x3042`、`'あ' as u8` は下位 8bit の `0x42`）
 - `char` へ変換できるのは `u8`（と `char`）だけ（`invalid cast: cannot cast u32 to char (only u8 can be cast to char)`）。値はコードポイントとして読む（`0xe3u8 as char` は `ã`）。型の決まらない整数リテラルは u8 とみなす（`65 as char` は `'A'`）
 - `char` の算術・ビット演算はできないので、`(c as u8 + 1) as char` のように整数で計算する
@@ -166,7 +167,7 @@ extern-fn   ::= 'pub'? 'fn' IDENT '(' (IDENT ':' type (',' IDENT ':' type)*)? ')
 - 関数呼び出し `f(a, b)`：実引数は仮引数の型と厳密に一致しなければならない
 - 配列リテラル `[e1, e2, ...]` / `[e; N]`：`let` の初期化式でのみ使える（→ 6）
 - 長さ `e.len()`：配列・配列へのポインタは要素数 `N`、スライスは長さ、`&str` はバイト数。型は `usize`。メソッド呼び出しの構文で使えるのは `len` と、`&str` の `as_ptr`・`as_bytes`・`is_char_boundary`・`chars`・`to_string`、`String` の `as_str`・`push_str`・`push`（→ 6.2）だけ
-- 型に属する関数の呼び出し `型名::名前(a, b)`：使えるのは `String::new()` と `String::from(s)`（→ 6.2）だけ（`no associated function: Foo::new`）
+- 型に属する関数の呼び出し `型名::名前(a, b)`：使えるのは `String::new()` と `String::from(s)`（→ 6.2）だけ。enum の値を作る `Shape::Rect(3, 4)`（→ 6.5）も同じ形で書く（`no associated function: Foo::new`）
 - `()`：ユニット値
 - `(e)`：括弧
 - ブロック `{ stmt* expr? }`：文の列を実行し、末尾式の値を返す。型は末尾式の型で、末尾式を省略すると `()`（必ず抜けるブロックでは発散型。下記）。新しいスコープを作る（→ 5.2）。定数式には書けない
@@ -346,7 +347,7 @@ sum(&a) + sum(s) + s.len() as i64
     p == &b                         // false（アドレス）
     *p == *&b                       // true（配列の比較）
     ```
-  - 要素の型は、配列の比較と同じく整数・bool・char・`()`・ポインタ（アドレスの比較）と、それらの配列。要素が `&str`・スライス・`String` なら `cannot compare &[&str] (elements of type &str cannot be compared)`（配列 `[&str; N]` も同じ）、構造体なら `cannot compare structs`
+  - 要素の型は、配列の比較と同じく整数・bool・char・`()`・ポインタ（アドレスの比較）と、それらの配列。要素が `&str`・スライス・`String` なら `cannot compare &[&str] (elements of type &str cannot be compared)`（配列 `[&str; N]` も同じ）、構造体なら `cannot compare structs`、値を持つ enum なら `cannot compare enums with values: Shape`
   - 大小比較は書けない（`slices can only be compared with == and !=`）
 - `as` によるキャストはエラー
 - スライスは、配列・スライスの要素、構造体のフィールド、ポインタの指す先に置ける
@@ -434,8 +435,8 @@ s.len()                    // 15（UTF-8 のバイト数）
     ```
   - **追記すると、それより前に作った中身を指す値（`&str`・`&[u8]`・`&u8`）は使えなくなることがある**（領域が足りなければ移し、元の領域を解放するため）。`let t = s.as_str(); s.push('a');` の後の t や、f の中で s に追記する `s == f(&s)` の左辺が当たり、検出しない。ただし、`for c in s.chars()`・`for b in s.as_bytes()` の本体に直接書いた s への追記はエラーにする（`cannot modify s while iterating over it`。直後に `break` する場合も）
   - 長さは `len()` で決まる（途中に `\0` を含んでもよい）。加えて、中身の後に必ず NUL が1バイト置かれるので、`puts(s.as_ptr())` のように C の関数へ渡せる
-  - 置けるのは、ローカル変数・仮引数・戻り値・static（→ 7）・配列やスライスの要素・構造体のフィールド。const と、extern の仮引数・戻り値には使えない。`&String` はどこにでも置ける
-  - **`String` を含む配列・構造体**（入れ子を含む）も、`String` と同じ規則に従う。コピーでは含まれる `String` の中身をすべて複製し、使い終わると（フィールド・要素への代入では、その元の中身を）自動で解放する
+  - 置けるのは、ローカル変数・仮引数・戻り値・static（→ 7）・配列やスライスの要素・構造体のフィールド・enum の列挙子の値。const と、extern の仮引数・戻り値には使えない。`&String` はどこにでも置ける
+  - **`String` を含む配列・構造体・enum**（入れ子を含む）も、`String` と同じ規則に従う。コピーでは含まれる `String` の中身をすべて複製し、使い終わると（フィールド・要素への代入では、その元の中身を）自動で解放する
     ```
     struct Person { name: String, tags: [String; 2] }
 
@@ -495,7 +496,7 @@ rs[1].min = rs[0].max;
 - **フィールドの参照** `s.x`：s は構造体がある場所（変数・`*p`・`a[i]`・`s.f`）か、`&Point` 型の任意の式（自動で1段だけ参照外しする。`&&Point` は `(*pp).x` と書く）。リテラル・ブロック・if・関数呼び出しの値へも直接書ける（`Point { x: 1, y: 2 }.x`・`f().x`。→ 6.4）
 - **代入・コピー**：`s.x = e;`、`s = t;`、`*p = e;`、`a[i] = e;`、`s.f = e;`。構造体は常にコピーする（Rust で `Copy` を付けた構造体と同じ。ムーブは無い）。評価順・一時領域の規則は配列のコピーと同じ（→ 6）。構造体を返すブロック・if も書ける
 - **比較**はできない（`cannot compare structs`。構造体を要素に持つ配列も同じ。`&Point` どうしの比較はアドレスの比較）
-- **メモリの配置**：フィールドを宣言順に、アラインメント（u8 は 1、i32・u32・bool・char・`()`・enum は 4、それ以外のスカラー・ポインタは 8、配列は要素と同じ、スライス・`&str`・`String` は 8、構造体はフィールドの最大値）に揃えて並べ、全体の大きさを構造体のアラインメントの倍数に切り上げる（C・Rust の `#[repr(C)]` と同じ）。`Rect` は 40 バイト
+- **メモリの配置**：フィールドを宣言順に、アラインメント（u8 は 1、i32・u32・bool・char・`()`・enum は 4、それ以外のスカラー・ポインタは 8、配列は要素と同じ、スライス・`&str`・`String` は 8、構造体はフィールドの最大値。値を持つ enum は → 6.5）に揃えて並べ、全体の大きさを構造体のアラインメントの倍数に切り上げる（C・Rust の `#[repr(C)]` と同じ）。`Rect` は 40 バイト
   - `extern "C"` の関数に `&Point` を渡せる。ただし bool は 4 バイトなので、C の `_Bool` を含む構造体とは配置が一致しない
 - **値渡し・値返し**：fn の仮引数・戻り値に、構造体と、構造体を要素に持つ配列を書ける（`fn add(a: Point, b: Point) -> Point`、`-> [Point; 2]`）。規則は配列の値渡し・値返しと同じ（→ 6）
   - 仮引数は実引数の写しなので、関数の中で書き換えても呼び出し側は変わらない。渡した後の変数も使える（ムーブは無い）
@@ -540,24 +541,56 @@ fn stop(l: &Light) -> bool {
 }
 ```
 
-- **定義**：トップレベルに書く。列挙子は1つ以上で、末尾の `,` を書ける。列挙子は値を持てない。enum 名は構造体と同じ型の名前空間に置き、構造体と同名にはできない
+- **定義**：トップレベルに書く。列挙子は1つ以上で、末尾の `,` を書ける。列挙子は値を持てる（→ この節の「値を持つ enum」）。enum 名は構造体と同じ型の名前空間に置き、構造体と同名にはできない
 - **値** `Light::Red`：enum 名を省いて `Red` とは書けない。無い列挙子はエラー（`no variant named Blue for enum Light`）
 - **タグ**：列挙子には、宣言順に 0 からの番号（タグ）が付く。値は 4 バイトのタグで、`Light::Green as i64` は 2。タグの値は指定できない。整数から enum へは変換できない（対応する列挙子の無い値を作れてしまうため）
-- 変数・引数・戻り値・フィールド・配列の要素・ポインタの指す先・static・const に使える。extern の型と main の戻り値には書けない
-- `==`・`!=` で比べられる（Rust で `Copy` と `PartialEq` を付けた enum と同じ）。大小比較はできない（`enums can only be compared with == and !=`）
+- 変数・引数・戻り値・フィールド・配列の要素・ポインタの指す先・static・const（値を持つ enum は const を除く）に使える。extern の型と main の戻り値には書けない
+- 値を持つ列挙子の無い enum は、`==`・`!=` で比べられる（Rust で `Copy` と `PartialEq` を付けた enum と同じ）。大小比較はできない（`enums can only be compared with == and !=`）
 
 ```
 match-expr  ::= 'match' expr '{' (arm (',' arm)* ','?)? '}'
 arm         ::= pattern ('|' pattern)* '=>' expr
-pattern     ::= IDENT '::' IDENT | '_'
+pattern     ::= IDENT '::' IDENT ('(' binding (',' binding)* ','? ')')? | '_'
+binding     ::= IDENT | '_'
 ```
 
 - **match 式**：対象を1回だけ評価し、一致した腕の式の値を返す。型の決まり方・期待型の伝わり方・書ける場所は if 式と同じで、腕は if の分岐に当たる
   - 対象は enum か、enum へのポインタ（1段だけ自動で参照外しする）。それ以外はエラー（`cannot match on a value of type i64 (only enums are supported)`）。if の条件式と同じく、括弧の外に構造体リテラルは書けない
-  - パターンは、列挙子 `Light::Red`、残りすべてに一致する `_`、それらを `|` で並べたもの。裸の名前（`Red`）はエラー（`expected pattern (Enum::Variant or _), got: Red`）
+  - パターンは、列挙子 `Light::Red`（値を持つなら `Shape::Rect(w, h)`）、残りすべてに一致する `_`、それらを `|` で並べたもの。裸の名前（`Red`）はエラー（`expected pattern (Enum::Variant or _), got: Red`）
   - 腕の式が `{`・`if`・`match`・`while`・`for` で始まるときは、後の `,` を省略できる。代入・`return`・`break`・`continue` は文なので `{ }` で囲む（`Light::Red => { return 1; }`）
   - **網羅性**：すべての列挙子を書かなければならない（`non-exhaustive patterns: Light::Yellow, Light::Green not covered`）
   - 決して一致しないパターンはエラー（`unreachable pattern: Light::Red`。Rust では警告）。同じ列挙子を2回書いたとき、`_` の後に腕があるとき、すべての列挙子を書いた後に `_` を書いたときに当たる
+
+**値を持つ enum**
+
+```
+enum Shape { Circle(i64), Rect(i64, i64), Label(String), Empty }
+
+fn area(s: &Shape) -> i64 {
+    match s {
+        Shape::Circle(r) => 3 * *r * *r,       // s は &Shape なので、r は &i64
+        Shape::Rect(w, h) => *w * *h,
+        Shape::Label(t) => t.len() as i64,
+        Shape::Empty => 0,
+    }
+}
+
+let a = Shape::Rect(3, 4);
+let w = match a { Shape::Rect(w, _) => w, _ => 0 };   // a は Shape なので、w は i64
+match &a { Shape::Rect(w, _) => { *w = 5; } _ => { } }  // a の中を書き換える
+```
+
+- **定義** `名前(型, ...)`：型は構造体のフィールドに書けるものすべて。自分自身を値として含む型はエラー（`recursive enum has infinite size: List`）だが、`enum List { Cons(i64, &List), Nil }` のようにポインタを経由すれば書ける
+- **値** `Shape::Rect(3, 4)`・`Shape::Empty`：値は書いた順に評価する。個数が違えばエラー（`wrong number of values for Shape::Rect: expected 2, found 1`）。値の無い列挙子に `()` は付けない（`empty parentheses after variant: Shape::Empty`）
+- 代入・値渡し・値返しでは、構造体と同じく常に全体をコピーする。`String` を含むときの複製と解放は → 6.2
+- 比較（`cannot compare enums with values: Shape`）・`as` での変換・const はできない。`match` で調べる
+- **取り出し** `Shape::Rect(w, _)`：列挙子の値を、腕の中で使える新しい変数に入れる。入れない値は `_` と書く。個数は定義と同じでなければならない（`wrong number of values in pattern Shape::Rect: expected 2, found 1`）
+  - 対象が `Shape` 型（`match s`）なら、値の複製を取り出す。変数を書き換えても、対象は変わらない。取り出さない値は複製しない
+  - 対象が `&Shape` 型（`match &s`）なら、対象の中の値を指すポインタ（上の例では `&i64`）を取り出す。複製せず、`*w = 5;`・`t.push('!');` で対象を書き換えられる。パターンの書き方は同じで、`&` は付けない
+  - ポインタで取り出した後、腕の中で対象に別の値を代入すると、ポインタの指す先は正しい値でなくなる（検出しない）
+  - 1つのパターンで同じ名前は2回使えない（`variable bound more than once in pattern: x`）。const・static と同じ名前も使えない
+  - 値を取り出すパターンは `|` で並べられない（`cannot bind values in a pattern with |: x`。`Shape::Circle(_) | Shape::Empty` は書ける）。値の位置に別のパターンは書けない（`nested patterns are not supported`）
+- **メモリの配置**：列挙子ごとに、4 バイトのタグ、値1、値2… をフィールドとする構造体とみなして並べ、最も大きいものに合わせる（Rust の `#[repr(u32)]` と同じ）。`Shape` は 32 バイト
 
 ## 7. 定数（const）とグローバル変数（static）
 
@@ -574,12 +607,12 @@ fn bump() { COUNT = COUNT + 1; }
 | | const | static |
 |---|---|---|
 | 実体 | メモリを持たず、使う箇所に値を埋め込む | 静的領域（`.data`）に置く |
-| 型 | 整数・bool・char・`()`・enum | すべての型（スライス・`&str`・配列・構造体を含む） |
+| 型 | 整数・bool・char・`()`・値を持たない enum | すべての型（スライス・`&str`・配列・構造体・値を持つ enum を含む） |
 | 代入 | 不可 | 可（常に書き換え可能。`static mut` は無い） |
 | `&` | 不可 | 可（`&COUNT`、`&TABLE`。関数から返してもよい） |
 
 - 型注釈は必須。ポインタ型・`&str` の const は書けない
-- 初期値は**定数式**で、コンパイル時に評価する。定数式に書けるのは、リテラル（`true`/`false`/`()` を含む）、同じソースで定義した const、enum の値（`Color::Red`。import したものも可）、単項 `-`/`!`、`+ - * / %`、`& | ^ << >>`、比較、`&&`・`||`（短絡評価をし、評価しない側のゼロ除算はエラーにならない）、`as`、括弧。static の配列は `[c1, c2, ...]` / `[c; N]`（各要素が定数式。配列の配列では各要素が同じ形の配列リテラル）、構造体は構造体リテラル `Point { x: c1, y: c2 }`（各フィールドは、その型の static の初期値に書けるもの。別の static は書けない）
+- 初期値は**定数式**で、コンパイル時に評価する。定数式に書けるのは、リテラル（`true`/`false`/`()` を含む）、同じソースで定義した const、enum の値（`Color::Red`。import したものも可）、単項 `-`/`!`、`+ - * / %`、`& | ^ << >>`、比較、`&&`・`||`（短絡評価をし、評価しない側のゼロ除算はエラーにならない）、`as`、括弧。static の配列は `[c1, c2, ...]` / `[c; N]`（各要素が定数式。配列の配列では各要素が同じ形の配列リテラル）、構造体は構造体リテラル `Point { x: c1, y: c2 }`（各フィールドは、その型の static の初期値に書けるもの。別の static は書けない）、値を持つ enum は `Shape::Rect(c1, c2)`（値はフィールドと同じ）
   - static の参照・関数呼び出し・`&`/`*`・添字は書けない
   - const 同士の循環参照、定数式のゼロ除算・範囲外のシフト量はコンパイルエラー
   - 型の規則（暗黙の型変換をしない）・ラップアラウンドは通常の式と同じ
@@ -615,7 +648,7 @@ fn main() -> i64 { add(1) }     // BASE は非公開なので main.sl からは�
   - pub の fn・extern 宣言・static の型と、`pub struct` の pub のフィールドの型には、（`&Secret` の形でも）非公開の構造体を書けない（`private struct in public interface: Secret (f)`）
   - 別々のソースの同名の構造体は別の型になる。エラーメッセージでは、ほかのソースの構造体を `geom::Point` のように定義したソースのモジュール名を付けて表示する（ソースには書けない）
   - 直接 import していないソースの構造体は、名前は使えないが、pub の fn の戻り値などで得た値は使える（`let p = make(); p.x`）
-- **enum の公開**：`pub enum` にすると、import したソースから使える。列挙子は enum と同じ公開範囲になる（列挙子ごとに `pub` は付けない）。pub の定義の型に非公開の enum を書けないこと（`private enum in public interface: Hidden (f)`）、別々のソースの同名の enum が別の型になること、メッセージで `geom::Color` と表示することは、構造体と同じ
+- **enum の公開**：`pub enum` にすると、import したソースから使える。列挙子は enum と同じ公開範囲になる（列挙子ごとに `pub` は付けない）。pub の定義の型に非公開の enum を書けないこと（`private enum in public interface: Hidden (f)`）、`pub enum` の列挙子の値の型に非公開の構造体・enum を書けないこと、別々のソースの同名の enum が別の型になること、メッセージで `geom::Color` と表示することは、構造体と同じ
 - パスは import を書いたソースのディレクトリからの相対パスで、拡張子は `.sl`
 - 取り込むのは**直接** import したソースの定義だけ（import 先がさらに import しているソースの定義は使えない）。import 先の `main` は取り込まない
 - `extern "C"` ブロックの pub の宣言も、fn と同じく import したソースから呼べる（→ 9）

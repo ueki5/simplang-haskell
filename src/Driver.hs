@@ -234,7 +234,7 @@ importedDecls m = do
   views <- mapM structView reachable
   -- フィールドの型をソースごとに解決してから、すべての構造体をまとめて配置を決める（import は循環しうる）
   resolved <- forM views $ \v ->
-    (,) v <$> inFile (viewPath v) (resolveStructFields (viewOwner v) (viewScope v) (progGlobals (viewProgram v)) (progStructs (viewProgram v)))
+    (,) v <$> inFile (viewPath v) (resolveStructFields (viewOwner v) (viewScope v) (progGlobals (viewProgram v)) (progStructs (viewProgram v)) (progEnums (viewProgram v)))
   _ <- foldM addTypes Map.empty [(modPath m, viewPath v, [(typeKind ty, key) | (key, ty) <- ownTypes (viewOwner v) (viewProgram v)]) | v <- views]
   direct <- directImports m
   let isDirect v = modCanonical (viewModule v) `elem` map modCanonical direct

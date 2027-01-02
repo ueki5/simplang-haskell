@@ -7185,10 +7185,10 @@ main = (setUtf8Encoding >>) . hspec $ do
     let parseSrc src = tokenize src >>= parse
         mainTail src = (\p -> [e | FnDecl _ "main" _ _ (_, e) <- progFns p]) <$> parseSrc ("fn main() {\n" ++ src ++ "\n}")
         arm pats e = (pats, ([], e))
-        a = PVariant "C" "A"
-        b = PVariant "C" "B"
+        a = PVariant "C" "A" []
+        b = PVariant "C" "B" []
     it "定義（pub・末尾の ,）" $
-      fmap progEnums (parseSrc "enum C { A, B }\npub enum D { X, }") `shouldBe` Right [EnumDecl Private "C" ["A", "B"], EnumDecl Public "D" ["X"]]
+      fmap progEnums (parseSrc "enum C { A, B }\npub enum D { X, }") `shouldBe` Right [EnumDecl Private "C" [("A", []), ("B", [])], EnumDecl Public "D" [("X", [])]]
     it "値は条件式の中にも書ける" $
       mainTail "if c == C::A { }" `shouldBe` Right [If [(Eq (Var "c") (PathVar "C" "A"), ([], UnitLit))] Nothing]
     it "match（, の有無・|・_・ブロックの腕）" $ do
@@ -7269,7 +7269,7 @@ main = (setUtf8Encoding >>) . hspec $ do
       "let x: [i64; C::X as usize] = [1]; 1" `failsWith` "no variant named X for enum C"
       "let x: C = L::A; 1" `failsWith` "type mismatch: expected C, found L"
       "let x = C { x: 1 }; 1" `failsWith` "expected struct, found enum: C"
-      "let x = C::A(1); 1" `failsWith` "no associated function: C::A"
+      "let x = C::A(1); 1" `failsWith` "wrong number of values for C::A: expected 0, found 1"
     it "対象にできる型" $ do
       "match 1 { _ => 1 }" `failsWith` "cannot match on a value of type i64 (only enums are supported)"
       "let q = &p; match q { _ => 1 }" `failsWith` "cannot match on a value of type &&C (only enums are supported)"
@@ -7344,6 +7344,187 @@ main = (setUtf8Encoding >>) . hspec $ do
       buildIn [lib, other, ("main.sl", "import \"b.sl\";\nenum C { A }\nfn main() -> i64 { match via() { C::A => 3 } }")] `shouldReturn` Left "main.sl: type mismatch: expected a::C, found C"
       buildIn [lib, ("main.sl", "import \"a.sl\";\nenum C { A }\nfn main() {}")] `shouldReturn` Left "main.sl: enum already declared in imported file: C"
       buildIn [lib, ("main.sl", "import \"a.sl\";\nfn main() { let h = Hid::X; }")] `shouldReturn` Left "main.sl: undeclared enum: Hid"
+
+  describe "値を持つ enum・match（字句・構文）" $ do
+    let parseSrc src = tokenize src >>= parse
+        mainTail src = (\p -> [e | FnDecl _ "main" _ _ (_, e) <- progFns p]) <$> parseSrc ("fn main() {\n" ++ src ++ "\n}")
+    it "定義" $
+      fmap progEnums (parseSrc "enum S { C(i64), R(&S, [u8; 2],), E }")
+        `shouldBe` Right [EnumDecl Private "S" [("C", [TyInt Signed W64]), ("R", [TPtr (TStruct "S"), TArray (TyInt Unsigned W8) (Lit 2)]), ("E", [])]]
+    it "値とパターン" $
+      mainTail "match S::C(1) { S::C(_) | S::E => 1, S::R(x, _,) => 2 }"
+        `shouldBe` Right [Match (PathCall "S" "C" [Lit 1]) [([PVariant "S" "C" [Nothing], PVariant "S" "E" []], ([], Lit 1)), ([PVariant "S" "R" [Just "x", Nothing]], ([], Lit 2))]]
+    it "誤った構文" $ do
+      parseSrc "enum S { C(), E }" `shouldBe` Left "empty parentheses after variant: C"
+      parseSrc "enum S { C(i64 }" `shouldBe` Left "expected ',' or ')', got: TRBrace"
+      mapM_
+        (\(pat, msg) -> mainTail ("let x = match s { " ++ pat ++ " => 1 };") `shouldBe` Left msg)
+        [ ("S::C()", "empty parentheses after variant: S::C"),
+          ("S::C(K::A)", "nested patterns are not supported"),
+          ("S::C(5)", "expected variable or _ in pattern, got: TInt 5"),
+          ("S::C(..)", "expected variable or _ in pattern, got: TDotDot"),
+          ("&S::C(x)", "expected pattern (Enum::Variant or _), got: TAmp")
+        ]
+
+  describe "値を持つ enum・match（compile）" $ do
+    it "static の配置は、列挙子ごとにタグの後ろへ並べ、最も大きいものに合わせる" $
+      (cmStatics <$> (tokenize "enum S { A(u8, i64), T(String), E }\nstatic X: [S; 3] = [S::A(7, 9), S::T(\"ab\".to_string()), S::E];" >>= parse >>= compile testModule noImports))
+        `shouldBe` Right
+          [ ( "_SL4main1X",
+              8,
+              [SVal W32 (SInt 0), SVal W8 (SInt 7), SPad 3, SVal W64 (SInt 9), SPad 16]
+                ++ [SVal W32 (SInt 1), SPad 4, SVal W64 (SStr [97, 98]), SVal W64 (SInt 2), SVal W64 (SInt 0)]
+                ++ [SVal W32 (SInt 2), SPad 28]
+            )
+          ]
+    it "対象は写さず、取り出す値だけを読む" $
+      ((\(_, _, instrs) -> instrs) <$> (tokenize "enum S { A([i64; 9]), B(i64) }\nfn main() -> i64 { let s = S::B(5); match s { S::B(x) => x, _ => 0 } }" >>= parse >>= compileMain))
+        `shouldBe` Right
+          [ Push 1,
+            Store W32 (-80),
+            Push 5,
+            Store W64 (-72),
+            LoadAddr (-80),
+            Store W64 (-88),
+            Load W64 (-88),
+            LoadInd W32,
+            IZext32,
+            Push 1,
+            ICmpEq,
+            JmpIfZero ".Lif_next2",
+            Load W64 (-88),
+            Push 8,
+            IAdd W64,
+            LoadInd W64,
+            Store W64 (-96),
+            Load W64 (-96),
+            Jmp ".Lif_end1",
+            Label ".Lif_next2",
+            Push 0,
+            Label ".Lif_end1",
+            Label ".Lfn_end0"
+          ]
+
+  describe "値を持つ enum・match（意味論エラー）" $ do
+    let compileSource src = fmap (const ()) (tokenize src >>= parse >>= compileMain)
+        decls = "enum S { C(i64), R(i64, i64), T(String), E }\nenum K { A, B }\nstatic G: S = S::E;\nconst Q: i64 = 1;\nstruct P { x: i64 }\nfn mk() -> S { S::E }\n"
+        body `failsWith` msg = compileSource (decls ++ "fn f(s: S, p: &S) -> i64 {\n" ++ body ++ "\n}\nfn main() {}") `shouldBe` Left msg
+        item `declFails` msg = compileSource (decls ++ item ++ "\nfn main() {}") `shouldBe` Left msg
+    it "値の個数と型" $ do
+      "let t = S::R(1); 0" `failsWith` "wrong number of values for S::R: expected 2, found 1"
+      "let t = S::C; 0" `failsWith` "wrong number of values for S::C: expected 1, found 0"
+      "let t = S::E(1); 0" `failsWith` "wrong number of values for S::E: expected 0, found 1"
+      "let t = S::E(); 0" `failsWith` "empty parentheses after variant: S::E"
+      "let t = S::Z(1); 0" `failsWith` "no variant named Z for enum S"
+      "let t = S::C(true); 0" `failsWith` "type mismatch: expected i64, found bool"
+      "let t = S::T(\"a\"); 0" `failsWith` "type mismatch: expected String, found &str"
+      "let t: S = K::A; 0" `failsWith` "type mismatch: expected S, found K"
+      "let t: K = S::E; 0" `failsWith` "type mismatch: expected K, found S"
+      "S::C(1)" `failsWith` "type mismatch: expected i64, found S"
+      "let t = S { x: 1 }; 0" `failsWith` "expected struct, found enum: S"
+    it "パターンの値の個数と変数" $ do
+      "match s { S::R(w) => w, _ => 0 }" `failsWith` "wrong number of values in pattern S::R: expected 2, found 1"
+      "match s { S::C => 1, _ => 0 }" `failsWith` "wrong number of values in pattern S::C: expected 1, found 0"
+      "match s { S::E(x) => 1, _ => 0 }" `failsWith` "wrong number of values in pattern S::E: expected 0, found 1"
+      "match K::A { K::A(x) => 1, _ => 0 }" `failsWith` "wrong number of values in pattern K::A: expected 0, found 1"
+      "match s { S::R(x, x) => 1, _ => 0 }" `failsWith` "variable bound more than once in pattern: x"
+      "match s { S::C(x) | S::E => 1, _ => 0 }" `failsWith` "cannot bind values in a pattern with |: x"
+      "match s { S::C(G) => 1, _ => 0 }" `failsWith` "cannot shadow global: G"
+      "match s { S::C(Q) => 1, _ => 0 }" `failsWith` "cannot shadow global: Q"
+      "match s { S::C(x) => 1, _ => x }" `failsWith` "undeclared variable: x"
+    it "ポインタの対象からは、ポインタを取り出す" $ do
+      "match p { S::C(x) => x, _ => 0 }" `failsWith` "type mismatch: expected i64, found &i64"
+      "match &s { S::C(x) => x, _ => 0 }" `failsWith` "type mismatch: expected i64, found &i64"
+      "match s { S::C(x) => *x, _ => 0 }" `failsWith` "type mismatch: expected &i64, found i64"
+    it "網羅性" $ do
+      "match s { S::C(x) => 1, S::E => 2 }" `failsWith` "non-exhaustive patterns: S::R, S::T not covered"
+      "match s { S::C(x) => 1, S::C(y) => 2, _ => 3 }" `failsWith` "unreachable pattern: S::C"
+      "match s { K::A => 1, _ => 3 }" `failsWith` "type mismatch: expected S, found K"
+    it "比較・変換・演算・フィールド" $ do
+      "if s == S::E { } 0" `failsWith` "cannot compare enums with values: S"
+      "if s < s { } 0" `failsWith` "cannot compare enums with values: S"
+      "if [S::E] == [S::E] { } 0" `failsWith` "cannot compare enums with values: S"
+      "s as i64" `failsWith` "invalid cast: cannot cast S to i64"
+      "s.x" `failsWith` "no field named x in S"
+      "let t = &S::E; 0" `failsWith` "invalid operand for &: not an lvalue: PathVar \"S\" \"E\""
+    it "定義" $ do
+      "enum L { N(i64, L), X }" `declFails` "recursive enum has infinite size: L"
+      "struct A { l: L }\nenum L { N(A), X }" `declFails` "recursive struct has infinite size: A"
+      "enum L { N(Foo), X }" `declFails` "unsupported type: Foo"
+      "enum L { N(i64), N }" `declFails` "variant already declared: N (L)"
+      "pub enum L { N(&P), X }" `declFails` "private struct in public interface: P (L::N)"
+      "enum L { N([u8; 9223372036854775807]), X }" `declFails` "type too large: L is 9223372036854775812 bytes (maximum is 9223372036854775807)"
+    it "書けない場所" $ do
+      "const H: S = S::E;" `declFails` "invalid type for constant: H"
+      "const H: i64 = S::E;" `declFails` "type mismatch: expected i64, found S"
+      "static H: S = mk();" `declFails` "initializer of H is not a constant expression"
+      "static H: S = S::C(Q + if true { 1 } else { 2 });" `declFails` "initializer of H is not a constant expression"
+      "static H: S = K::A;" `declFails` "type mismatch: expected S, found K"
+      "extern \"C\" { fn g(s: S); }" `declFails` "type not allowed in extern function signature: S (g)"
+      compileSource "enum S { C(i64) }\nfn main() -> S { S::C(1) }" `shouldBe` Left "invalid return type for main: S"
+
+  describe "compile + codegen + gcc（値を持つ enum・match の結合テスト）" $ do
+    it "sample/samp084-0.sl" $
+      (readFile "sample/samp084-0.sl" >>= compileSourceAndRun) `shouldReturn` "42"
+    it "いろいろな大きさの値・値渡し・値返し・フィールド・要素・static" $
+      compileSourceAndRun
+        ( "enum K { A, B }\nenum In { X(i32), Y, Z(u8, K) }\nstruct P { a: u8, e: E, b: u8 }\nenum E { A(u8, i64, u8), B(&str, [i32; 3]), D(K, &[i64]), G(In, bool), U((), char), N }\n"
+            ++ "static ST: [E; 3] = [E::B(\"st\", [1, 2, 3]), E::N, E::G(In::Z(4, K::B), true)];\n"
+            ++ "fn num(e: E) -> i64 { let r = match e { E::A(a, b, c) => a as i64 + b * 10 + c as i64 * 100, E::B(s, t) => s.len() as i64 * 10 + t[2] as i64, E::D(k, s) => s[1] + if k == K::B { 100 } else { 0 }, E::G(i, b) => { let n = match i { In::X(v) => v as i64, In::Y => 50, In::Z(u, k) => u as i64 + k as i64 }; if b { n } else { 0 - n } } E::U(_, c) => c as i64, E::N => -1 }; e = E::N; r }\n"
+            ++ "fn mk(i: i64) -> E { if i == 0 { E::A(1, 2, 3) } else { match K::A { _ => E::G(In::X(7), i == 1) } } }\n"
+            ++ "fn set(p: &E, e: E) { *p = e; }\n"
+            ++ "fn main() -> bool { let xs = [5, 6]; let p = P { a: 1, e: mk(0), b: 2 }; let q = p; set(&q.e, E::U((), 'A')); let a = [E::N; 3]; a[1] = p.e; a[2] = E::D(K::B, &xs); set(&ST[1], a[2]);\n"
+            ++ "num(p.e) == 321 && num(q.e) == 65 && q.a + q.b == 3 && num(a[0]) == -1 && num(a[1]) == 321 && num(a[2]) == 106 && num(mk(1)) == 7 && num(mk(2)) == -7 && num(ST[0]) == 23 && num(ST[1]) == 106 && num(ST[2]) == 5 && num(E::G(In::Y, true)) == 50 }"
+        )
+        `shouldReturn` "true"
+    it "値の対象は複製を、ポインタの対象は中を指すポインタを取り出す" $
+      compileSourceAndRun
+        ( "enum E { A(i64, [i64; 2]), N }\nstruct B { es: [E; 2] }\nstatic CNT: usize = 0;\nfn at() -> usize { CNT = CNT + 1; 1 }\nfn sum(e: &E) -> i64 { match e { E::A(x, y) => *x + y[0] * 10 + y[1] * 100, E::N => 0 } }\n"
+            ++ "fn main() -> bool { let b = B { es: [E::N, E::A(1, [2, 3])] }; match b.es[at()] { E::A(x, y) => { x = 9; y[0] = 9; } E::N => { } } let r1 = sum(&b.es[1]);\n"
+            ++ "match &b.es[at()] { E::A(x, y) => { *x = 4; y[1] = 5; } _ => { } } let r2 = sum(&b.es[1]); let p = &b.es[1]; match *p { E::A(x, _) => { let x = x + 1; r2 = r2 * 10 + x; } _ => { } }\n"
+            ++ "r1 == 321 && r2 == 5245 && CNT == 2 }"
+        )
+        `shouldReturn` "true"
+    it "ポインタを経由して自分自身を指す enum" $
+      compileSourceAndRun
+        ( "enum L { Cons(i64, &L), Nil }\nenum T { Node(&T, &T), Leaf(i64) }\nstatic L0: L = L::Nil;\nstatic L1: L = L::Cons(4, &L0);\nfn sum(l: &L) -> i64 { match l { L::Cons(v, next) => *v + sum(*next), L::Nil => 0 } }\n"
+            ++ "fn depth(t: &T) -> i64 { match t { T::Node(a, b) => { let x = depth(*a); let y = depth(*b); 1 + if x > y { x } else { y } } T::Leaf(_) => 1 } }\n"
+            ++ "fn main() -> i64 { let a = L::Cons(5, &L1); let b = L::Cons(6, &a); let x = T::Leaf(1); let y = T::Node(&x, &x); let z = T::Node(&x, &y); sum(&b) * 10 + depth(&z) }"
+        )
+        `shouldReturn` "153"
+    it "String を含む値のコピー・代入・取り出し・一時値に、誤りも解放漏れも無い" $
+      runValgrind
+        ( "struct P { k: i64, s: String }\nenum E { A(String), B(u8, P, String), C([String; 2]), N(i64, i64, i64, i64, i64, i64, i64) }\nstruct H { e: E, t: String }\nstatic G: E = E::A(String::from(\"g\"));\n"
+            ++ "fn mk(s: &str) -> String { s.to_string() }\nfn n() -> E { E::N(-1, -1, -1, -1, -1, -1, -1) }\n"
+            ++ "fn make(i: i64) -> E { if i == 0 { E::A(mk(\"a\")) } else if i == 1 { E::B(7, P { k: 1, s: mk(\"b\") }, mk(\"c\")) } else if i == 2 { E::C([mk(\"d\"), mk(\"e\")]) } else { n() } }\n"
+            ++ "fn show(e: &E) -> String { match e { E::A(s) => *s, E::B(_, p, t) => p.s + t.as_str(), E::C(a) => a[0] + a[1].as_str(), E::N(_, _, _, _, _, _, _) => mk(\"-\") } }\n"
+            ++ "fn eat(e: E) -> String { let r = show(&e); e = n(); r + show(&e).as_str() }\n"
+            ++ "fn main() -> String { let o = mk(\"\"); for i in 0..4 { let e = make(i); let c = e; for j in 0..4 { c = make(j); o.push_str(show(&c).as_str()); } e = e; o.push_str(eat(e).as_str()); G = e; }\n"
+            ++ "let a = [make(1); 3]; a[1] = make(2); a[2] = a[1]; let h = H { e: a[2], t: mk(\"t\") }; h.e = a[0]; o.push_str(show(&h.e).as_str()); make(1); E::A(mk(\"x\"));\n"
+            ++ "o.push_str((match make(0) { E::A(s) => s, _ => mk(\"?\") }).as_str()); o.push_str((match h.e { E::B(_, p, _) => p, _ => P { k: 0, s: mk(\"?\") } }).s.as_str()); match &a[1] { E::C(x) => { x[0].push('!'); x[1] = mk(\"E\"); } _ => { } } o + show(&a[1]).as_str() + show(&G).as_str() }"
+        )
+        `shouldReturn` (ExitSuccess, "abcde-a-abcde-bc-abcde-de-abcde---bcabd!E-\n")
+    it "値を作る途中・腕の中で抜けても、誤りも解放漏れも無い" $
+      runValgrind
+        ( "enum E { A(i64), B(String, String), C(u8, [String; 2]) }\nstruct H { e: E, t: String }\nfn mk(s: &str) -> String { s.to_string() }\n"
+            ++ "fn f(n: i64) -> E { let x = E::B(mk(\"p\"), if n == 0 { return E::C(1, [mk(\"q\"), mk(\"r\")]); } else { mk(\"s\") }); if n == 1 { return x; } let h = H { e: E::C(2, [mk(\"u\"), { if n == 2 { return x; } mk(\"v\") }]), t: if n == 3 { return E::A(1); } else { mk(\"w\") } }; h.e }\n"
+            ++ "fn show(e: E) -> String { match e { E::B(a, b) => { if a == \"p\" { return a + b.as_str(); } a } E::C(_, a) => a[1] + a[0].as_str(), E::A(_) => mk(\"A\") } }\n"
+            ++ "fn l() -> String { let r = mk(\"\"); for i in 0..5 { let e = E::B(mk(\"x\"), if i == 1 { continue; } else if i == 3 { break; } else { mk(\"y\") }); match e { E::B(s, t) => { if i == 0 { continue; } r = s + t.as_str(); } _ => { } } } r }\n"
+            ++ "fn main() -> String { show(f(0)) + show(f(1)).as_str() + show(f(2)).as_str() + show(f(3)).as_str() + show(f(4)).as_str() + l().as_str() }"
+        )
+        `shouldReturn` (ExitSuccess, "rqpspsAvuxy\n")
+    it "別のソースの pub enum" $ do
+      let lib = ("a.sl", "struct Hid { n: i64 }\nconst W: usize = 2;\npub enum S { A([i64; W]), T(String), E }\nenum In { X(Hid), Y }\npub struct P { pub s: S, i: In }\npub static D: S = S::A([3, 4]);\npub fn make(k: i64) -> P { P { s: S::T(\"lib\".to_string()), i: if k == 0 { In::Y } else { In::X(Hid { n: k }) } } }\npub fn num(p: &P) -> i64 { match &p.i { In::X(h) => h.n, In::Y => 0 } }\n")
+          buildIn srcs = withSources srcs $ \dir -> do
+            r <- build (BuildOpts [dir </> "main.sl"] (dir </> "prog") Link Nothing)
+            case r of
+              Left e -> pure (Left (drop (length dir + 1) e))
+              Right () -> Right <$> readProcess (dir </> "prog") [] ""
+      buildIn [lib, ("main.sl", "import \"a.sl\";\nenum In { X(i64) }\nfn len(s: &S) -> i64 { match s { S::A(a) => a[0] * 10 + a[1], S::T(t) => t.len() as i64, S::E => 0 } }\nfn main() -> i64 { let p = make(5); let a = len(&p.s); p.s = S::A([1, 2]); let x = match In::X(6) { In::X(v) => v }; ((a * 100 + len(&p.s)) * 100 + len(&D)) ; let e = S::E2(1); 0 }")]
+        `shouldReturn` Left "main.sl: no variant named E2 for enum S"
+      buildIn [lib, ("main.sl", "import \"a.sl\";\nenum In { X(i64) }\nfn len(s: &S) -> i64 { match s { S::A(a) => a[0] * 10 + a[1], S::T(t) => t.len() as i64, S::E => 0 } }\nfn main() -> i64 { let p = make(5); let a = len(&p.s); p.s = S::A([1, 2]); let x = match In::X(6) { In::X(v) => v }; ((a * 100 + len(&p.s)) * 100 + len(&D)) * 100 + num(&p) * 10 + x }")]
+        `shouldReturn` Right "3123456\n"
+      buildIn [lib, ("main.sl", "import \"a.sl\";\nenum S { A }\nfn main() {}")] `shouldReturn` Left "main.sl: enum already declared in imported file: S"
 
 -- テストでコンパイルするソースのモジュール名（main.sl に当たる。シンボル名は _SL4main… になる）
 testModule :: String
